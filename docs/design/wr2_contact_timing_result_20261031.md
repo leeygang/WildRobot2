@@ -18,6 +18,10 @@ The next decision is a matched forward-command validation of these candidates,
 followed by a phase-specific learning investigation if fast cadence persists.
 Another contact-weight increase is not justified by this result.
 
+The [matched forward validation is now complete](wr2_contact3_forward_validation_20261031.md):
+selected +66.7M is the recommended forward-performance candidate; final has
+lower shoulder motion but no established extra randomized placement symmetry.
+
 ## Verified implementation and accounting
 
 Run: `results/wr2_walking/wr2_paper_contact3_20261031_141445_seed3`.
