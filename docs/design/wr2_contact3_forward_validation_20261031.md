@@ -189,6 +189,9 @@ Paper comparison. Do not raise another coefficient or add a new reward before
 that evidence. A subsequent 200M continuation or fresh contact-3 run remains
 a separate decision.
 
+The [phase/PPO diagnosis and fresh 200M comparison](wr2_larger_step_experiment_20261101.md)
+are now prepared, with the current recipe preserved.
+
 References: local TB **`paper-walking-baseline`** `a4f693d`, `paper.gin` and
 `mjx_env.py`; [TB paper v2, Tables VI–VII](https://arxiv.org/html/2502.00893v2);
 [training review](wr2_contact_timing_result_20261031.md).

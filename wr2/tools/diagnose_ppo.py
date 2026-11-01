@@ -155,6 +155,7 @@ def load_wr2(run_dir, count):
         minibatches=cfg.ppo.num_minibatches,
         unroll=cfg.ppo.unroll_length,
         batch_size=count // cfg.ppo.num_minibatches,
+        native_batch_count=cfg.ppo.batch_size * cfg.ppo.num_minibatches,
         loader=lambda step, networks: tuple(
             checkpoint.load(str((run_dir / "checkpoints" / f"{step:012d}").resolve()))
         ),
@@ -381,6 +382,7 @@ def load_tb(run_dir, count):
         minibatches=train["num_minibatches"],
         unroll=train["unroll_length"],
         batch_size=count // train["num_minibatches"],
+        native_batch_count=train["batch_size"] * train["num_minibatches"],
         loader=load_checkpoint,
         checkpoint_steps=[80035840, 200089600],
         source=source,
@@ -389,6 +391,43 @@ def load_tb(run_dir, count):
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def actor_phase_response(networks, params, normalizer, observation, frames):
+    """Rotate only actor phase history; measure original-policy outputs."""
+    import jax
+    import jax.numpy as jp
+
+    state = observation["state"] if isinstance(observation, dict) else observation
+    blocks = np.asarray(state).reshape(*state.shape[:-1], frames, -1)
+    valid = np.all(np.isclose(np.sum(blocks[..., :2] ** 2, axis=-1), 1, atol=1e-5), axis=-1)
+    if not valid.any():
+        raise ValueError("Phase response requires complete actor history")
+
+    @jax.jit
+    def targets(offset):
+        values = state.reshape(*state.shape[:-1], frames, -1)
+        sine, cosine = values[..., 0], values[..., 1]
+        changed = values.at[..., 0].set(sine * jp.cos(offset) + cosine * jp.sin(offset))
+        changed = changed.at[..., 1].set(cosine * jp.cos(offset) - sine * jp.sin(offset))
+        changed = changed.reshape(state.shape)
+        obs = {**observation, "state": changed} if isinstance(observation, dict) else changed
+        logits = networks.policy_network.apply(normalizer, params, obs)
+        return networks.parametric_action_distribution.mode(logits) * .25
+
+    original = networks.parametric_action_distribution.mode(
+        networks.policy_network.apply(normalizer, params, observation)
+    ) * .25
+    rows = []
+    for angle in (0., np.pi / 2, np.pi, 2 * np.pi):
+        difference = np.asarray(targets(angle)) - np.asarray(original)
+        if angle in (0., 2 * np.pi):
+            np.testing.assert_allclose(difference, 0, atol=1e-5)
+        difference = np.rad2deg(difference[valid])
+        rows.append(dict(offset_rad=angle, mean_abs_target_change_deg=float(abs(difference).mean()),
+                         target_rms_change_deg=float(np.sqrt(np.mean(difference**2))),
+                         per_joint_mean_abs_change_deg=abs(difference).mean(axis=0).tolist()))
+    return dict(samples=int(valid.sum()), history_frames=frames, results=rows)
 
 
 def summarize_samples(samples, indices, signs, home):
@@ -607,6 +646,7 @@ def replay_minibatch(args):
 
 
 def run(args):
+    sys.dont_write_bytecode = True
     run_dir = args.run_dir.resolve()
     output = (args.output or run_dir / "ppo_learning_diagnostic").resolve()
     if output.exists():
@@ -634,7 +674,6 @@ def run(args):
     from brax.training import acting
     from brax.training.agents.ppo import losses, networks as ppo_networks
     from wr2.locomotion.ppo_diagnostics import (
-        COMPONENTS,
         REWARD_GROUPS,
         make_actor_attribution,
         gaussian_kl_old_to_new,
@@ -661,14 +700,44 @@ def run(args):
             f"Use the completed training run's dependency lock/runtime: {runtime_difference}"
         )
     print(
-        "Loading native environment, full reference grid and saved checkpoints...",
+        "Loading native environment, reference rows and saved checkpoints..."
+        if getattr(args, "phase_command", None) is not None
+        else "Loading native environment, full reference grid and saved checkpoints...",
         flush=True,
     )
-    context = (
-        load_tb(run_dir, args.num_envs)
-        if args.tb_root
-        else load_wr2(run_dir, args.num_envs)
-    )
+    phase_command = getattr(args, "phase_command", None)
+    if phase_command is not None and not args.tb_root:
+        from unittest.mock import patch
+        from wr2.reference.paper_walk import PaperWalkReference, paper_command_grid
+        scale = float(json.loads((run_dir / "run_config.json").read_text())["training_config"]["environment"]["normalization_scale"])
+        grid = paper_command_grid(scale)
+        wanted = np.asarray([[0., 0., 0.], [phase_command * scale, 0., 0.]], dtype=np.float32)
+        indices = [np.argmin(np.linalg.norm(grid.astype(np.float32) - c, axis=1)) for c in wanted]
+        with patch("wr2.locomotion.walking_env.PaperWalkReference",
+                   partial(PaperWalkReference, command_vectors=grid[indices])):
+            context = load_wr2(run_dir, args.num_envs)
+    else:
+        context = load_tb(run_dir, args.num_envs) if args.tb_root else load_wr2(run_dir, args.num_envs)
+    fragments = 1
+    if phase_command is not None:
+        from dataclasses import replace
+        if args.num_envs > context.native_batch_count or context.native_batch_count % args.num_envs:
+            raise ValueError("Phase mode requires num-envs to divide the native PPO batch count")
+        fragments = context.native_batch_count // args.num_envs
+        context.batch_size = context.native_batch_count // context.minibatches
+        command = (jp.zeros(8).at[5].set(phase_command) if args.tb_root
+                   else jp.asarray([phase_command * context.scale, 0., 0.]))
+        context.env._sample_command = lambda *_: command
+        if args.tb_root:
+            context.env.resample_steps = 10**9
+            context.env.push_lin_vel = context.env.push_ang_vel = 0.
+        else:
+            context.env.config = replace(context.env.config, command_resample_steps=10**9,
+                push_linear_velocity_m_s=0., push_angular_velocity_rad_s=0.)
+    batch_count = args.num_envs * fragments
+    reward_names = (REWARD_GROUPS[:4] + ("contact_timing",) + REWARD_GROUPS[4:]
+                    if phase_command is not None else REWARD_GROUPS)
+    components = reward_names + ("value_baseline", "entropy")
     if args.warmup_steps is None:
         args.warmup_steps = round(8.0 * context.scale / float(context.env.dt))
     if args.num_envs % context.minibatches or args.num_envs < context.minibatches:
@@ -706,7 +775,7 @@ def run(args):
             return state.replace(
                 info={
                     **state.info,
-                    "reward_components": jp.zeros(len(REWARD_GROUPS)),
+                    "reward_components": jp.zeros(len(reward_names)),
                     "trace": trace,
                 }
             )
@@ -723,7 +792,7 @@ def run(args):
             return next_state.replace(
                 info={
                     **next_state.info,
-                    "reward_components": group_rewards(context.reward(next_state)),
+                    "reward_components": group_rewards(context.reward(next_state), include_contact=phase_command is not None),
                     "trace": trace,
                 }
             )
@@ -788,7 +857,7 @@ def run(args):
         first_metrics = None
         for epoch in range(context.epochs):
             key, permutation_key = jax.random.split(key)
-            permutation = jax.random.permutation(permutation_key, args.num_envs)
+            permutation = jax.random.permutation(permutation_key, batch_count)
             shuffled = jax.tree.map(
                 lambda x: x[permutation].reshape(
                     (context.minibatches, -1) + x.shape[1:]
@@ -836,7 +905,8 @@ def run(args):
         }
 
     attribute = make_actor_attribution(
-        networks, context.settings, context.hips, context.signs
+        networks, context.settings, context.hips, context.signs,
+        reference_frequency=phase_command is not None,
     )
     output.mkdir(parents=True)
     provenance = {
@@ -884,7 +954,12 @@ def run(args):
         "minibatch_size": context.batch_size,
         "epochs": context.epochs,
         "learning_rate": context.learning_rate,
-        "components": COMPONENTS,
+        "components": components,
+        "phase_command_TB_m_s": phase_command,
+        "fragments_per_batch": fragments,
+        "ppo_batch_trajectories": batch_count,
+        "projection_target": "hip request amplitude at reference frequency; harmonic fit allows phase lag"
+        if phase_command is not None else "mean forward hip target",
         "measurement_schema": 2,
         "first_minibatch_verification": "exact indices/key; metric error <= 1e-6 + 1e-5 * scale; policy/total scale includes mean absolute policy surrogate",
         "probe_kl_definition": "KL(original || after all 16 steps), full original observation batch; distinct from native last-epoch KL",
@@ -907,12 +982,16 @@ def run(args):
         print(f"Checkpoint {step}: stochastic warmup complete", flush=True)
         for batch_index in range(args.batches):
             key, sample_key, audit_key, update_key = jax.random.split(key, 4)
-            state, time_data = collect(state, saved, sample_key)
-            data = jax.tree.map(lambda x: jp.swapaxes(x, 0, 1), time_data)
+            batches = []
+            for fragment in range(fragments):
+                state, time_data = collect(state, saved, jax.random.fold_in(sample_key, fragment)
+                    if phase_command is not None else sample_key)
+                batches.append(jax.tree.map(lambda x: jp.swapaxes(x, 0, 1), time_data))
+            data = jax.tree.map(lambda *values: jp.concatenate(values, axis=0), *batches)
             # Exactly the first shuffled minibatch and entropy key of the probe.
             first_epoch_key, permutation_key = jax.random.split(update_key)
             _, audit_key = jax.random.split(first_epoch_key)
-            indices = jax.random.permutation(permutation_key, args.num_envs)[
+            indices = jax.random.permutation(permutation_key, batch_count)[
                 : context.batch_size
             ]
             minibatch = jax.tree.map(lambda x: x[indices], data)
@@ -1059,6 +1138,23 @@ def run(args):
                     ).items()
                 },
             }
+            if phase_command is not None:
+                frames = (context.env.num_obs_history if args.tb_root
+                          else context.env._observation_history_frames)
+                row["actor_phase_response"] = actor_phase_response(
+                    networks, params.policy, saved[0], data.observation, frames,
+                )
+                from wr2.locomotion.ppo_diagnostics import reference_frequency_amplitude
+                target = samples["mode"][..., list(context.hips)] * np.asarray(context.signs) * .25
+                delta = update["mode_delta"][..., list(context.hips)] * np.asarray(context.signs) * .25
+                amplitude = reference_frequency_amplitude(
+                    jp.asarray(target), jp.asarray(samples["phase"]), jp.ones(target.shape[:-1], dtype=bool),
+                )
+                changed = reference_frequency_amplitude(
+                    jp.asarray(target + delta), jp.asarray(samples["phase"]), jp.ones(target.shape[:-1], dtype=bool),
+                )
+                row["reference_frequency_amplitude_deg"] = np.rad2deg(np.asarray(amplitude)).tolist()
+                row["reference_frequency_amplitude_adam_delta_deg"] = np.rad2deg(np.asarray(changed - amplitude)).tolist()
             results.append(row)
             with (output / "batches.jsonl").open("a") as stream:
                 stream.write(json.dumps(row, allow_nan=False) + "\n")
@@ -1105,6 +1201,8 @@ def main():
         help="Existing frozen TB Paper checkout; uses its native fork/runtime",
     )
     parser.add_argument("--checkpoint-steps", type=int, nargs="+")
+    parser.add_argument("--phase-command", type=float,
+                        help="Fixed forward TB m/s; audit phase response/contact gradients with the full native PPO batch")
     parser.add_argument("--num-envs", type=int, default=1024)
     parser.add_argument("--batches", type=int, default=8)
     parser.add_argument(
@@ -1119,6 +1217,10 @@ def main():
         args.warmup_steps is not None and args.warmup_steps < 1
     ):
         parser.error("Batch, warmup and environment counts must be positive")
+    if args.phase_command is not None and (
+        not np.isfinite(args.phase_command) or args.phase_command <= .05 or args.phase_command > .2
+    ):
+        parser.error("phase-command must be greater than .05 and at most .2 TB m/s")
     if args.replay_minibatch:
         replay_minibatch(args)
     else:

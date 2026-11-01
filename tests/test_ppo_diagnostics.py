@@ -21,6 +21,7 @@ from wr2.locomotion.ppo_diagnostics import (
     group_rewards,
     split_advantages,
     gaussian_kl_old_to_new,
+    reference_frequency_amplitude,
 )
 
 
@@ -170,7 +171,8 @@ def test_clipping_uses_total_advantage_for_opposing_components():
 
 
 @pytest.mark.parametrize("normalize", [False, True])
-def test_full_actor_gradient_matches_native_ppo(normalize):
+@pytest.mark.parametrize("phase_aligned", [False, True])
+def test_full_actor_gradient_matches_native_ppo(normalize, phase_aligned):
     # The same test can run under the TB fork's separate privileged-observation API.
     tb = "privileged_observation" in types.Transition._fields
     net_kwargs = dict(policy_hidden_layer_sizes=(8,), value_hidden_layer_sizes=(8,))
@@ -208,7 +210,11 @@ def test_full_actor_gradient_matches_native_ppo(normalize):
             "truncation": jp.zeros((4, 7)).at[0, -1].set(1),
             "reward_components": components,
             "trace": {
-                "command_tb": jp.broadcast_to(jp.array([0.1, 0.0, 0.0]), (4, 7, 3))
+                "command_tb": jp.broadcast_to(jp.array([0.1, 0.0, 0.0]), (4, 7, 3)),
+                "reference_hip_pitch_rad": jp.broadcast_to(jp.stack([
+                    jp.sin(jp.arange(7)), jp.cos(jp.arange(7)),
+                ], axis=-1), (4, 7, 2)),
+                "phase": jp.broadcast_to(jp.arange(7) / 7, (4, 7)),
             },
         },
         "policy_extras": {
@@ -237,7 +243,7 @@ def test_full_actor_gradient_matches_native_ppo(normalize):
         clipping_epsilon=0.2,
         normalize_advantage=normalize,
     )
-    result = make_actor_attribution(nets, settings, (0, 1), (-1, 1))(
+    result = make_actor_attribution(nets, settings, (0, 1), (-1, 1), reference_frequency=phase_aligned)(
         params, normalizer, data, jax.random.PRNGKey(6)
     )
     assert float(result["gradient_relative_error"]) < 1e-5
@@ -251,6 +257,57 @@ def test_full_actor_gradient_matches_native_ppo(normalize):
         atol=1e-7,
     )
     assert all(np.isfinite(np.asarray(x)).all() for x in jax.tree.leaves(result))
+
+
+def test_contact_group_separates_timing_without_losing_reward_terms():
+    rewards = {"feet_contact": jp.array([.04, .02]),
+               "feet_air_time": jp.array([2., 0.]), "collision": jp.array([-.02, 0.])}
+    original = group_rewards(rewards)
+    phase = group_rewards(rewards, include_contact=True)
+    assert phase.shape == (2, 7)
+    np.testing.assert_array_equal(phase[:, 4], rewards["feet_contact"])
+    np.testing.assert_array_equal(phase[:, -1], rewards["collision"])
+    np.testing.assert_allclose(phase.sum(axis=-1), original.sum(axis=-1), atol=1e-7)
+
+
+def test_reference_frequency_amplitude_allows_offset_and_lag():
+    phase = jp.broadcast_to(jp.arange(32) / 32, (2, 32))
+    mask = jp.ones_like(phase, dtype=bool)
+
+    def motion(weights):
+        targets = jp.stack([weights[0] * jp.sin(2 * jp.pi * phase) + weights[1] * jp.cos(2 * jp.pi * phase) + 7,
+                            4 * jp.sin(2 * jp.pi * phase + .7) - 5], axis=-1)
+        return reference_frequency_amplitude(targets, phase, mask)
+
+    np.testing.assert_allclose(motion(jp.array([2., 3.])), [np.sqrt(13), 4.], atol=1e-6)
+    derivative = jax.jacrev(motion)(jp.array([2., 3.]))
+    np.testing.assert_allclose(derivative, [[2/np.sqrt(13), 3/np.sqrt(13)], [0., 0.]], atol=1e-6)
+    targets = jp.stack([2 * jp.sin(2 * jp.pi * phase) + 3 * jp.cos(2 * jp.pi * phase),
+                        4 * jp.sin(2 * jp.pi * phase + .7)], axis=-1)
+    np.testing.assert_allclose(reference_frequency_amplitude(targets + 100, phase + .31, mask),
+                               [np.sqrt(13), 4.], atol=1e-5)
+
+
+def test_phase_response_rotates_history_and_preserves_other_inputs():
+    from wr2.tools.diagnose_ppo import actor_phase_response
+
+    def apply(_, params, obs):
+        state = obs["state"]
+        return jp.stack([state[..., 0] + state[..., 5],
+                         state[..., 2] + obs["privileged_state"][..., 0]], axis=-1)
+
+    nets = SimpleNamespace(policy_network=SimpleNamespace(apply=apply),
+        parametric_action_distribution=SimpleNamespace(mode=lambda x: x))
+    state = jp.broadcast_to(jp.array([1., 0., 3., 4., 0., 1., 5., 6.]), (2, 3, 8))
+    observation = {"state": state, "privileged_state": jp.ones((2, 3, 4))}
+    result = actor_phase_response(nets, None, None, observation, 2)
+    assert result["samples"] == 6
+    np.testing.assert_allclose(result["results"][2]["per_joint_mean_abs_change_deg"],
+        [np.rad2deg(1.), 0.], atol=1e-5)
+    np.testing.assert_array_equal(observation["state"], state)
+    np.testing.assert_array_equal(observation["privileged_state"], jp.ones((2, 3, 4)))
+    with pytest.raises(ValueError, match="complete actor history"):
+        actor_phase_response(nets, None, None, {**observation,"state":jp.zeros_like(state)},2)
 
 
 @pytest.mark.parametrize("amplitude", [0.01, 0.0001])

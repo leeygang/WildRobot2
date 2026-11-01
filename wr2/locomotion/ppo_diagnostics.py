@@ -24,7 +24,7 @@ REWARD_GROUPS = (
 COMPONENTS = REWARD_GROUPS + ("value_baseline", "entropy")
 
 
-def group_rewards(rewards):
+def group_rewards(rewards, *, include_contact=False):
     """Group already weighted, dt-integrated rewards; retain every term."""
     members = (
         ("lin_vel_xy",),
@@ -33,6 +33,8 @@ def group_rewards(rewards):
         ("leg_motor_pos",),
         ("feet_air_time",),
     )
+    if include_contact:
+        members = members[:4] + (("feet_contact",),) + members[4:]
     used = {name for group in members for name in group}
     zero = jp.zeros_like(next(iter(rewards.values())))
     grouped = [
@@ -168,7 +170,19 @@ def gaussian_kl_old_to_new(old_mean, old_std, new_mean, new_std):
     return jp.sum(0.5 * (ratio**2 + shift**2 - 1) - jp.log(ratio), axis=-1)
 
 
-def make_actor_attribution(networks, settings, hip_indices, forward_sign):
+def reference_frequency_amplitude(targets, phase, mask):
+    """Hip-angle harmonic amplitude at the reference clock, allowing phase lag."""
+    basis = jp.stack([jp.sin(2 * jp.pi * phase), jp.cos(2 * jp.pi * phase)], axis=-1)
+    count = jp.maximum(mask.sum(), 1)
+    basis -= jp.sum(basis * mask[..., None], axis=(0, 1)) / count
+    covariance = jp.einsum("tbi,tbj,tb->ij", basis, basis, mask) / count
+    covariance += jp.eye(2, dtype=targets.dtype) * 1e-8
+    rhs = jp.einsum("tbi,tbj,tb->ij", basis, targets, mask) / count
+    coefficients = jp.linalg.solve(covariance, rhs)
+    return jp.sqrt(jp.sum(coefficients**2, axis=0) + 1e-12)
+
+
+def make_actor_attribution(networks, settings, hip_indices, forward_sign, *, reference_frequency=False):
     """Cache native-dtype model JITs and a separate deterministic float64 JIT."""
     distribution = networks.parametric_action_distribution
     native_loss = partial(losses.compute_ppo_loss, ppo_network=networks, **settings)
@@ -254,6 +268,8 @@ def make_actor_attribution(networks, settings, hip_indices, forward_sign):
                 * signs
                 * 0.25
             )
+            if reference_frequency:
+                return reference_frequency_amplitude(targets, extras["trace"]["phase"], forward)
             return jp.sum(targets * forward[..., None], axis=(0, 1)) / jp.maximum(
                 forward.sum(), 1
             )

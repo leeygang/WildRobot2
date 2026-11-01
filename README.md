@@ -291,6 +291,9 @@ The [reference-contact timing experiment](docs/design/wr2_contact_timing_experim
 prepares a matched 200M run with contact weight 1→3, restoring TB's relative
 contact emphasis against XY/leg weights 15/15. It retains the landing-state
 critic and starts from the same accepted fresh 200M parent.
+The [larger step experiment](docs/design/wr2_larger_step_experiment_20261101.md)
+checks WR2/TB phase response and native PPO updates, then prepares a fresh 200M
+run of the complete contact-3 recipe to test learning its timing from initialization.
 This standard suite commands zero yaw throughout. The
 [experiment](docs/design/wr2_heading_feedback_experiment_20261025.md) retains
 the previous training reward formulas and weights.

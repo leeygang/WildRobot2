@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-11-01
+
+- Prepared v0.38.0 fresh 200M contact-3 initialization comparison for larger
+  steps. All environment/reward/network/PPO settings match the completed
+  contact-3 run; the regular training command omits restoration. Current
+  +66.7M remains retained. See the [experiment and command](docs/design/wr2_larger_step_experiment_20261101.md).
+- Added `diagnose_ppo --phase-command`: fixed forward-conditioned sampling,
+  full native PPO batches pooled from fewer physical environments, explicit
+  contact reward attribution, actor phase-history response and calibrated
+  reference-frequency hip amplitude. Historical diagnostics retain their
+  existing behavior. Eighteen focused checks and native WR2/TB gradient
+  reconstruction pass; fresh 64-transition/16-update initialization and exact
+  checkpoint reload are verified.
+
 ## 2026-10-31
 
 - Prepared v0.37.0 reference-contact timing experiment: `feet_contact` 1→3,
