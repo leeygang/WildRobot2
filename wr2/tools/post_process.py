@@ -448,6 +448,27 @@ def build_model(robot_dir: Path) -> tuple[Path, Path, Path, Path]:
         if not required.exists():
             raise FileNotFoundError(required)
 
+    tree = _parse_xml(raw_model)
+    root = tree.getroot()
+    order = _read_actuator_order(order_path)
+    # Reject disconnected/incomplete exports before replacing any mesh assets.
+    free_joints = root.findall("worldbody//freejoint") + root.findall(
+        "worldbody//joint[@type='free']"
+    )
+    if len(free_joints) != 1 or root.find(
+        f"worldbody/body[@name='{ROOT_BODY_NAME}']/freejoint[@name='{ROOT_JOINT_NAME}']"
+    ) is None:
+        raise ValueError(
+            f"Expected a single {ROOT_JOINT_NAME} in the complete robot export; "
+            f"found {len(free_joints)} free joints. Re-export the connected assembly."
+        )
+    _normalize_body_names(root)
+    _reorder_actuators(root, order)
+    for mesh in root.findall("asset/mesh"):
+        source = raw_assets / mesh.get("file", "")
+        if not source.is_file():
+            raise FileNotFoundError(source)
+
     canonical_assets = robot_dir / "assets"
     canonical_assets.mkdir(parents=True, exist_ok=True)
     stl_files = sorted(raw_assets.glob("*.stl"))
@@ -456,14 +477,9 @@ def build_model(robot_dir: Path) -> tuple[Path, Path, Path, Path]:
     for source in stl_files:
         shutil.copy2(source, canonical_assets / source.name)
 
-    tree = _parse_xml(raw_model)
-    root = tree.getroot()
-    order = _read_actuator_order(order_path)
     _inject_auxiliary_xml(root, robot_dir)
     _set_simulation_options(root)
-    _normalize_body_names(root)
     _replace_foot_collisions(root, canonical_assets)
-    _reorder_actuators(root, order)
     _set_home_poses(root, order, canonical_assets)
     _validate_static_contract(root, order)
 

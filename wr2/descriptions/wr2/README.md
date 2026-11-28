@@ -32,6 +32,11 @@ The command copies the raw STL assets into this directory, builds the
 compile-ready `wr2.xml` and `scene.xml`, and runs a two-second standing/contact
 validation. Add `--mass-report` to print every MuJoCo body mass.
 
+Disconnected exports, missing joint/actuator names and missing referenced
+meshes are rejected before copying assets. See the
+[latest CAD import and retraining plan](../../../docs/design/wr2_model_retrain_20261127.md)
+for the current export audit and the fresh 200M walking run preparation.
+
 The `home` pose uses zero radians for all articulated joints and places the
 torso at Z=0.305 m. The `walk_home` training pose bends each hip/ankle by 0.12
 rad and each knee by 0.24 rad while keeping the feet flat. Each foot uses one
