@@ -23,10 +23,10 @@ mass. `foot`, `foot_2`, both lower-leg links and both hip-pitch links have
 `1e-9` kg/inertia placeholders. The legs are disconnected world bodies.
 All STL files actually referenced by the new XML exist. The exporter config
 is unchanged and its ignore rules affect collision geometry, not visuals.
-The local files establish the missing topology, but not its cause in Onshape.
+The follow-up live Onshape/API investigation confirms the cause below.
 
-Check that the updated assembly includes its leg parts and exportable mates,
-then re-export the complete robot into `wr2/descriptions/wr2/onshape_export`.
+Follow the rollback recovery below, then re-export the complete robot into
+`wr2/descriptions/wr2/onshape_export`.
 Post-processing cannot infer missing joint frames, ranges or inertias from
 this file. It must not splice the previous legs into the updated torso.
 
@@ -40,6 +40,58 @@ including the user's raw export. An isolated rebuild of the previous complete
 export reproduces all four generated XML files byte for byte and passes both
 two-second standing/contact checks. The audit is retained locally at
 `results/model_import_20261127/import_audit.json`.
+
+## Confirmed cause and recovery
+
+The source [Part Studio](https://cad.onshape.com/documents/0aff2ee80b9805c46c366c15/w/0fb8e32485c40ba634810d72/e/63872e5423a1bf8daa955958)
+is rolled back after **Extrude 2**, before **Mirror 1**. At captured
+microversion `f6276d609bd5d5a753b6e354`, its feature response reports
+**`rollbackIndex: 5` with 130 features**, and its parts endpoint returns only
+`servo` (`JHD`) and `hip_pitch_right` (`JKD`). All missing-part instances
+reference this same Part Studio in the default configuration.
+
+All 12 named leg mates still exist and are unsuppressed. Each is marked
+**`ERROR`** by Onshape and has only **one** resolved `matedEntity` in the
+assembly structure. The ten surviving non-leg mates have two resolved
+endpoints and `OK` states. This connects the observed loss directly to CAD
+rollback, rather than joint naming, collision filtering or STL simplification.
+
+Exporter 1.9.0 `Assembly.feature_mating_two_occurrences()` skips a mate unless
+it has exactly two nonempty occurrence paths. `RobotBuilder.add_part()` prints
+the supplied `has no partId` warning and returns immediately when
+`instance['partId'] == ''`, before downloading STL or obtaining dynamics.
+Thus rollback removes the parts from the evaluated Part Studio, assembly
+references lose their geometry, leg mates become unresolved, and the exporter
+produces missing meshes plus disconnected links with placeholder inertia.
+
+Offline replays of the **same captured API responses** through the released
+**1.9.0 and 1.8.3** assembly code both reproduce **10 DOFs / 13 roots**.
+Both versions skip an empty-ID foot before any STL request. Executing the
+configured ignore matcher confirms that **both foot visual and foot collision
+geometry are allowed**; other parts retain visuals. Downgrading the exporter
+or installing pymeshlab cannot restore this snapshot's missing geometry.
+
+Recovery:
+
+1. Open the linked Part Studio, right-click the rollback bar and choose
+   **Roll to end** (after the last feature, currently **Chamfer 8**).
+2. Let the model regenerate. Confirm the foot, waist, both lower-leg links,
+   hip-pitch/roll parts and knee links return. Check the main assembly's 12
+   leg mates recover their references and clear their errors. Repair individual
+   references only if errors remain after rolling forward.
+3. Repeat the export with the existing configuration. Require **22 DOFs / one
+   root**, **21 actuators**, a foot STL, and no empty-ID leg/waist parts;
+   then run the import and training preparation below.
+
+Captured assembly/features/mate values, source Part Studio parts/features,
+the exact released exporter source, and both offline replay scripts/logs are
+retained under `results/onshape_export_debug_20261127/`. This investigation
+uses read-only API requests and does not change the cloud CAD state.
+
+References: [Onshape's rollback-bar documentation](https://cad.onshape.com/help/Content/feature_list.htm)
+states that features below the bar become temporarily suppressed;
+[onshape-to-robot source](https://github.com/rhoban/onshape-to-robot),
+`assembly.py:1046` and `robot_builder.py:299` in the downloaded 1.9.0 release.
 
 ## Preparation and validation
 
