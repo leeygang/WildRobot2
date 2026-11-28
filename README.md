@@ -5,9 +5,10 @@ WildRobot hardware generation.
 
 The repository contains the canonical WR2 MuJoCo model, a versioned
 action/observation contract, and the first flat-ground MJX walking environment
-with ToddlerBot-aligned RSL-RL and Brax PPO backends. A bench-only HTD-45H
-qualification driver is included; full
-robot hardware drivers and policy deployment remain future phases.
+with ToddlerBot-aligned RSL-RL and Brax PPO backends. The Raspberry Pi runtime
+provides CPU ONNX inference, three USB HTD-45H bus workers and SPI BNO085 feedback.
+Physical calibration and timing qualification precede supported policy trials;
+see [runtime setup, export and validation](docs/design/runtime.md).
 
 ## Architecture
 

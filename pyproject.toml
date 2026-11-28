@@ -46,6 +46,19 @@ hardware = [
     "adafruit-circuitpython-bno08x",
     "pyserial",
 ]
+runtime = [
+    # ONNX Runtime 1.24+ no longer ships CPython 3.10 wheels.
+    "onnxruntime>=1.18,<1.24; python_version < '3.11'",
+    "onnxruntime>=1.18,<2; python_version >= '3.11'",
+    "pyserial>=3.5",
+    "spidev>=3.6; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'armv7l')",
+    "rpi-gpio>=0.7.1; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'armv7l')",
+]
+export = [
+    "onnx>=1.16,<2",
+    "onnxruntime>=1.18,<1.24; python_version < '3.11'",
+    "onnxruntime>=1.18,<2; python_version >= '3.11'",
+]
 sysid = [
     "mujoco>=3.3,<4",
     "pyserial>=3.5",

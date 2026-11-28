@@ -4,6 +4,13 @@ The policy must see the same semantic signals in MJX and on the physical robot.
 Backend-specific raw values are converted into this contract before policy
 preprocessing.
 
+The deployed Brax Paper recipe has a distinct `wr2_paper_euler_v1` contract:
+Euler angles, TB-scaled signals, tanh-normal actions and recorded reference
+poses. Its exporter and Raspberry Pi runtime are described in
+[`runtime.md`](runtime.md). The generic projected-gravity helpers below remain
+the interface for the earlier non-Paper recipe; they must not preprocess Paper
+checkpoints.
+
 The current six-DOF model revision is `wr2_proprio_v5`. See
 [the import guide](hip_yaw_model_import.md) for geometry, CAD mass validation
 and fresh-training requirements. Old ten-action checkpoints are incompatible.
@@ -344,8 +351,8 @@ Before hardware deployment, complete the remaining gates:
 1. characterize WR2 servos under representative leg loads and fit the
    randomization distributions;
 2. characterize the installed BNO085 noise, mounting error, and latency;
-3. add policy export plus a runtime adapter that reproduces the v5 action and
-   observation contract;
+3. use the available Paper policy exporter/runtime and qualify the installed
+   feedback and command timing against the exported checkpoint contract;
 4. verify CAD mass against hardware, train standing and signed XY walking,
    then evaluate multiple seeds with
    perturbations and held-out dynamics; and

@@ -1,0 +1,260 @@
+"""SPI BNO085 game-vector/gyro acquisition, adapted from WildRobot's driver.
+
+SH-2/SHTP framing and the installed two-byte SPI header tolerance follow
+WildRobot runtime/wr_runtime/hardware/bno085.py::_BNO08XSPIPacketDriver.
+Only received sensor reports advance freshness, including stationary reports.
+"""
+
+from collections import deque
+from dataclasses import dataclass
+import struct
+import threading
+import time
+
+import numpy as np
+
+from wr2.sensing.imu import canonicalize_sensor_sample
+
+
+@dataclass(frozen=True)
+class ImuReading:
+    quaternion: np.ndarray
+    angular_velocity: np.ndarray
+    quaternion_time_s: float
+    gyro_time_s: float
+
+
+def packet_prefix(raw, skip_bytes):
+    for offset in range(min(skip_bytes, len(raw) - 4) + 1):
+        length, channel, sequence = struct.unpack_from("<HBB", raw, offset)
+        if 4 <= length <= 512 and channel < 6:
+            payload = raw[offset + 4 : offset + length]
+            return channel, sequence, payload, length - 4 - len(payload)
+    raise ValueError(f"Invalid BNO085 SHTP header: {raw.hex()}")
+
+
+class SpiSensor:
+    def __init__(self, config):
+        self.config = config
+        self.spi = self.gpio = None
+        self.sequence = [0] * 6
+        self.pending = deque()
+        self.features = set()
+        self.readings = {}
+        self.report_sequence = {}
+        self.product_ready = False
+
+    def open(self):
+        import RPi.GPIO as GPIO
+        import spidev
+
+        self.gpio = GPIO
+        c = self.config
+        GPIO.setmode(GPIO.BCM)
+        GPIO.setup(c["int_pin"], GPIO.IN, pull_up_down=GPIO.PUD_UP)
+        for pin in (c["cs_pin"], c["reset_pin"], c["wake_pin"]):
+            GPIO.setup(pin, GPIO.OUT, initial=GPIO.HIGH)
+        self.spi = spidev.SpiDev()
+        self.spi.open(0, 0 if c["cs_pin"] == 8 else 1)
+        self.spi.max_speed_hz = c["baudrate"]
+        self.spi.mode, self.spi.no_cs = 3, True
+        self.pin("reset_pin", False)
+        time.sleep(0.02)
+        self.pin("reset_pin", True)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            self.poll()
+            time.sleep(0.002)
+        self.send(2, bytes([0xF9, 0]))
+        self.wait_for(lambda: self.product_ready, "product ID")
+        for report in (0x08, 0x02):
+            payload = bytearray(17)
+            payload[0:2] = bytes([0xFD, report])
+            struct.pack_into("<I", payload, 5, round(1_000_000 / c["sampling_hz"]))
+            self.send(2, payload)
+            self.wait_for(lambda: report in self.features, f"sensor feature {report}")
+
+    def wait_for(self, ready, label):
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            self.poll()
+            if ready():
+                return
+            time.sleep(0.002)
+        raise RuntimeError(f"BNO085 timed out enabling {label}")
+
+    def pin(self, name, value):
+        self.gpio.output(self.config[name], self.gpio.HIGH if value else self.gpio.LOW)
+
+    def ready(self):
+        return self.gpio.input(self.config["int_pin"]) == self.gpio.LOW
+
+    def read_packet(self):
+        self.pin("cs_pin", False)
+        try:
+            raw = bytes(self.spi.xfer2([0] * (4 + self.config["read_skip_bytes"])))
+            channel, sequence, payload, remaining = packet_prefix(
+                raw, self.config["read_skip_bytes"]
+            )
+            if remaining:
+                payload += bytes(self.spi.xfer2([0] * remaining))
+            return channel, sequence, payload
+        finally:
+            self.pin("cs_pin", True)
+
+    def send(self, channel, payload):
+        tx = (
+            struct.pack("<HBB", len(payload) + 4, channel, self.sequence[channel])
+            + payload
+        )
+        self.pin("wake_pin", False)
+        time.sleep(0.002)
+        deadline = time.monotonic() + 0.5
+        while not self.ready():
+            if time.monotonic() > deadline:
+                self.pin("wake_pin", True)
+                raise RuntimeError("BNO085 did not acknowledge SPI wake")
+            time.sleep(0.0005)
+        self.pin("cs_pin", False)
+        try:
+            raw = bytes(self.spi.xfer2(list(tx[:4])))
+            self.pin("wake_pin", True)
+            raw += bytes(self.spi.xfer2(list(tx[4:])))
+            # SPI is full duplex; retain a report received during the write.
+            if raw and any(raw):
+                try:
+                    received = packet_prefix(raw, self.config["read_skip_bytes"])
+                except ValueError:
+                    received = None  # An idle full-duplex transfer has no SHTP packet.
+                if received is not None:
+                    channel_rx, sequence_rx, body, remaining = received
+                    if remaining:
+                        body += bytes(self.spi.xfer2([0] * remaining))
+                    self.pending.append((channel_rx, sequence_rx, body))
+        finally:
+            self.pin("cs_pin", True)
+            self.pin("wake_pin", True)
+        self.sequence[channel] = (self.sequence[channel] + 1) % 256
+
+    def handle_packet(self, channel, sequence, payload, received_s):
+        if not payload:
+            return
+        if channel == 2:
+            if payload[0] == 0xF8:
+                self.product_ready = True
+            elif payload[0] == 0xFC and len(payload) >= 17:
+                self.features.add(payload[1])
+            return
+        if channel not in (3, 4):
+            return
+        cursor = 0
+        while cursor < len(payload):
+            report = payload[cursor]
+            if report in (0xFB, 0xFA):
+                if cursor + 5 > len(payload):
+                    raise ValueError("Truncated BNO085 timestamp")
+                cursor += 5
+                continue
+            length = {0x02: 10, 0x08: 12}.get(report)
+            if length is None:
+                raise ValueError(f"Unexpected BNO085 sensor report {report:#x}")
+            record = payload[cursor : cursor + length]
+            if len(record) != length:
+                raise ValueError("Truncated BNO085 sensor report")
+            # The report's sequence, rather than its value, identifies a fresh sample.
+            if self.report_sequence.get(report) != record[1]:
+                self.report_sequence[report] = record[1]
+                count, scale = (3, 2**-9) if report == 2 else (4, 2**-14)
+                values = (
+                    np.asarray(
+                        struct.unpack_from("<" + "h" * count, record, 4),
+                        dtype=np.float32,
+                    )
+                    * scale
+                )
+                self.readings[report] = (values, received_s, record[2] & 3)
+            cursor += length
+
+    def poll(self):
+        for _ in range(32):
+            if self.pending:
+                packet = self.pending.popleft()
+            elif self.ready():
+                packet = self.read_packet()
+            else:
+                return
+            self.handle_packet(*packet, time.monotonic())
+
+    def sample(self, mount):
+        if 8 not in self.readings or 2 not in self.readings:
+            return None
+        quat, quat_time, quat_accuracy = self.readings[8]
+        gyro, gyro_time, _ = self.readings[2]
+        if quat_accuracy == 0:
+            return None
+        canonical = canonicalize_sensor_sample(
+            sensor_to_world_quat_wxyz=quat[[3, 0, 1, 2]],
+            angular_velocity_sensor_rad_s=gyro,
+            sensor_to_torso_quat_wxyz=mount,
+        )
+        return ImuReading(
+            canonical.torso_to_world_quat_wxyz,
+            canonical.angular_velocity_torso_rad_s,
+            quat_time,
+            gyro_time,
+        )
+
+    def close(self):
+        if self.spi is not None:
+            self.spi.close()
+        if self.gpio is not None:
+            self.gpio.cleanup(
+                [
+                    self.config[name]
+                    for name in ("cs_pin", "int_pin", "reset_pin", "wake_pin")
+                ]
+            )
+
+
+class Bno085Worker:
+    def __init__(self, sensor, mount):
+        self.sensor, self.mount = sensor, mount
+        self.latest = None
+        self.error = None
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(target=self.run, name="bno085", daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def run(self):
+        try:
+            self.sensor.open()
+            while not self.stop_event.is_set():
+                self.sensor.poll()
+                reading = self.sensor.sample(self.mount)
+                with self.lock:
+                    self.latest = reading
+                self.stop_event.wait(0.001)
+        except Exception as exc:
+            self.error = str(exc)
+        finally:
+            try:
+                self.sensor.close()
+            except Exception as exc:
+                self.error = str(exc)
+
+    def read(self):
+        if self.error:
+            raise RuntimeError(f"BNO085 worker failed: {self.error}")
+        with self.lock:
+            return self.latest
+
+    def close(self):
+        self.stop_event.set()
+        if self.thread.ident is None:
+            return
+        self.thread.join(timeout=4)
+        if self.thread.is_alive():
+            raise RuntimeError("BNO085 worker did not stop")
