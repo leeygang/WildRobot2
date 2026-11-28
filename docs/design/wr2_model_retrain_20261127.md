@@ -205,14 +205,47 @@ Current local TB 2xc also compiles with one free base. Its model has
 Those values differ from the frozen TB Paper comparator used by the previous
 WR2 runs; do not mix their geometry or normalization in an experiment.
 
-## First retraining run
+## Retraining initialization
 
-Start **fresh for 200M transitions**, seed 3, with 16 evaluations including
-initial parameters, retaining every learned checkpoint and best/final policies.
-Use the prepared `ppo_walking_cad20261127.yaml`, derived from
-`ppo_walking_contact3_fresh.yaml` with the refreshed geometry/size values. Give the
-run a unique model-specific ID and record its effective config and model hash.
-Do not restore an older model's checkpoint even if its tensor shapes match.
+**Fresh initialization is optional for this CAD update.** The current best
+contact-3 checkpoint, `checkpoints/000066682880` in
+`results/wr2_walking/wr2_paper_contact3_20261031_141445_seed3`, has the same
+1005 actor inputs, 1521 critic inputs and twelve actions as the imported model.
+The actual Brax restore path loads it without input expansion; all parameters
+and actor/critic outputs on shape-check inputs are finite. Network, rewards
+and randomization match the new config. These checks establish compatibility,
+not walking performance on the new dynamics.
+
+The mass change is **-3.93%**, within the previous body's 0.8–1.2 mass
+randomization, and speed/time normalization changes by **+0.79%**. Geometry,
+joint limits and reference pose also changed, so mass randomization alone
+cannot establish successful transfer. Evaluate the frozen best policy on the
+new model/config first, covering standing, forward 0.10/0.15/0.20 TB m/s and
+XY/turn transitions with the existing independent seeds and metrics. If that
+baseline remains usable, **continue for 200M additional transitions**, seed 3,
+with 16 evaluations and every intermediate checkpoint retained.
+
+Use `ppo_walking_cad20261127.yaml` for either initialization, with an explicit
+run ID distinguishing continuation from fresh. Brax restores actor, critic
+and normalizer parameters while starting new Adam state and run counters;
+this is parameter warm-starting rather than resuming the original optimizer.
+Report the source policy's prior 266.7M transitions separately from the new
+model's additional budget. RSL-RL's existing exact-resume geometry guard is
+unchanged; the accepted checkpoint uses Brax.
+
+The earlier fresh-run proposal tested whether resetting the inherited fast
+gait improves reference timing. Selected WR2 requests were about 2.1 TB Hz
+versus the reference's 1.37 and TB Paper's approximately 1.4 Hz, but that
+diagnostic did not prove continuation cannot improve it. Keep fresh 200M as
+an initialization comparison if needed; CAD replacement itself does not
+require discarding a compatible policy. A controlled fresh/continuation
+comparison must use the same new model and recipe.
+
+The local TB Paper trainer also accepts `restore_checkpoint_path` in its
+native PPO call (`train_mjx.py:592`), so ToddlerBot alignment permits
+continuation. WR2's matching path is `train.py:1283` and
+`ppo.py:120`; the checkpoint restore check was run on the actual selected
+Orbax directory, rather than inferred from file names.
 
 Keep native Brax PPO, the 512/256/128 actor/critic, 12 leg actions, 0.25-rad
 residual scale, TB preview reference, noise/randomization and solver settings.
@@ -238,8 +271,13 @@ the GPU, run:
 uv run --locked --python 3.10 --extra training python -m wr2.locomotion.train \
   --config wr2/locomotion/configs/ppo_walking_cad20261127.yaml \
   --num-timesteps 200000000 --num-evals 16 \
-  --run-id wr2_cad20261127_contact3_fresh_seed3
+  --restore-checkpoint \
+    results/wr2_walking/wr2_paper_contact3_20261031_141445_seed3/checkpoints/000066682880 \
+  --run-id wr2_cad20261127_contact3_continue_seed3
 ```
+
+For the separate fresh-initialization experiment, omit `--restore-checkpoint`
+and use `--run-id wr2_cad20261127_contact3_fresh_seed3`.
 
 ## Evaluation and selection
 
