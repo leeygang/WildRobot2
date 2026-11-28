@@ -194,11 +194,20 @@ def _foot_mesh_bounds(model, data, side: str):
     import numpy as np
 
     body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"{side}_foot")
-    mesh_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_MESH, "foot")
-    geoms = np.flatnonzero((model.geom_bodyid == body_id) & (model.geom_dataid == mesh_id))
-    if body_id < 0 or mesh_id < 0 or geoms.size == 0:
+    mesh_ids = [
+        i for i in range(model.nmesh)
+        if mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_MESH, i).split("__", 1)[0] == "foot"
+    ]
+    geoms = np.flatnonzero(
+        (model.geom_bodyid == body_id)
+        & (model.geom_type == mujoco.mjtGeom.mjGEOM_MESH)
+        & (model.geom_group == 2)
+        & np.isin(model.geom_dataid, mesh_ids)
+    )
+    if body_id < 0 or geoms.size != 1:
         raise ValueError(f"Cannot identify {side} foot visual mesh")
     geom_id = int(geoms[0])
+    mesh_id = int(model.geom_dataid[geom_id])
     start, count = int(model.mesh_vertadr[mesh_id]), int(model.mesh_vertnum[mesh_id])
     world_vertices = (
         model.mesh_vert[start : start + count] @ data.geom_xmat[geom_id].reshape(3, 3).T
@@ -221,6 +230,11 @@ def _replace_foot_collisions(root: ET.Element, assets: Path) -> None:
         if body is None:
             raise ValueError(f"Missing normalized {side}_foot body")
         center, size, body_id = _foot_mesh_bounds(model, data, side)
+        foot_visual = next(
+            geom for geom in body.findall("geom")
+            if geom.get("class") == "visual"
+            and geom.get("mesh", "").split("__", 1)[0] == "foot"
+        )
         down = data.xmat[body_id].reshape(3, 3).T @ np.asarray([0.0, 0.0, -1.0])
         sole_axis = int(np.argmax(np.abs(down)))
         site_position = center.copy()
@@ -243,7 +257,7 @@ def _replace_foot_collisions(root: ET.Element, assets: Path) -> None:
                     "pos": _numbers(center),
                     "size": _numbers(size),
                     "friction": "1 0.005 0.0001",
-                    "material": "foot_material",
+                    "material": foot_visual.attrib["material"],
                 },
             )
         )

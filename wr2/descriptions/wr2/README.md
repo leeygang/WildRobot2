@@ -37,8 +37,9 @@ meshes are rejected before copying assets. See the
 [latest CAD import and retraining plan](../../../docs/design/wr2_model_retrain_20261127.md)
 for the current export audit and the fresh 200M walking run preparation.
 
-The `home` pose uses zero radians for all articulated joints and places the
-torso at Z=0.305 m. The `walk_home` training pose bends each hip/ankle by 0.12
+The `home` pose uses zero radians for all articulated joints and derives root
+height from the CAD foot boxes (currently Z=0.293094263 m). The `walk_home`
+training pose bends each hip/ankle by 0.12
 rad and each knee by 0.24 rad while keeping the feet flat. Each foot uses one
 box-shaped collision geometry and a named foot-center site, following
 ToddlerBot's foot-contact convention.
@@ -50,19 +51,21 @@ Current generated artifacts:
 - `wr2_mjx.xml`: sensor-free MJX training model.
 - `scene_mjx.xml`: floor wrapper for `wr2_mjx.xml`.
 
-The later actuator-modeling phase may derive a torque-actuated variant after
-loaded HTD-45H system identification is complete.
+The MJX variant uses torque actuators; the training environment applies the
+explicit PD and torque/speed envelope on every physics step, following TB.
 
 ## Training smoke test
 
 Install the training extra and JIT-compile reset plus 20 policy steps:
 
 ```bash
-uv run --extra training python -m wr2.locomotion.train --smoke
+uv run --extra training python -m wr2.locomotion.train \
+    --config wr2/locomotion/configs/ppo_walking_cad20261127.yaml --smoke
 ```
 
-The initial environment uses `scene_mjx.xml`, the `walk_home` keyframe, the
-17-channel WR1-compatible policy order, and leg-only actuation. See
+The environment uses `scene_mjx.xml`, the `walk_home` keyframe, all 21 actuator
+coordinates in observations and twelve leg actions. The updated-model recipe
+is `wr2/locomotion/configs/ppo_walking_cad20261127.yaml`. See
 `docs/design/training_interface.md` for the observation contract and training
 gates.
 

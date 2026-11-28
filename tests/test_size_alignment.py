@@ -80,6 +80,10 @@ def aligned_env():
     nominal = replace(
         cfg.environment, zero_command_probability=1., turn_command_probability=0.,
         randomization=replace(cfg.environment.randomization, enabled=False),
+        # Keep the historical clock oracle, but use the imported model's load scale.
+        contact_force_threshold_n=load_training_config(
+            CONFIGS / "ppo_walking_cad20261127.yaml"
+        ).environment.contact_force_threshold_n,
     )
     with patch("wr2.locomotion.walking_env.PaperWalkReference", reference):
         return WR2WalkingEnv(
@@ -97,9 +101,14 @@ def test_nominal_body_weight_threshold_uses_summed_solver_force(aligned_env):
         geom2=jp.asarray([env._foot_geom_ids[0]] * 2 + [env._foot_geom_ids[1]] * 2),
         dist=jp.full(4, 0.001),
     ))
-    forces = jp.zeros((4, 6)).at[:, 2].set(jp.asarray([.4, .4, .3, .3]))
+    threshold = env.config.contact_force_threshold_n
+    forces = jp.zeros((4, 6)).at[:, 2].set(
+        threshold * jp.asarray([.6, .7, .4, .5])
+    )
     np.testing.assert_array_equal(env._foot_contact(pipeline, forces), [True, False])
-    np.testing.assert_allclose(env._foot_vertical_forces(pipeline, forces), [.8, .6])
+    np.testing.assert_allclose(
+        env._foot_vertical_forces(pipeline, forces), threshold * np.asarray([1.3, .9])
+    )
 
 
 def test_landing_payment_remains_once_and_discount_equivalent(aligned_env):

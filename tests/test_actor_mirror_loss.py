@@ -27,12 +27,30 @@ class ActorMirrorLossTest(unittest.TestCase):
     def setUpClass(cls):
         cls.config = load_training_config(TRIAL)
         robot = RobotDescription.load(include_local_calibration=False)
+        cls.cad_robot = robot
+        # Loss algebra uses a symmetric fixture. The imported CAD's right
+        # ankle zero offset is tested separately against the production guard.
+        left_ankle = next(m for m in robot.motors if m.name == "left_ankle_roll")
+        robot = replace(robot, motors=tuple(
+            replace(m, lower_limit_rad=-left_ankle.upper_limit_rad,
+                    upper_limit_rad=-left_ankle.lower_limit_rad)
+            if m.name == "right_ankle_roll" else m for m in robot.motors
+        ))
         cls.base_env = SimpleNamespace(
             robot=robot,
             config=cls.config.environment,
             _active_indices=robot.active_actuator_indices(("leg",)),
         )
         cls.mirror = ActorMirror.from_environment(cls.base_env, "cpu")
+
+    def test_imported_cad_offset_rejects_exact_actor_mirror(self):
+        env = SimpleNamespace(
+            robot=self.cad_robot,
+            config=self.config.environment,
+            _active_indices=self.base_env._active_indices,
+        )
+        with self.assertRaisesRegex(ValueError, "reflected safe joint limits"):
+            ActorMirror.from_environment(env, "cpu")
 
     def make_trainer(self, *, coefficient=1.0, restore=None):
         config = replace(
@@ -446,7 +464,7 @@ class ActorMirrorLossTest(unittest.TestCase):
         self.assertEqual(metrics["training/mirror_loss_weighted"], 1.0)
         self.assertEqual(metrics["training/total_loss"], 2.0)
 
-    def test_mirrored_residuals_produce_mirrored_clipped_physical_targets(self):
+    def test_mirrored_residuals_produce_mirrored_clipped_fixture_targets(self):
         from wr2.locomotion.symmetry import joint_reflection
         import mujoco
 

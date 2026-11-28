@@ -5,7 +5,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from wr2.tools.post_process import ROBOT_DIR, build_model
+from wr2.tools.post_process import ROBOT_DIR, _compile_root, _replace_foot_collisions, build_model
 
 
 class PostProcessTest(unittest.TestCase):
@@ -24,7 +24,7 @@ class PostProcessTest(unittest.TestCase):
         (self.raw_dir / "scene.xml").write_bytes((ROBOT_DIR / "scene.xml").read_bytes())
         for name in ("wr2.xml", "scene.xml", "wr2_mjx.xml", "scene_mjx.xml"):
             (self.robot_dir / name).write_bytes(b"previous model")
-        (self.robot_dir / "assets/part_4.stl").write_bytes(b"previous mesh")
+        (self.robot_dir / "assets/htd_45h_1circle.stl").write_bytes(b"previous mesh")
 
     def assert_rejected_without_staging(self, exception, message):
         ET.ElementTree(self.root).write(self.raw_dir / "wr2.xml")
@@ -58,8 +58,45 @@ class PostProcessTest(unittest.TestCase):
         self.assert_rejected_without_staging(ValueError, "left_hip_yaw")
 
     def test_missing_raw_mesh_cannot_reuse_previous_asset(self):
-        (self.raw_dir / "assets/part_4.stl").unlink()
-        self.assert_rejected_without_staging(FileNotFoundError, "part_4.stl")
+        (self.raw_dir / "assets/htd_45h_1circle.stl").unlink()
+        self.assert_rejected_without_staging(FileNotFoundError, "htd_45h_1circle.stl")
+
+
+class FootMeshImportTest(unittest.TestCase):
+    def test_configuration_suffix_preserves_foot_box_and_material(self):
+        import numpy as np
+
+        for name in ("foot", "foot__configuration_default", "foot__variant"):
+            with self.subTest(mesh_name=name):
+                root = ET.parse(ROBOT_DIR / "wr2.xml").getroot()
+                mesh = next(
+                    m for m in root.findall("asset/mesh")
+                    if Path(m.get("file")).stem.split("__", 1)[0] == "foot"
+                )
+                old_name = mesh.get("name", Path(mesh.get("file")).stem)
+                mesh.set("name", name)
+                material = root.find(f"asset/material[@name='{old_name}_material']")
+                material.set("name", f"{name}_material")
+                for geom in root.findall(".//geom"):
+                    if geom.get("mesh") == old_name:
+                        geom.set("mesh", name)
+                    if geom.get("material") == f"{old_name}_material":
+                        geom.set("material", f"{name}_material")
+                expected = {
+                    side: root.find(f".//geom[@name='{side}_foot_collision']").attrib.copy()
+                    for side in ("left", "right")
+                }
+                _replace_foot_collisions(root, ROBOT_DIR / "assets")
+                _compile_root(root, ROBOT_DIR / "assets")
+                for side in ("left", "right"):
+                    box = root.find(f".//geom[@name='{side}_foot_collision']")
+                    for field in ("pos", "size"):
+                        np.testing.assert_allclose(
+                            np.fromstring(box.get(field), sep=" "),
+                            np.fromstring(expected[side][field], sep=" "),
+                            atol=1e-8, rtol=0,
+                        )
+                    self.assertEqual(box.get("material"), f"{name}_material")
 
 
 if __name__ == "__main__":
