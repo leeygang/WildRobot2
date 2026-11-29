@@ -10,7 +10,14 @@ uv run --no-sync python -m wr2.tools.servo_setup
 
 Use `--config PATH` to select a different hardware file. The default is
 `wr2/descriptions/wr2/motors.yml`; an absent file is initialized from the tracked
-`hardware.example.yml` after successful servo detection.
+`motors.yml.example` after successful servo detection.
+
+`motors.yml` is local to the physical robot and ignored by Git. To initialize it
+explicitly before running setup, copy the template once from the checkout root:
+
+```bash
+cp -n wr2/descriptions/wr2/motors.yml.example wr2/descriptions/wr2/motors.yml
+```
 
 The interactive sequence is:
 

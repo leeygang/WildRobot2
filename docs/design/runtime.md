@@ -82,7 +82,7 @@ WildRobot Ubuntu setup. Stable USB by-id/by-path names prevent port reordering.
 
 ```bash
 uv sync --locked --python 3.10 --extra runtime
-cp wr2/descriptions/wr2/hardware.example.yml wr2/descriptions/wr2/motors.yml
+cp wr2/descriptions/wr2/motors.yml.example wr2/descriptions/wr2/motors.yml
 ```
 
 `motors.yml` is ignored by Git. Fill the physical IDs, directions, electrical

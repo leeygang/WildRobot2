@@ -21,7 +21,7 @@ from wr2.sim.robot import DESCRIPTION_ROOT
 
 
 DEFAULT_CONFIG = DESCRIPTION_ROOT / "wr2" / "motors.yml"
-TEMPLATE = DESCRIPTION_ROOT / "wr2" / "hardware.example.yml"
+TEMPLATE = DESCRIPTION_ROOT / "wr2" / "motors.yml.example"
 TRAVEL_DEG = 240.0
 MAX_UNIT = 1000
 MOVE_SPEED_DEG_S = 20.0  # WildRobot's isolated-servo setup speed.
@@ -326,7 +326,7 @@ def main():
         "--config",
         type=Path,
         default=DEFAULT_CONFIG,
-        help="Local motors.yml; initializes from hardware.example.yml if absent",
+        help="Local motors.yml; initializes from motors.yml.example if absent",
     )
     args = parser.parse_args()
 

@@ -63,6 +63,26 @@ def replies(values):
     return lambda prompt: next(values)
 
 
+def test_copied_motors_example_can_bootstrap_setup(tmp_path):
+    path = tmp_path / "motors.yml"
+    path.write_text(
+        (servo_setup.DESCRIPTION_ROOT / "wr2" / "motors.yml.example").read_text()
+    )
+    bus = FakeBus()
+    servo_setup.setup(
+        path,
+        ports=["/dev/ttyACM0"],
+        bus_factory=lambda port: bus,
+        input_fn=replies(["1", "1", "y", "q"]),
+    )
+    config = yaml.safe_load(path.read_text())
+    assert config["boards"]["left_leg"]["port"] == "/dev/ttyACM0"
+    assert len(config["motors"]) == 21
+    assert config["spi"]["sampling_hz"] == 50
+    assert not config["timing"]["qualified"]
+    assert not bus.writes and bus.closed
+
+
 def test_complete_setup_maps_board_and_joint_then_moves(tmp_path, capsys):
     bus = FakeBus()
     path = tmp_path / "motors.yml"
