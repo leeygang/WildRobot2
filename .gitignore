@@ -20,6 +20,7 @@ wandb/
 
 # Per-robot calibration is local to each physical build.
 wr2/descriptions/*/motors.yml
+wr2/descriptions/*/motors.yml.bak
 
 # Temporary raw Onshape API dumps used for model diagnostics.
 wr2/descriptions/*/onshape_export/onshape_raw/

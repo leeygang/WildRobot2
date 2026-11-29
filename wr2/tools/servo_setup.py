@@ -1,0 +1,350 @@
+"""Discover a USB board and set the ID or position of one isolated HTD-45H.
+
+References: WildRobot runtime/scripts/{calibrate,set_sysid_servo_id}.py;
+HTD-45H User Manual p.5 and Hiwonder Bus Servo Communication Protocol pp.4–5.
+"""
+
+import argparse
+import copy
+import math
+import os
+from pathlib import Path
+import shutil
+import signal
+import tempfile
+import time
+
+import yaml
+
+from wr2.actuation.htd45h import Htd45hBus, SerialTransport, SerialTransportConfig
+from wr2.sim.robot import DESCRIPTION_ROOT
+
+
+DEFAULT_CONFIG = DESCRIPTION_ROOT / "wr2" / "motors.yml"
+TEMPLATE = DESCRIPTION_ROOT / "wr2" / "hardware.example.yml"
+TRAVEL_DEG = 240.0
+MAX_UNIT = 1000
+MOVE_SPEED_DEG_S = 20.0  # WildRobot's isolated-servo setup speed.
+
+
+def detect_usb_serial_ports():
+    """Use WildRobot's stable-path preference; no servo writes during discovery."""
+    from serial.tools import list_ports
+
+    ports, seen = [], set()
+    for info in list_ports.comports():
+        if info.vid is None and "USB" not in str(info.hwid).upper():
+            continue
+        device = Path(info.device)
+        resolved = device.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        directories = [Path("/dev/serial/by-id"), Path("/dev/serial/by-path")]
+        if not info.serial_number:
+            directories.reverse()
+        stable = str(device)
+        for directory in directories:
+            if directory.is_dir():
+                match = next(
+                    (p for p in sorted(directory.iterdir()) if p.resolve() == resolved),
+                    None,
+                )
+                if match is not None:
+                    stable = str(match)
+                    break
+        ports.append(stable)
+    return sorted(ports)
+
+
+def prompt_int(prompt, lower, upper, input_fn):
+    while True:
+        raw = input_fn(f"{prompt} [{lower}–{upper}, q to cancel]: ").strip()
+        if raw.lower() == "q":
+            raise KeyboardInterrupt("Cancelled")
+        try:
+            value = int(raw)
+        except ValueError:
+            value = None
+        if value is not None and lower <= value <= upper:
+            return value
+        print(f"Enter an integer from {lower} to {upper}.")
+
+
+def select_board(config, ports, input_fn):
+    if not ports:
+        raise RuntimeError("No USB serial ports detected")
+    boards = config["boards"]
+    names = {Path(b["port"]).resolve(): name for name, b in boards.items()}
+    print("Available USB board ports:")
+    for i, port in enumerate(ports, 1):
+        print(f"  {i}: {port} => {names.get(Path(port).resolve(), 'unassigned')}")
+    port = ports[prompt_int("Select board port", 1, len(ports), input_fn) - 1]
+    roles = list(boards)
+    print("Board names:")
+    for i, role in enumerate(roles, 1):
+        print(f"  {i}: {role}")
+    role = roles[prompt_int("Assign this port to board", 1, len(roles), input_fn) - 1]
+    if (
+        input_fn(
+            f"Use {port} => {role}, with exactly ONE physical servo connected? [y/N]: "
+        )
+        .strip()
+        .lower()
+        != "y"
+    ):
+        raise KeyboardInterrupt("Board selection cancelled")
+    # A physical board has one role; reject an alias assigned to another role.
+    for other, board in boards.items():
+        if other != role and Path(board["port"]).resolve() == Path(port).resolve():
+            raise ValueError(
+                f"Port is already assigned to {other}; correct that mapping first"
+            )
+    if boards[role]["port"] != port:
+        config["timing"]["qualified"] = False
+    boards[role]["port"] = port
+    return role, port
+
+
+def save_config(path, config):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=path.parent, delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            yaml.safe_dump(config, stream, sort_keys=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.exists():
+            shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    print(f"Saved board/joint mapping: {path}")
+
+
+def detect_single_servo_id(bus):
+    print("Scanning servo IDs 0–253 twice (about four seconds)...")
+    found = set()
+    inventories = []
+    for _ in range(2):
+        inventory = set()
+        for servo_id in range(254):
+            result = bus.read_id(servo_id)
+            if result is not None:
+                if result != servo_id:
+                    raise RuntimeError(
+                        f"Address {servo_id} returned inconsistent ID {result}"
+                    )
+                found.add(servo_id)
+                inventory.add(servo_id)
+        inventories.append(inventory)
+    if len(found) != 1:
+        raise RuntimeError(
+            f"Expected exactly one responding servo; detected {sorted(found)}. Disconnect all other servos."
+        )
+    if any(inventory != found for inventory in inventories):
+        raise RuntimeError(
+            "Servo inventory changed during scanning; check power and wiring"
+        )
+    return found.pop()
+
+
+def change_id(bus, current_id, new_id, sleep_fn):
+    if type(new_id) is not int or not 0 <= new_id <= 253:
+        raise ValueError("Servo ID must be an integer from 0 to 253")
+    if detect_single_servo_id(bus) != current_id:
+        raise RuntimeError("Connected servo changed; restart setup")
+    if new_id == current_id:
+        return current_id
+    bus.write_id(current_id, new_id)
+    sleep_fn(0.2)
+    if bus.read_id(new_id) != new_id or bus.read_id(current_id) is not None:
+        raise RuntimeError(
+            "ID write was sent but verification failed; rescan before any motion"
+        )
+    if detect_single_servo_id(bus) != new_id:
+        raise RuntimeError("Post-write scan did not return only the new ID")
+    print(f"Verified hardware ID: {current_id} -> {new_id}")
+    return new_id
+
+
+def set_position(bus, servo_id, target, input_fn, sleep_fn):
+    if type(target) is not int or not 0 <= target <= MAX_UNIT:
+        raise ValueError("Position must be an integer from 0 to 1000")
+    if detect_single_servo_id(bus) != servo_id:
+        raise RuntimeError("Connected servo changed; restart setup")
+    limits = bus.read_angle_limits(servo_id)
+    if limits is None or not 0 <= limits[0] < limits[1] <= MAX_UNIT:
+        raise RuntimeError("Cannot read valid servo angle limits")
+    if not limits[0] <= target <= limits[1]:
+        raise ValueError(
+            f"Target {target} exceeds this servo's configured limits {limits}"
+        )
+    mode = bus.read_motor_mode(servo_id)
+    if mode is None or mode[0] != 0:
+        raise RuntimeError("Servo must be in position-control mode")
+    current = bus.read_position(servo_id)
+    if current is None or not 0 <= current <= MAX_UNIT:
+        raise RuntimeError("Cannot read a current position inside 0–1000")
+    voltage, temperature = (
+        bus.read_voltage_v(servo_id),
+        bus.read_temperature_c(servo_id),
+    )
+    if (
+        voltage is None
+        or not 9.6 <= voltage <= 12.6
+        or temperature is None
+        or temperature >= 80
+    ):
+        raise RuntimeError(
+            f"Servo health does not permit motion: voltage={voltage}, temperature={temperature}"
+        )
+    duration_ms = max(
+        500,
+        math.ceil(
+            abs(target - current) * TRAVEL_DEG / MAX_UNIT / MOVE_SPEED_DEG_S * 1000
+        ),
+    )
+    print(f"Position range: 0–1000 = 0–240°; configured limits: {limits}.")
+    print(f"Move servo {servo_id}: {current} -> {target} units over {duration_ms} ms.")
+    if (
+        input_fn(f"Confirm mechanism clearance; type MOVE {target}: ").strip()
+        != f"MOVE {target}"
+    ):
+        print("Position move cancelled")
+        return
+    try:
+        bus.move(servo_id, current, 500)
+        bus.set_loaded(servo_id, True)
+        if bus.read_loaded(servo_id) is not True:
+            raise RuntimeError("Could not verify torque enable")
+        bus.move(servo_id, target, duration_ms)
+        sleep_fn(duration_ms / 1000 + 0.25)
+        measured = bus.read_position(servo_id)
+        if (
+            measured is None
+            or abs(measured - target) > 5
+            or bus.read_loaded(servo_id) is not True
+        ):
+            raise RuntimeError(
+                f"Position verification failed: target={target}, measured={measured}"
+            )
+        print(
+            f"Reached {measured} units ({measured * TRAVEL_DEG / MAX_UNIT:.2f}°); torque is on."
+        )
+        input_fn("Press Enter to unload torque and return to the menu: ")
+    finally:
+        bus.set_loaded(servo_id, False)
+        if bus.read_loaded(servo_id) is not False:
+            raise RuntimeError("Could not verify torque unload")
+
+
+def open_bus(port):
+    return Htd45hBus(SerialTransport(SerialTransportConfig(port)))
+
+
+def setup(
+    config_path,
+    *,
+    input_fn=input,
+    ports=None,
+    bus_factory=open_bus,
+    sleep_fn=time.sleep,
+):
+    path = Path(config_path)
+    config = copy.deepcopy(
+        yaml.safe_load((path if path.exists() else TEMPLATE).read_text())
+    )
+    if not isinstance(config, dict) or config.get("schema_version") != 1:
+        raise ValueError("Unsupported hardware configuration schema")
+    role, port = select_board(
+        config, detect_usb_serial_ports() if ports is None else ports, input_fn
+    )
+    bus = bus_factory(port)
+    try:
+        servo_id = detect_single_servo_id(bus)
+        position = bus.read_position(servo_id)
+        if position is None:
+            raise RuntimeError("Failed to read servo position")
+        print(
+            f"Board: {role}; port: {port}; servo ID: {servo_id}; position: {position} units."
+        )
+        save_config(path, config)
+        while True:
+            print("\n1: Update servo ID\n2: Set servo position [0–1000]\nq: Quit")
+            option = input_fn("Select option: ").strip().lower()
+            if option == "q":
+                return
+            if option == "1":
+                joints = config["boards"][role]["joints"]
+                print("Joint mapping:")
+                for i, joint in enumerate(joints, 1):
+                    print(
+                        f"  {i}: {joint} (configured ID {config['motors'][joint]['id']})"
+                    )
+                index = prompt_int("Joint to associate", 1, len(joints), input_fn)
+                joint = joints[index - 1]
+                new_id = prompt_int("New servo ID", 0, 253, input_fn)
+                if any(
+                    name != joint and value["id"] == new_id
+                    for name, value in config["motors"].items()
+                ):
+                    print(
+                        f"ID {new_id} is already assigned to another joint; choose a different ID."
+                    )
+                    continue
+                if (
+                    input_fn(
+                        f"Change ID {servo_id} -> {new_id}; joint={joint}? Type SET {new_id}: "
+                    ).strip()
+                    != f"SET {new_id}"
+                ):
+                    print("ID change cancelled")
+                    continue
+                servo_id = change_id(bus, servo_id, new_id, sleep_fn)
+                config["motors"][joint]["id"] = servo_id
+                config["motors"][joint]["calibrated"] = False
+                config["timing"]["qualified"] = False
+                save_config(path, config)
+            elif option == "2":
+                target = prompt_int("Target position", 0, MAX_UNIT, input_fn)
+                set_position(bus, servo_id, target, input_fn, sleep_fn)
+            else:
+                print("Choose 1, 2 or q.")
+    finally:
+        bus.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_CONFIG,
+        help="Local motors.yml; initializes from hardware.example.yml if absent",
+    )
+    args = parser.parse_args()
+
+    def stop(signum, frame):
+        raise KeyboardInterrupt(f"Received signal {signum}")
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
+    try:
+        setup(args.config)
+    except (KeyboardInterrupt, EOFError):
+        print("Setup cancelled")
+        return 130
+    except (OSError, RuntimeError, ValueError, yaml.YAMLError) as exc:
+        print(f"ERROR: {exc}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

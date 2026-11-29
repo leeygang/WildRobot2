@@ -12,6 +12,7 @@ SERVO_BROADCAST_ID = 0xFE
 
 CMD_MOVE_TIME_WRITE = 1
 CMD_MOVE_STOP = 12
+CMD_ID_WRITE = 13
 CMD_ID_READ = 14
 CMD_ANGLE_LIMIT_READ = 21
 CMD_VIN_LIMIT_READ = 23
@@ -217,7 +218,9 @@ class Htd45hBus:
         return int(packet.params[0]) | (int(packet.params[1]) << 8)
 
     def read_position(self, servo_id: int) -> int | None:
-        return self._read_u16(servo_id, CMD_POS_READ)
+        value = self._read_u16(servo_id, CMD_POS_READ)
+        # SERVO_POS_READ is signed, unlike position command parameters.
+        return value - 0x10000 if value is not None and value & 0x8000 else value
 
     def read_voltage_v(self, servo_id: int) -> float | None:
         value = self._read_u16(servo_id, CMD_VIN_READ)
@@ -230,6 +233,11 @@ class Htd45hBus:
     def read_id(self, servo_id: int) -> int | None:
         packet = self._request(servo_id, CMD_ID_READ)
         return int(packet.params[0]) if packet and packet.params else None
+
+    def write_id(self, old_id: int, new_id: int) -> None:
+        if not 0 <= int(new_id) <= 253:
+            raise ValueError(f"servo id out of range: {new_id}")
+        self._write(old_id, CMD_ID_WRITE, (int(new_id),))
 
     def read_angle_limits(self, servo_id: int) -> tuple[int, int] | None:
         packet = self._request(servo_id, CMD_ANGLE_LIMIT_READ)

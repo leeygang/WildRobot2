@@ -1,0 +1,79 @@
+# Set up one HTD-45H servo
+
+Run on the Raspberry Pi with exactly one physical servo attached to the chosen
+USB TTL board. Stop the policy runtime before opening its serial port.
+
+```bash
+uv sync --locked --python 3.10 --extra runtime
+uv run --no-sync python -m wr2.tools.servo_setup
+```
+
+Use `--config PATH` to select a different hardware file. The default is
+`wr2/descriptions/wr2/motors.yml`; an absent file is initialized from the tracked
+`hardware.example.yml` after successful servo detection.
+
+The interactive sequence is:
+
+1. Automatically enumerate online USB serial ports, preferring stable Linux
+   by-id/by-path names, and display their configured board names.
+2. Select a port, assign `left_leg`, `right_leg` or `upper_body`, and confirm the
+   port/name pair and single-servo connection.
+3. Scan every address 0–253 twice. Stop on zero, multiple or inconsistent
+   responding IDs; display the detected ID and current encoder position.
+   Save the confirmed board-port mapping only after detection succeeds.
+4. Choose **1: update ID**, **2: set position**, or **q: quit**.
+
+ID setup accepts 0–253, including zero. Select a joint from the chosen board to
+save the verified ID into its mapping. The tool requires `SET <id>`, checks that the new
+address responds and the old address disappears, and rescans before saving.
+It refuses duplicate IDs assigned to another configured joint. It does not infer
+which physical joint an unknown servo belongs to.
+
+Position setup accepts integers 0–1000. It reads the servo's EEPROM angle limits,
+requires position-control mode and healthy voltage/temperature, then requires
+`MOVE <position>` before motion. It uses WildRobot's 20°/s isolated-servo speed,
+checks the reached encoder position, and holds torque until Enter. It unloads
+on return, failure, Ctrl-C, SIGTERM or SIGHUP. ID-only inspection leaves torque
+unchanged. No broadcast ID writes or motion commands are used.
+
+## Range confirmation
+
+The HTD-45H Bus Servo User Manual, **page 5**, specifies **0–1000 = 0–240°**.
+Pages 14 and 18 place **500 at 120°**. Independently, Hiwonder's Bus Servo
+Communication Protocol, **page 4**, specifies the same range for
+`SERVO_MOVE_TIME_WRITE`, with **0.24° per unit**. Protocol page 5 permits IDs
+0–253 and documents persistent ID-write command 13. These local vendor PDFs
+are in `~/projects/wildrobot/docs/HTD-45H Serial Bus Servo/`.
+
+The servo's configured angle limits can be narrower, and attached mechanisms
+have their own usable travel. This tool enforces the read EEPROM limits and
+requires operator confirmation of mechanism clearance. It does not widen limits.
+Position readback is signed according to protocol page 13, so negative readings
+are displayed correctly; motion setup requires a current position within 0–1000.
+
+Address scans count responding IDs. Servos sharing an ID can collide on the bus,
+so scanning cannot prove physical isolation. The manufacturer explicitly requires
+one connected servo during ID programming; confirm this physically.
+
+## Saved configuration
+
+```yaml
+boards:
+  left_leg:
+    port: /dev/serial/by-id/usb-YOUR_BOARD
+    joints: [left_hip_pitch, left_hip_roll, left_hip_yaw, left_knee_pitch, left_ankle_pitch, left_ankle_roll]
+motors:
+  left_hip_pitch:
+    id: 20
+    calibrated: false
+```
+
+The script preserves other joints, SPI settings and calibration values. A new
+joint association requires subsequent calibration; changed addressing invalidates
+timing qualification. Configuration writes are atomic, with the preceding file
+saved as `motors.yml.bak`. Both default files are ignored by Git. Setup establishes
+addressing; the runtime still requires complete, verified physical calibration.
+
+Implementation references: local WildRobot
+`runtime/scripts/{calibrate,set_sysid_servo_id}.py`, WR2's HTD-45H bus driver,
+and the [Hiwonder HTD45H technical thread](https://forum.hiwonder.com/t/htd45h-tecnical/393).
