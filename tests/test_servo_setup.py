@@ -151,6 +151,89 @@ def test_no_usb_ports_does_not_write_configuration(tmp_path):
     assert not (tmp_path / "motors.yml").exists()
 
 
+@pytest.mark.parametrize("use_alias", [False, True])
+def test_named_port_reuses_mapping_without_assignment_prompt(tmp_path, use_alias):
+    config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
+    device = tmp_path / "ttyACM0"
+    device.touch()
+    port = device
+    if use_alias:
+        port = tmp_path / "usb-board"
+        port.symlink_to(device)
+    config["boards"]["left_leg"]["port"] = str(device)
+    config["timing"]["qualified"] = True
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    bus = FakeBus()
+    prompts = []
+    answers = replies(["1", "y", "q"])
+
+    def input_fn(prompt):
+        prompts.append(prompt)
+        assert "Assign this port" not in prompt
+        return answers(prompt)
+
+    servo_setup.setup(
+        path, ports=[str(port)], bus_factory=lambda port: bus, input_fn=input_fn
+    )
+    assert not any("Assign this port" in prompt for prompt in prompts)
+    assert yaml.safe_load(path.read_text()) == config
+    assert not bus.writes and bus.closed
+
+
+def test_reassign_board_port_is_saved_and_used_by_joint_menu(tmp_path):
+    config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
+    config["boards"]["left_leg"]["port"] = "/dev/ttyACM0"
+    config["timing"]["qualified"] = True
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    bus = FakeBus()
+    servo_setup.setup(
+        path,
+        ports=["/dev/ttyACM0"],
+        bus_factory=lambda port: bus,
+        input_fn=replies(["1", "y", "3", "2", "1", "1", "20", "SET 20", "q"]),
+        sleep_fn=lambda _: None,
+    )
+    saved = yaml.safe_load(path.read_text())
+    assert saved["boards"]["right_leg"]["port"] == "/dev/ttyACM0"
+    assert saved["boards"]["left_leg"]["port"] is None
+    assert (
+        saved["boards"]["left_leg"]["joints"] == config["boards"]["left_leg"]["joints"]
+    )
+    assert saved["motors"]["right_hip_pitch"]["id"] == 20
+    assert saved["motors"]["left_hip_pitch"]["id"] is None
+    assert not saved["timing"]["qualified"]
+    assert bus.closed and bus.writes == [("id", 7, 20)]
+    # A cleared old role must not break discovery when this file is reopened.
+    next_bus = FakeBus((20,))
+    servo_setup.setup(
+        path,
+        ports=["/dev/ttyACM0"],
+        bus_factory=lambda port: next_bus,
+        input_fn=replies(["1", "y", "q"]),
+    )
+    assert not next_bus.writes and next_bus.closed
+
+
+def test_cancel_board_reassignment_preserves_saved_mapping(tmp_path):
+    config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
+    config["boards"]["left_leg"]["port"] = "/dev/ttyACM0"
+    config["timing"]["qualified"] = True
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    bus = FakeBus()
+    with pytest.raises(KeyboardInterrupt):
+        servo_setup.setup(
+            path,
+            ports=["/dev/ttyACM0"],
+            bus_factory=lambda port: bus,
+            input_fn=replies(["1", "y", "3", "q"]),
+        )
+    assert yaml.safe_load(path.read_text()) == config
+    assert not bus.writes and bus.closed
+
+
 @pytest.mark.parametrize("target", [-1, 1001, 1.5])
 def test_invalid_position_is_rejected_before_writes(target):
     bus = FakeBus()

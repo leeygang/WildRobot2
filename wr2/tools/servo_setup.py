@@ -71,20 +71,42 @@ def prompt_int(prompt, lower, upper, input_fn):
         print(f"Enter an integer from {lower} to {upper}.")
 
 
-def select_board(config, ports, input_fn):
-    if not ports:
-        raise RuntimeError("No USB serial ports detected")
+def assign_board(config, port, input_fn):
     boards = config["boards"]
-    names = {Path(b["port"]).resolve(): name for name, b in boards.items()}
-    print("Available USB board ports:")
-    for i, port in enumerate(ports, 1):
-        print(f"  {i}: {port} => {names.get(Path(port).resolve(), 'unassigned')}")
-    port = ports[prompt_int("Select board port", 1, len(ports), input_fn) - 1]
     roles = list(boards)
     print("Board names:")
     for i, role in enumerate(roles, 1):
         print(f"  {i}: {role}")
     role = roles[prompt_int("Assign this port to board", 1, len(roles), input_fn) - 1]
+    for other, board in boards.items():
+        if (
+            other != role
+            and board["port"]
+            and Path(board["port"]).resolve() == Path(port).resolve()
+        ):
+            board["port"] = None
+            config["timing"]["qualified"] = False
+            print(f"Cleared the previous {other} assignment for {port}.")
+    if boards[role]["port"] != port:
+        config["timing"]["qualified"] = False
+    boards[role]["port"] = port
+    return role
+
+
+def select_board(config, ports, input_fn):
+    if not ports:
+        raise RuntimeError("No USB serial ports detected")
+    boards = config["boards"]
+    names = {Path(b["port"]).resolve(): name for name, b in boards.items() if b["port"]}
+    print("Available USB board ports:")
+    for i, port in enumerate(ports, 1):
+        print(f"  {i}: {port} => {names.get(Path(port).resolve(), 'unassigned')}")
+    port = ports[prompt_int("Select board port", 1, len(ports), input_fn) - 1]
+    role = names.get(Path(port).resolve())
+    if role is None:
+        role = assign_board(config, port, input_fn)
+    else:
+        print(f"Using assigned board: {role}")
     if (
         input_fn(
             f"Use {port} => {role}, with exactly ONE physical servo connected? [y/N]: "
@@ -96,13 +118,14 @@ def select_board(config, ports, input_fn):
         raise KeyboardInterrupt("Board selection cancelled")
     # A physical board has one role; reject an alias assigned to another role.
     for other, board in boards.items():
-        if other != role and Path(board["port"]).resolve() == Path(port).resolve():
+        if (
+            other != role
+            and board["port"]
+            and Path(board["port"]).resolve() == Path(port).resolve()
+        ):
             raise ValueError(
                 f"Port is already assigned to {other}; correct that mapping first"
             )
-    if boards[role]["port"] != port:
-        config["timing"]["qualified"] = False
-    boards[role]["port"] = port
     return role, port
 
 
@@ -270,7 +293,9 @@ def setup(
         )
         save_config(path, config)
         while True:
-            print("\n1: Update servo ID\n2: Set servo position [0–1000]\nq: Quit")
+            print(
+                "\n1: Update servo ID\n2: Set servo position [0–1000]\n3: Reassign board port\nq: Quit"
+            )
             option = input_fn("Select option: ").strip().lower()
             if option == "q":
                 return
@@ -308,8 +333,13 @@ def setup(
             elif option == "2":
                 target = prompt_int("Target position", 0, MAX_UNIT, input_fn)
                 set_position(bus, servo_id, target, input_fn, sleep_fn)
+            elif option == "3":
+                print(f"Selected port: {port}; current board: {role}")
+                role = assign_board(config, port, input_fn)
+                save_config(path, config)
+                print(f"Board mapping: {port} => {role}")
             else:
-                print("Choose 1, 2 or q.")
+                print("Choose 1, 2, 3 or q.")
     finally:
         bus.close()
 

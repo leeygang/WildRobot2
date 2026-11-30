@@ -23,12 +23,19 @@ The interactive sequence is:
 
 1. Automatically enumerate online USB serial ports, preferring stable Linux
    by-id/by-path names, and display their configured board names.
-2. Select a port, assign `left_leg`, `right_leg` or `upper_body`, and confirm the
-   port/name pair and single-servo connection.
+2. Select a port. Its saved board name is used automatically; an unassigned
+   port prompts for `left_leg`, `right_leg` or `upper_body`. Confirm the port/name
+   pair and single-servo connection.
 3. Scan every address 0–253 twice. Stop on zero, multiple or inconsistent
    responding IDs; display the detected ID and current encoder position.
    Save the confirmed board-port mapping only after detection succeeds.
-4. Choose **1: update ID**, **2: set position**, or **q: quit**.
+4. Choose **1: update ID**, **2: set position**, **3: reassign board port**, or
+   **q: quit**.
+
+Option 3 changes the board name for the selected port and saves the mapping.
+Its previous role's port is cleared to avoid duplicate assignments. Other joint
+IDs and calibration values are preserved; routing changes invalidate timing
+qualification. The new board name also selects the joint list for ID setup.
 
 ID setup accepts 0–253, including zero. Select a joint from the chosen board to
 save the verified ID into its mapping. The tool requires `SET <id>`, checks that the new
