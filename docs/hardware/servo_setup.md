@@ -37,8 +37,8 @@ It refuses duplicate IDs assigned to another configured joint. It does not infer
 which physical joint an unknown servo belongs to.
 
 Position setup accepts integers 0–1000. It reads the servo's EEPROM angle limits,
-requires position-control mode and healthy voltage/temperature, then requires
-`MOVE <position>` before motion. It uses WildRobot's 20°/s isolated-servo speed,
+requires position-control mode and healthy voltage/temperature, then moves to
+the entered position. It uses WildRobot's 20°/s isolated-servo speed,
 checks the reached encoder position, and holds torque until Enter. It unloads
 on return, failure, Ctrl-C, SIGTERM or SIGHUP. ID-only inspection leaves torque
 unchanged. No broadcast ID writes or motion commands are used.
@@ -54,7 +54,7 @@ are in `~/projects/wildrobot/docs/HTD-45H Serial Bus Servo/`.
 
 The servo's configured angle limits can be narrower, and attached mechanisms
 have their own usable travel. This tool enforces the read EEPROM limits and
-requires operator confirmation of mechanism clearance. It does not widen limits.
+does not widen them.
 Position readback is signed according to protocol page 13, so negative readings
 are displayed correctly; motion setup requires a current position within 0–1000.
 

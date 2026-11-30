@@ -212,12 +212,6 @@ def set_position(bus, servo_id, target, input_fn, sleep_fn):
     )
     print(f"Position range: 0–1000 = 0–240°; configured limits: {limits}.")
     print(f"Move servo {servo_id}: {current} -> {target} units over {duration_ms} ms.")
-    if (
-        input_fn(f"Confirm mechanism clearance; type MOVE {target}: ").strip()
-        != f"MOVE {target}"
-    ):
-        print("Position move cancelled")
-        return
     try:
         bus.move(servo_id, current, 500)
         bus.set_loaded(servo_id, True)

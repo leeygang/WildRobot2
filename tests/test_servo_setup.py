@@ -92,7 +92,7 @@ def test_complete_setup_maps_board_and_joint_then_moves(tmp_path, capsys):
         bus_factory=lambda port: bus,
         sleep_fn=lambda _: None,
         input_fn=replies(
-            ["1", "1", "y", "1", "1", "20", "SET 20", "2", "750", "MOVE 750", "", "q"]
+            ["1", "1", "y", "1", "1", "20", "SET 20", "2", "750", "", "q"]
         ),
     )
     config = yaml.safe_load(path.read_text())
@@ -151,12 +151,6 @@ def test_no_usb_ports_does_not_write_configuration(tmp_path):
     assert not (tmp_path / "motors.yml").exists()
 
 
-def test_position_cancellation_does_not_change_torque_or_position():
-    bus = FakeBus()
-    servo_setup.set_position(bus, 7, 0, replies(["n"]), lambda _: None)
-    assert not bus.writes
-
-
 @pytest.mark.parametrize("target", [-1, 1001, 1.5])
 def test_invalid_position_is_rejected_before_writes(target):
     bus = FakeBus()
@@ -168,9 +162,7 @@ def test_invalid_position_is_rejected_before_writes(target):
 @pytest.mark.parametrize("target", [0, 1000])
 def test_position_endpoints_are_legal_and_unloaded(target):
     bus = FakeBus()
-    servo_setup.set_position(
-        bus, 7, target, replies([f"MOVE {target}", ""]), lambda _: None
-    )
+    servo_setup.set_position(bus, 7, target, replies([""]), lambda _: None)
     assert bus.positions[7] == target
     assert not bus.loaded
     assert ("move", 7, target, 6000) in bus.writes
@@ -205,8 +197,7 @@ def test_interrupt_after_move_unloads(exception):
     bus = FakeBus()
 
     def input_fn(prompt):
-        if "MOVE" in prompt:
-            return "MOVE 750"
+        assert bus.positions[7] == 750
         raise exception()
 
     with pytest.raises(exception):
@@ -222,7 +213,7 @@ def test_failed_motion_readback_unloads():
 
     bus.move = move
     with pytest.raises(RuntimeError, match="verification failed"):
-        servo_setup.set_position(bus, 7, 750, replies(["MOVE 750"]), lambda _: None)
+        servo_setup.set_position(bus, 7, 750, replies([]), lambda _: None)
     assert not bus.loaded
 
 
