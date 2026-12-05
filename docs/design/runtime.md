@@ -85,8 +85,12 @@ uv sync --locked --python 3.10 --extra runtime
 cp wr2/descriptions/wr2/motors.yml.example wr2/descriptions/wr2/motors.yml
 ```
 
-`motors.yml` is ignored by Git. Fill the physical IDs, directions, electrical
-zero units and joint angles represented by those zero units. The full trained
+`motors.yml` holds the physical build configuration. Set its shared top-level
+`direction` to `+1` or `-1` after measuring the installed unit polarity; leave it
+`null` until that test is complete. The loader applies it to all servo commands,
+joint-position feedback and joint velocities, and rejects per-servo direction
+overrides. Fill the physical IDs, electrical zero units and joint angles
+represented by those zero units separately for each joint. The full trained
 joint range must fit the electrical 0–1000-unit range. Check all 21 mappings,
 including the new hip-yaw, neck and head joints. Mark each calibration only after
 checking the corresponding physical joint. The sensor-to-torso quaternion comes

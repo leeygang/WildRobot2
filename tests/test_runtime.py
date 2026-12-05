@@ -374,13 +374,13 @@ def make_hardware(contract):
         )
         motors[name] = {
             "id": i + 1,
-            "direction": 1,
             "zero_unit": 500,
             "center_rad": (contract.lower_rad[i] + contract.upper_rad[i]) / 2,
             "calibrated": True,
         }
     config = {
         "schema_version": 1,
+        "direction": 1,
         "motors": motors,
         "boards": {
             role: {
@@ -424,6 +424,98 @@ def test_hardware_build_rejects_missing_and_duplicate_mapping(contract, tmp_path
     build.config["motors"][contract.actuator_names[1]]["id"] = 1
     path.write_text(yaml.safe_dump(build.config))
     with pytest.raises(ValueError, match="duplicate"):
+        HardwareBuild.load(path, contract)
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_global_direction_applies_to_all_commands_and_feedback(
+    contract, tmp_path, direction
+):
+    import yaml
+
+    config = make_hardware(contract).config
+    config["direction"] = direction
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    build = HardwareBuild.load(path, contract)
+
+    class Worker:
+        def __init__(self, motors):
+            self.motors = motors
+            self.position = np.full(len(motors), 500)
+
+        def submit(self, units):
+            self.position = np.asarray(units)
+
+        def snapshot(self):
+            now = time.monotonic()
+            n = len(self.motors)
+            return {
+                "position_units": self.position.copy(),
+                "velocity_units_s": np.full(n, direction * 50.0),
+                "position_time_s": np.full(n, now - 0.001),
+                "health": np.tile([25.0, 11.1, 1.0], (n, 1)),
+                "health_time_s": np.full((n, 3), now - 0.001),
+            }
+
+    workers = {role: Worker(motors) for role, motors in build.boards.items()}
+
+    def imu_read():
+        now = time.monotonic()
+        return ImuReading(
+            np.array([1, 0, 0, 0], dtype=np.float32),
+            np.zeros(3, dtype=np.float32),
+            now - 0.001,
+            now - 0.001,
+        )
+
+    backend = RealWorld(
+        contract, build, workers=workers, imu=SimpleNamespace(read=imu_read)
+    )
+    backend.armed = True
+    target = np.asarray(
+        [
+            config["motors"][name]["center_rad"] + 10 * contract.command_resolution_rad
+            for name in contract.actuator_names
+        ],
+        dtype=np.float32,
+    )
+    backend.write_joint_targets(target)
+    for worker in workers.values():
+        assert all(motor.direction == direction for motor in worker.motors)
+        np.testing.assert_array_equal(worker.position, 500 + direction * 10)
+    observation = backend.read()
+    np.testing.assert_allclose(observation.joint_position_rad, target, atol=2e-7)
+    np.testing.assert_allclose(
+        observation.joint_velocity_rad_s,
+        50 * contract.command_resolution_rad,
+        atol=2e-8,
+    )
+
+
+@pytest.mark.parametrize("direction", [None, 0, 2, True, 1.0, "missing"])
+def test_global_direction_must_be_measured_and_valid(contract, tmp_path, direction):
+    import yaml
+
+    config = make_hardware(contract).config
+    if direction == "missing":
+        config.pop("direction")
+    else:
+        config["direction"] = direction
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="shared.*direction"):
+        HardwareBuild.load(path, contract)
+
+
+def test_per_servo_direction_override_is_rejected(contract, tmp_path):
+    import yaml
+
+    config = make_hardware(contract).config
+    config["motors"]["left_knee_pitch"]["direction"] = -1
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="shared.*direction"):
         HardwareBuild.load(path, contract)
 
 

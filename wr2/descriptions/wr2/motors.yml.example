@@ -1,7 +1,11 @@
-# Copy to motors.yml (ignored by Git) on the physical WR2.
-# Fill every servo ID, sign and calibration from this build. No WR1 offsets
+# Copy this template to motors.yml for the physical WR2.
+# Fill the servo IDs, shared direction and calibration from this build. No WR1 offsets
 # or unassigned hip-yaw/neck/head IDs are inferred.
 schema_version: 1
+# Shared raw-unit polarity relative to MJCF joint coordinates.
+# +1: increasing units increases joint angle; -1: increasing units decreases it.
+# Leave null until the installed servo convention is measured.
+direction: null
 boards:
   left_leg:
     port: /dev/serial/by-id/REPLACE_LEFT_LEG
@@ -16,27 +20,27 @@ boards:
 # zero_unit is the electrical unit representing center_rad; e.g. the WR1
 # convention 500 + servo_offset_unit. center_rad is a MuJoCo joint angle.
 motors:
-  waist_yaw_drive: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  left_shoulder_pitch: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  left_shoulder_roll: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  left_elbow_pitch: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  left_hip_pitch: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  left_hip_roll: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  left_hip_yaw: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  left_knee_pitch: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  left_ankle_pitch: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  left_ankle_roll: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  right_shoulder_pitch: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  right_shoulder_roll: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  right_elbow_pitch: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  right_hip_pitch: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  right_hip_roll: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  right_hip_yaw: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  right_knee_pitch: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  right_ankle_pitch: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  right_ankle_roll: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  neck_yaw: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
-  head_pitch: {id: null, direction: null, zero_unit: null, center_rad: null, calibrated: false}
+  waist_yaw_drive: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  left_shoulder_pitch: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  left_shoulder_roll: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  left_elbow_pitch: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  left_hip_pitch: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  left_hip_roll: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  left_hip_yaw: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  left_knee_pitch: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  left_ankle_pitch: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  left_ankle_roll: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  right_shoulder_pitch: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  right_shoulder_roll: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  right_elbow_pitch: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  right_hip_pitch: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  right_hip_roll: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  right_hip_yaw: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  right_knee_pitch: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  right_ankle_pitch: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  right_ankle_roll: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  neck_yaw: {id: null, zero_unit: null, center_rad: null, calibrated: false}
+  head_pitch: {id: null, zero_unit: null, center_rad: null, calibrated: false}
 
 spi:
   cs_pin: 8

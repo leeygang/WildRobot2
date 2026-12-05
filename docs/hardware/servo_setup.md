@@ -12,7 +12,7 @@ Use `--config PATH` to select a different hardware file. The default is
 `wr2/descriptions/wr2/motors.yml`; an absent file is initialized from the tracked
 `motors.yml.example` after successful servo detection.
 
-`motors.yml` is local to the physical robot and ignored by Git. To initialize it
+`motors.yml` holds the physical robot configuration. To initialize it
 explicitly before running setup, copy the template once from the checkout root:
 
 ```bash
@@ -72,6 +72,7 @@ one connected servo during ID programming; confirm this physically.
 ## Saved configuration
 
 ```yaml
+direction: null  # Shared by all servos; set +1 or -1 after measurement.
 boards:
   left_leg:
     port: /dev/serial/by-id/usb-YOUR_BOARD
@@ -82,11 +83,40 @@ motors:
     calibrated: false
 ```
 
-The script preserves other joints, SPI settings and calibration values. A new
+The script preserves the shared direction, other joints, SPI settings and calibration values. A new
 joint association requires subsequent calibration; changed addressing invalidates
 timing qualification. Configuration writes are atomic, with the preceding file
-saved as `motors.yml.bak`. Both default files are ignored by Git. Setup establishes
+saved as `motors.yml.bak`. Setup establishes
 addressing; the runtime still requires complete, verified physical calibration.
+
+## Test the shared direction
+
+The top-level `direction` maps raw servo units into the exported MJCF joint-angle
+convention for all servos. Positive training actions increase the requested
+joint angle; the hardware adapter then applies this shared unit polarity.
+`servo_setup` itself commands raw units, so it works while `direction` is `null`.
+
+For `left_knee_pitch`, the exported home axis points approximately along torso
+`-Y`. Moving the model joint from 0 to -10 degrees bends the lower leg backward.
+This is negative rotation about the exported axis. It looks like positive curl
+about the Onshape connector's `+Y` arrow because the exporter flips the knee
+frame when converting its parent-first mate order into the kinematic tree.
+
+Measure the electrical sign rather than infer it from that mate-angle example:
+
+1. Support the robot with the left knee slightly bent, inside its joint range,
+   rather than at the straight-leg endpoint. Connect only its servo.
+2. Run `servo_setup`, note the current raw position, and use option 2 to increase
+   it by a small amount, such as five units (1.2 degrees), within EEPROM limits.
+3. If the knee moves toward straight, its MJCF angle increases: set the shared
+   `direction: 1`. If it bends further backward, its angle decreases: use
+   `direction: -1`.
+4. Return to the baseline raw position. Repeat a hip test against that hip's
+   exported positive rotation to confirm the common convention.
+
+`zero_unit` and `center_rad` remain per-joint reference calibration. The shared
+direction does not change the trained action center or MJCF axes. Leave it `null`
+until the physical test decides the sign; the software checks cover both values.
 
 Implementation references: local WildRobot
 `runtime/scripts/{calibrate,set_sysid_servo_id}.py`, WR2's HTD-45H bus driver,

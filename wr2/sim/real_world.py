@@ -33,6 +33,11 @@ class HardwareBuild:
         if config["schema_version"] != 1:
             raise ValueError("Unsupported hardware configuration schema")
         boards, motors = config["boards"], config["motors"]
+        direction = config.get("direction")
+        if type(direction) is not int or direction not in (-1, 1):
+            raise ValueError(
+                "Set the shared top-level direction to +1 or -1 after measurement"
+            )
         names = contract.actuator_names
         if set(motors) != set(names) or set(boards) != {
             "left_leg",
@@ -77,12 +82,14 @@ class HardwareBuild:
             entries = []
             for name in board["joints"]:
                 value = motors[name]
-                sid, direction = value["id"], value["direction"]
+                if "direction" in value:
+                    raise ValueError(
+                        "Use only the shared top-level direction; remove per-servo direction fields"
+                    )
+                sid = value["id"]
                 if type(sid) is not int or not 0 <= sid <= 253 or sid in ids:
                     raise ValueError(f"Invalid or duplicate servo ID for {name}")
                 ids.add(sid)
-                if type(direction) is not int or direction not in (-1, 1):
-                    raise ValueError(f"Invalid motor direction for {name}")
                 zero, center = value["zero_unit"], value["center_rad"]
                 if (
                     zero is None
