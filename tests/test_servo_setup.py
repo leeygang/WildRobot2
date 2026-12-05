@@ -116,6 +116,129 @@ def test_complete_setup_maps_board_and_joint_then_moves(tmp_path, capsys):
     assert "0–1000 = 0–240°" in output
 
 
+def test_continuous_move_option_shows_joint_and_repeats_without_enter(tmp_path, capsys):
+    config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
+    config["boards"]["left_leg"]["port"] = "/dev/ttyACM0"
+    config["motors"]["left_knee_pitch"]["id"] = 13
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    bus = FakeBus((13,))
+    prompts = []
+    answers = replies(["1", "y", "4", "510", "520", "q", "q"])
+
+    def input_fn(prompt):
+        prompts.append(prompt)
+        return answers(prompt)
+
+    servo_setup.setup(
+        path,
+        ports=["/dev/ttyACM0"],
+        bus_factory=lambda port: bus,
+        input_fn=input_fn,
+        sleep_fn=lambda _: None,
+    )
+    assert bus.positions[13] == 520 and not bus.loaded and bus.closed
+    assert bus.writes == [
+        ("move", 13, 500, 500),
+        ("loaded", 13, True),
+        ("move", 13, 510, 500),
+        ("move", 13, 520, 500),
+        ("loaded", 13, False),
+    ]
+    assert not any("Press Enter" in prompt for prompt in prompts)
+    output = capsys.readouterr().out
+    assert "left_knee_pitch (ID 13)" in output
+    assert "target=510, measured=510" in output and "target=520, measured=520" in output
+    assert yaml.safe_load(path.read_text()) == config
+
+
+def test_continuous_move_retries_invalid_units_and_eeprom_limits():
+    bus = FakeBus()
+    bus.limits = (200, 900)
+    servo_setup.move_servo(
+        bus,
+        7,
+        "unassigned",
+        replies(["bad", "-1", "1001", "1.5", "100", "700", "q"]),
+        lambda _: None,
+    )
+    assert bus.positions[7] == 700 and not bus.loaded
+    assert len([write for write in bus.writes if write[0] == "move"]) == 2
+
+
+def test_quit_continuous_move_before_target_preserves_torque():
+    bus = FakeBus()
+    bus.loaded = True
+    servo_setup.move_servo(bus, 7, "unassigned", replies(["q"]), lambda _: None)
+    assert not bus.writes and bus.loaded
+
+
+@pytest.mark.parametrize("exception", [KeyboardInterrupt, EOFError])
+def test_continuous_move_interrupt_after_target_unloads(exception):
+    bus = FakeBus()
+    prompts = 0
+
+    def input_fn(prompt):
+        nonlocal prompts
+        prompts += 1
+        if prompts == 1:
+            return "750"
+        assert bus.positions[7] == 750 and bus.loaded
+        raise exception()
+
+    with pytest.raises(exception):
+        servo_setup.move_servo(bus, 7, "unassigned", input_fn, lambda _: None)
+    assert not bus.loaded
+
+
+def test_continuous_move_failed_readback_unloads():
+    bus = FakeBus()
+
+    def move(sid, position, duration):
+        bus.writes.append(("move", sid, position, duration))
+
+    bus.move = move
+    with pytest.raises(RuntimeError, match="verification failed"):
+        servo_setup.move_servo(bus, 7, "unassigned", replies(["750"]), lambda _: None)
+    assert not bus.loaded
+
+
+def test_continuous_move_reports_measured_unit_not_requested_unit(capsys):
+    bus = FakeBus()
+
+    def move(sid, position, duration):
+        bus.positions[sid] = position - 2 if position == 700 else position
+
+    bus.move = move
+    servo_setup.move_servo(bus, 7, "unassigned", replies(["700", "q"]), lambda _: None)
+    assert "target=700, measured=698, error=-2 units" in capsys.readouterr().out
+    assert bus.positions[7] == 698 and not bus.loaded
+
+
+def test_continuous_move_rejects_multiple_servos_before_motion():
+    bus = FakeBus((7, 8))
+    with pytest.raises(RuntimeError, match="exactly one"):
+        servo_setup.move_servo(bus, 7, "unassigned", replies([]), lambda _: None)
+    assert not bus.writes
+
+
+def test_continuous_move_health_failure_after_target_unloads():
+    bus = FakeBus()
+    prompts = 0
+
+    def input_fn(prompt):
+        nonlocal prompts
+        prompts += 1
+        if prompts == 1:
+            return "510"
+        bus.temperature = 80
+        return "520"
+
+    with pytest.raises(RuntimeError, match="health does not permit"):
+        servo_setup.move_servo(bus, 7, "unassigned", input_fn, lambda _: None)
+    assert bus.positions[7] == 510 and not bus.loaded
+
+
 @pytest.mark.parametrize("ids", [(), (1, 2)])
 def test_zero_or_multiple_servos_error_before_any_write(tmp_path, ids):
     bus = FakeBus(ids)

@@ -29,8 +29,8 @@ The interactive sequence is:
 3. Scan every address 0–253 twice. Stop on zero, multiple or inconsistent
    responding IDs; display the detected ID and current encoder position.
    Save the confirmed board-port mapping only after detection succeeds.
-4. Choose **1: update ID**, **2: set position**, **3: reassign board port**, or
-   **q: quit**.
+4. Choose **1: update ID**, **2: set position**, **3: reassign board port**,
+   **4: move servo**, or **q: quit**.
 
 Option 3 changes the board name for the selected port and saves the mapping.
 Its previous role's port is cleared to avoid duplicate assignments. Other joint
@@ -49,6 +49,20 @@ the entered position. It uses WildRobot's 20°/s isolated-servo speed,
 checks the reached encoder position, and holds torque until Enter. It unloads
 on return, failure, Ctrl-C, SIGTERM or SIGHUP. ID-only inspection leaves torque
 unchanged. No broadcast ID writes or motion commands are used.
+
+Option 4 opens a continuous move loop. It displays the detected servo's joint
+name from `motors.yml`, ID and current position; IDs without a saved joint
+mapping are shown as `unassigned`. Enter an integer from 0 to 1000 to move.
+After each move, the tool reads and reports the target, measured position and
+error, then immediately asks for another unit value. No extra Enter or movement
+confirmation is required. Invalid inputs or targets outside EEPROM limits are
+rejected and the prompt repeats.
+
+The servo holds torque between moves. `q` exits move mode, unloads the servo and
+returns to the setup menu; use `q` again to exit setup. Interruptions and failed
+readback or health checks also unload after motion begins. Exiting before any
+target leaves the existing torque state unchanged. The tool scans all IDs on
+entry to move mode and verifies the selected ID before each subsequent move.
 
 ## Range confirmation
 

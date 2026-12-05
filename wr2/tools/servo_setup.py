@@ -196,10 +196,10 @@ def change_id(bus, current_id, new_id, sleep_fn):
     return new_id
 
 
-def set_position(bus, servo_id, target, input_fn, sleep_fn):
+def prepare_position_move(bus, servo_id, target):
     if type(target) is not int or not 0 <= target <= MAX_UNIT:
         raise ValueError("Position must be an integer from 0 to 1000")
-    if detect_single_servo_id(bus) != servo_id:
+    if bus.read_id(servo_id) != servo_id:
         raise RuntimeError("Connected servo changed; restart setup")
     limits = bus.read_angle_limits(servo_id)
     if limits is None or not 0 <= limits[0] < limits[1] <= MAX_UNIT:
@@ -235,30 +235,76 @@ def set_position(bus, servo_id, target, input_fn, sleep_fn):
     )
     print(f"Position range: 0–1000 = 0–240°; configured limits: {limits}.")
     print(f"Move servo {servo_id}: {current} -> {target} units over {duration_ms} ms.")
-    try:
+    return current, duration_ms
+
+
+def apply_position_move(bus, servo_id, target, current, duration_ms, sleep_fn):
+    if bus.read_loaded(servo_id) is not True:
         bus.move(servo_id, current, 500)
         bus.set_loaded(servo_id, True)
-        if bus.read_loaded(servo_id) is not True:
-            raise RuntimeError("Could not verify torque enable")
-        bus.move(servo_id, target, duration_ms)
-        sleep_fn(duration_ms / 1000 + 0.25)
-        measured = bus.read_position(servo_id)
-        if (
-            measured is None
-            or abs(measured - target) > 5
-            or bus.read_loaded(servo_id) is not True
-        ):
-            raise RuntimeError(
-                f"Position verification failed: target={target}, measured={measured}"
-            )
-        print(
-            f"Reached {measured} units ({measured * TRAVEL_DEG / MAX_UNIT:.2f}°); torque is on."
+    if bus.read_loaded(servo_id) is not True:
+        raise RuntimeError("Could not verify torque enable")
+    bus.move(servo_id, target, duration_ms)
+    sleep_fn(duration_ms / 1000 + 0.25)
+    measured = bus.read_position(servo_id)
+    if (
+        measured is None
+        or abs(measured - target) > 5
+        or bus.read_loaded(servo_id) is not True
+    ):
+        raise RuntimeError(
+            f"Position verification failed: target={target}, measured={measured}"
         )
+    print(
+        f"Confirmed position for servo {servo_id}: target={target}, measured={measured}, error={measured - target} units; torque is on."
+    )
+
+
+def unload_servo(bus, servo_id):
+    bus.set_loaded(servo_id, False)
+    if bus.read_loaded(servo_id) is not False:
+        raise RuntimeError("Could not verify torque unload")
+
+
+def set_position(bus, servo_id, target, input_fn, sleep_fn):
+    if detect_single_servo_id(bus) != servo_id:
+        raise RuntimeError("Connected servo changed; restart setup")
+    current, duration_ms = prepare_position_move(bus, servo_id, target)
+    try:
+        apply_position_move(bus, servo_id, target, current, duration_ms, sleep_fn)
         input_fn("Press Enter to unload torque and return to the menu: ")
     finally:
-        bus.set_loaded(servo_id, False)
-        if bus.read_loaded(servo_id) is not False:
-            raise RuntimeError("Could not verify torque unload")
+        unload_servo(bus, servo_id)
+
+
+def move_servo(bus, servo_id, joint, input_fn, sleep_fn):
+    if detect_single_servo_id(bus) != servo_id:
+        raise RuntimeError("Connected servo changed; restart setup")
+    position = bus.read_position(servo_id)
+    if position is None:
+        raise RuntimeError("Failed to read servo position")
+    print(f"Move servo: {joint} (ID {servo_id}); current position: {position} units.")
+    moved = False
+    try:
+        while True:
+            raw = input_fn("Unit to move [0–1000, q to exit move mode]: ").strip()
+            if raw.lower() == "q":
+                return
+            try:
+                target = int(raw)
+            except ValueError:
+                print("Enter an integer from 0 to 1000, or q.")
+                continue
+            try:
+                current, duration_ms = prepare_position_move(bus, servo_id, target)
+            except ValueError as exc:
+                print(str(exc))
+                continue
+            moved = True
+            apply_position_move(bus, servo_id, target, current, duration_ms, sleep_fn)
+    finally:
+        if moved:
+            unload_servo(bus, servo_id)
 
 
 def open_bus(port):
@@ -294,7 +340,7 @@ def setup(
         save_config(path, config)
         while True:
             print(
-                "\n1: Update servo ID\n2: Set servo position [0–1000]\n3: Reassign board port\nq: Quit"
+                "\n1: Update servo ID\n2: Set servo position [0–1000]\n3: Reassign board port\n4: Move servo\nq: Quit"
             )
             option = input_fn("Select option: ").strip().lower()
             if option == "q":
@@ -338,8 +384,25 @@ def setup(
                 role = assign_board(config, port, input_fn)
                 save_config(path, config)
                 print(f"Board mapping: {port} => {role}")
+            elif option == "4":
+                joints = [
+                    name
+                    for name, value in config["motors"].items()
+                    if value["id"] == servo_id
+                ]
+                if len(joints) > 1:
+                    raise ValueError(
+                        f"Servo ID {servo_id} is mapped to multiple joints: {joints}"
+                    )
+                move_servo(
+                    bus,
+                    servo_id,
+                    joints[0] if joints else "unassigned",
+                    input_fn,
+                    sleep_fn,
+                )
             else:
-                print("Choose 1, 2, 3 or q.")
+                print("Choose 1, 2, 3, 4 or q.")
     finally:
         bus.close()
 
