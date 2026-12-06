@@ -29,8 +29,8 @@ The interactive sequence is:
 3. Scan every address 0–253 twice. Stop on zero, multiple or inconsistent
    responding IDs; display the detected ID and current encoder position.
    Save the confirmed board-port mapping only after detection succeeds.
-4. Choose **1: update ID**, **2: move servo**, **3: reassign board port**, or
-   **q: quit**.
+4. Choose **1: update ID**, **2: move servo**, **3: reassign board port**,
+   **4: calibrate_unit**, or **q: quit**.
 
 Option 3 changes the board name for the selected port and saves the mapping.
 Its previous role's port is cleared to avoid duplicate assignments. Other joint
@@ -65,6 +65,51 @@ returns to the setup menu; use `q` again to exit setup. Interruptions and failed
 readback or health checks also unload after motion begins. Exiting before any
 target leaves the existing torque state unchanged. The tool scans all IDs on
 entry to move mode and verifies the selected ID before each subsequent move.
+
+## Calibrate the unit for joint zero
+
+Option 4 requires a saved joint-to-servo-ID mapping. It always resets the motor
+to raw unit **500** before showing the controls, even if `zero_unit` was saved
+previously. This is the starting candidate for the joint's 0-degree reference.
+Align the physical joint with its MJCF zero pose using these raw-unit jogs:
+
+```text
+a  increase 1 unit
+A  increase 3 units
+d  decrease 1 unit
+D  decrease 3 units
+s  save the current absolute target unit
+q  exit without saving unsaved changes
+```
+
+The list repeats after every action, including save. Torque stays on while
+jogging and is unloaded on exit or failure. Existing electrical limits,
+position-mode, health and encoder-readback checks apply to each move.
+The target only advances after a successful jog; rejected targets leave it
+unchanged. These keys operate on raw units independently of the shared direction.
+
+For example, starting at 500, `a`, `a`, `A`, `s` saves:
+
+```yaml
+left_knee_pitch:
+  id: 13
+  zero_unit: 505
+  center_rad: 0.0
+  calibrated: true
+```
+
+The stored `zero_unit` is the absolute commanded target, with encoder readback
+reported separately. Pressing `s` accepts that manually aligned zero reference;
+the script cannot infer physical alignment from encoder values. Save also sets
+`center_rad` to 0.0 and marks this joint's zero reference calibrated. Other
+joint records, the shared direction and timing qualification are preserved.
+Saving keeps the option open; `q` discards later unsaved jogs and retains any
+earlier saves. Quit does not restore the previous physical position.
+
+This follows the physically referenced zero-calibration approach in local
+ToddlerBot `tools/calibrate_zero.py` and WildRobot's interactive offset
+calibrator; the absolute-target storage and 1/3-unit controls are the requested
+WR2 workflow. See the [ToddlerBot paper](https://arxiv.org/abs/2502.00893).
 
 ## Range confirmation
 

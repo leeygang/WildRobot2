@@ -63,6 +63,210 @@ def replies(values):
     return lambda prompt: next(values)
 
 
+@pytest.fixture
+def calibration_setup(tmp_path):
+    config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
+    config["boards"]["left_leg"]["port"] = "/dev/ttyACM0"
+    config["motors"]["left_knee_pitch"]["id"] = 13
+    config["direction"] = -1
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    return config, path, FakeBus((13,))
+
+
+def test_calibrate_unit_option_saves_absolute_505_and_repeats(
+    calibration_setup, capsys
+):
+    config, path, bus = calibration_setup
+    servo_setup.setup(
+        path,
+        ports=["/dev/ttyACM0"],
+        bus_factory=lambda port: bus,
+        input_fn=replies(["1", "y", "4", "a", "a", "A", "s", "q", "q"]),
+        sleep_fn=lambda _: None,
+    )
+    saved = yaml.safe_load(path.read_text())
+    config["motors"]["left_knee_pitch"].update(
+        zero_unit=505, center_rad=0.0, calibrated=True
+    )
+    assert saved == config
+    assert bus.positions[13] == 505 and not bus.loaded and bus.closed
+    targets = [write[2] for write in bus.writes if write[0] == "move"]
+    assert targets == [500, 500, 501, 502, 505]
+    output = capsys.readouterr().out
+    assert "left_knee_pitch (ID 13)" in output
+    assert output.count("a: +1 unit") == 5
+    assert "zero_unit=505" in output
+
+
+def test_calibrate_unit_decrements_are_case_sensitive(calibration_setup):
+    config, path, bus = calibration_setup
+    servo_setup.calibrate_unit(
+        bus,
+        13,
+        "left_knee_pitch",
+        config,
+        path,
+        replies(["D", "d", "s", "q"]),
+        lambda _: None,
+    )
+    assert (
+        yaml.safe_load(path.read_text())["motors"]["left_knee_pitch"]["zero_unit"]
+        == 496
+    )
+    targets = [write[2] for write in bus.writes if write[0] == "move"]
+    assert targets == [500, 500, 497, 496]
+    assert not bus.loaded
+
+
+def test_calibrate_unit_q_preserves_previous_zero(calibration_setup):
+    config, path, bus = calibration_setup
+    config["motors"]["left_knee_pitch"].update(
+        zero_unit=497, center_rad=0.0, calibrated=True
+    )
+    path.write_text(yaml.safe_dump(config))
+    original = path.read_text()
+    servo_setup.calibrate_unit(
+        bus,
+        13,
+        "left_knee_pitch",
+        config,
+        path,
+        replies(["a", "A", "q"]),
+        lambda _: None,
+    )
+    assert path.read_text() == original
+    assert bus.positions[13] == 504 and not bus.loaded
+
+
+def test_calibrate_unit_s_continues_and_q_discards_later_jog(calibration_setup):
+    config, path, bus = calibration_setup
+    servo_setup.calibrate_unit(
+        bus,
+        13,
+        "left_knee_pitch",
+        config,
+        path,
+        replies(["a", "s", "A", "q"]),
+        lambda _: None,
+    )
+    assert (
+        yaml.safe_load(path.read_text())["motors"]["left_knee_pitch"]["zero_unit"]
+        == 501
+    )
+    assert bus.positions[13] == 504 and not bus.loaded
+
+
+@pytest.mark.parametrize(
+    "limits,actions,expected",
+    [
+        ((0, 501), ["a", "A", "d", "s", "q"], 500),
+        ((499, 1000), ["d", "D", "a", "s", "q"], 500),
+        ((500, 503), ["a", "A", "d", "s", "q"], 500),
+    ],
+)
+def test_calibrate_unit_respects_limits_without_advancing_target(
+    calibration_setup, limits, actions, expected
+):
+    config, path, bus = calibration_setup
+    bus.limits = limits
+    servo_setup.calibrate_unit(
+        bus, 13, "left_knee_pitch", config, path, replies(actions), lambda _: None
+    )
+    assert (
+        yaml.safe_load(path.read_text())["motors"]["left_knee_pitch"]["zero_unit"]
+        == expected
+    )
+    assert all(
+        limits[0] <= write[2] <= limits[1] for write in bus.writes if write[0] == "move"
+    )
+    assert not bus.loaded
+
+
+def test_calibrate_unit_resets_to_500_before_first_prompt(calibration_setup):
+    config, path, bus = calibration_setup
+    config["motors"]["left_knee_pitch"].update(
+        zero_unit=540, center_rad=0.0, calibrated=True
+    )
+    path.write_text(yaml.safe_dump(config))
+    original = path.read_text()
+    bus.positions[13] = 600
+
+    def input_fn(prompt):
+        assert bus.positions[13] == 500 and bus.loaded
+        return "q"
+
+    servo_setup.calibrate_unit(
+        bus, 13, "left_knee_pitch", config, path, input_fn, lambda _: None
+    )
+    assert path.read_text() == original and not bus.loaded
+
+
+@pytest.mark.parametrize("exception", [KeyboardInterrupt, EOFError])
+def test_calibrate_unit_interruption_discards_and_unloads(calibration_setup, exception):
+    config, path, bus = calibration_setup
+    original = path.read_text()
+
+    def input_fn(prompt):
+        raise exception()
+
+    with pytest.raises(exception):
+        servo_setup.calibrate_unit(
+            bus, 13, "left_knee_pitch", config, path, input_fn, lambda _: None
+        )
+    assert path.read_text() == original and not bus.loaded
+
+
+def test_calibrate_unit_saves_target_and_reports_readback_separately(
+    calibration_setup, capsys
+):
+    config, path, bus = calibration_setup
+
+    def move(sid, position, duration):
+        bus.positions[sid] = position - 1
+
+    bus.move = move
+    servo_setup.calibrate_unit(
+        bus,
+        13,
+        "left_knee_pitch",
+        config,
+        path,
+        replies(["a", "a", "A", "s", "q"]),
+        lambda _: None,
+    )
+    assert (
+        yaml.safe_load(path.read_text())["motors"]["left_knee_pitch"]["zero_unit"]
+        == 505
+    )
+    assert "measured=504" in capsys.readouterr().out and not bus.loaded
+
+
+def test_calibrate_unit_refuses_unverified_save(calibration_setup):
+    config, path, bus = calibration_setup
+    original = path.read_text()
+
+    def input_fn(prompt):
+        bus.positions[13] = 510
+        return "s"
+
+    with pytest.raises(RuntimeError, match="Cannot save unverified"):
+        servo_setup.calibrate_unit(
+            bus, 13, "left_knee_pitch", config, path, input_fn, lambda _: None
+        )
+    assert path.read_text() == original and not bus.loaded
+
+
+def test_calibrate_unit_requires_a_joint_mapping(calibration_setup):
+    config, path, bus = calibration_setup
+    config["motors"]["left_knee_pitch"]["id"] = None
+    with pytest.raises(ValueError, match="mapped"):
+        servo_setup.calibrate_unit(
+            bus, 13, "left_knee_pitch", config, path, replies([]), lambda _: None
+        )
+    assert not bus.writes
+
+
 def test_copied_motors_example_can_bootstrap_setup(tmp_path):
     path = tmp_path / "motors.yml"
     path.write_text(

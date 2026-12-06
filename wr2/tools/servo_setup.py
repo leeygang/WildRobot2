@@ -296,6 +296,66 @@ def move_servo(bus, servo_id, joint, input_fn, sleep_fn):
             unload_servo(bus, servo_id)
 
 
+def calibrate_unit(bus, servo_id, joint, config, config_path, input_fn, sleep_fn):
+    motor = config["motors"][joint]
+    if motor["id"] != servo_id:
+        raise ValueError(
+            f"Servo ID {servo_id} must be mapped to {joint} before calibration"
+        )
+    if detect_single_servo_id(bus) != servo_id:
+        raise RuntimeError("Connected servo changed; restart setup")
+    target = 500
+    current, duration_ms = prepare_position_move(bus, servo_id, target)
+    print(f"Calibrate unit: {joint} (ID {servo_id}); reset to 500 units.")
+    print(
+        "Jog until the joint is physically aligned with its MJCF 0-degree pose, then save."
+    )
+    try:
+        apply_position_move(bus, servo_id, target, current, duration_ms, sleep_fn)
+        while True:
+            print(
+                f"\nAbsolute target: {target} units; saved zero_unit: {motor['zero_unit']}"
+            )
+            print(
+                "a: +1 unit\nA: +3 units\nd: -1 unit\nD: -3 units\nq: Quit without saving unsaved changes\ns: Save"
+            )
+            command = input_fn("Calibration action: ").strip()
+            if command.lower() == "q":
+                return
+            if command.lower() == "s":
+                measured = bus.read_position(servo_id)
+                if (
+                    measured is None
+                    or abs(measured - target) > 5
+                    or bus.read_loaded(servo_id) is not True
+                ):
+                    raise RuntimeError(
+                        f"Cannot save unverified zero reference: target={target}, measured={measured}"
+                    )
+                motor["zero_unit"] = target
+                motor["center_rad"] = 0.0
+                motor["calibrated"] = True
+                save_config(config_path, config)
+                print(
+                    f"Saved {joint}: zero_unit={target} (absolute target), center_rad=0.0, measured={measured}."
+                )
+                continue
+            delta = {"a": 1, "A": 3, "d": -1, "D": -3}.get(command)
+            if delta is None:
+                print("Choose a, A, d, D, q or s.")
+                continue
+            proposed = target + delta
+            try:
+                current, duration_ms = prepare_position_move(bus, servo_id, proposed)
+            except ValueError as exc:
+                print(str(exc))
+                continue
+            apply_position_move(bus, servo_id, proposed, current, duration_ms, sleep_fn)
+            target = proposed
+    finally:
+        unload_servo(bus, servo_id)
+
+
 def open_bus(port):
     return Htd45hBus(SerialTransport(SerialTransportConfig(port)))
 
@@ -329,7 +389,7 @@ def setup(
         save_config(path, config)
         while True:
             print(
-                "\n1: Update servo ID\n2: Move servo [0–1000]\n3: Reassign board port\nq: Quit"
+                "\n1: Update servo ID\n2: Move servo [0–1000]\n3: Reassign board port\n4: calibrate_unit (joint 0 degrees)\nq: Quit"
             )
             option = input_fn("Select option: ").strip().lower()
             if option == "q":
@@ -370,7 +430,7 @@ def setup(
                 role = assign_board(config, port, input_fn)
                 save_config(path, config)
                 print(f"Board mapping: {port} => {role}")
-            elif option == "2":
+            elif option in ("2", "4"):
                 joints = [
                     name
                     for name, value in config["motors"].items()
@@ -380,15 +440,25 @@ def setup(
                     raise ValueError(
                         f"Servo ID {servo_id} is mapped to multiple joints: {joints}"
                     )
-                move_servo(
-                    bus,
-                    servo_id,
-                    joints[0] if joints else "unassigned",
-                    input_fn,
-                    sleep_fn,
-                )
+                if option == "4":
+                    if not joints:
+                        print(
+                            "Map this servo ID to a joint using option 1 before calibration."
+                        )
+                        continue
+                    calibrate_unit(
+                        bus, servo_id, joints[0], config, path, input_fn, sleep_fn
+                    )
+                else:
+                    move_servo(
+                        bus,
+                        servo_id,
+                        joints[0] if joints else "unassigned",
+                        input_fn,
+                        sleep_fn,
+                    )
             else:
-                print("Choose 1, 2, 3 or q.")
+                print("Choose 1, 2, 3, 4 or q.")
     finally:
         bus.close()
 
