@@ -55,7 +55,8 @@ on return, failure, Ctrl-C, SIGTERM or SIGHUP. ID-only inspection leaves torque
 unchanged. No broadcast ID writes or motion commands are used.
 
 Options 2 and 4 scan the selected board and list every responding servo ID with
-its joint name from `motors.yml`. Select the actual servo ID, rather than the
+its joint name from `motors.yml`. Calibration initializes the connected servos
+before displaying this selection prompt. Select the actual servo ID, rather than the
 list position; `q` returns to the setup menu. IDs without a mapping display as
 `unassigned`; they can move in raw units but require a joint mapping before
 calibration. These modes do not enforce a single-servo connection.
@@ -79,11 +80,16 @@ Movement and torque commands address only the selected servo.
 
 ## Calibrate the unit for joint zero
 
-Option 4 requires a saved joint-to-servo-ID mapping. After selecting a responding
-servo ID, it always resets that motor
-to raw unit **500** before showing the controls, even if `zero_unit` was saved
-previously. This is the starting candidate for the joint's 0-degree reference.
-Align the physical joint with its MJCF zero pose using these raw-unit jogs:
+Option 4 requires a saved joint-to-servo-ID mapping for every responding servo
+on the selected board. It first initializes all of them to their own saved
+`zero_unit` values and verifies their readback. An unset/null zero uses the
+previous nominal starting target of 500, with an explicit message; initialization
+does not save that fallback as a measured zero. Saved zero 0 is used directly.
+
+Only after initialization completes does the tool list IDs and ask which one
+to calibrate. The selected servo starts from its initialized target, while the
+others hold their zero targets. Align that joint with its MJCF zero pose using
+these raw-unit jogs:
 
 ```text
 a  increase 1 unit
@@ -95,12 +101,14 @@ q  exit without saving unsaved changes
 ```
 
 The list repeats after every action, including save. Torque stays on while
-jogging and is unloaded on exit or failure. Existing electrical limits,
+jogging; exiting the option or an error unloads all servos it initialized.
+Cancellation at the ID-selection prompt also unloads the initialized set.
+Existing electrical limits,
 position-mode, health and encoder-readback checks apply to each move.
 The target only advances after a successful jog; rejected targets leave it
 unchanged. These keys operate on raw units independently of the shared direction.
 
-For example, starting at 500, `a`, `a`, `A`, `s` saves:
+For example, starting from a saved or nominal target of 500, `a`, `a`, `A`, `s` saves:
 
 ```yaml
 left_knee_pitch:

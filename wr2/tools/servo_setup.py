@@ -175,22 +175,25 @@ def detect_single_servo_id(bus):
     return found[0]
 
 
-def select_servo(bus, config, input_fn):
-    available = scan_servo_ids(bus)
+def joint_for_servo(config, servo_id):
+    names = [
+        name for name, motor in config["motors"].items() if motor["id"] == servo_id
+    ]
+    if len(names) > 1:
+        raise ValueError(f"Servo ID {servo_id} is mapped to multiple joints: {names}")
+    return names[0] if names else None
+
+
+def select_servo(bus, config, input_fn, available=None):
+    if available is None:
+        available = scan_servo_ids(bus)
     if not available:
         print("No responding servos on this board.")
         return None
     joints = {}
     print("Available servo IDs:")
     for servo_id in available:
-        names = [
-            name for name, motor in config["motors"].items() if motor["id"] == servo_id
-        ]
-        if len(names) > 1:
-            raise ValueError(
-                f"Servo ID {servo_id} is mapped to multiple joints: {names}"
-            )
-        joints[servo_id] = names[0] if names else None
+        joints[servo_id] = joint_for_servo(config, servo_id)
         print(f"  ID {servo_id}: {joints[servo_id] or 'unassigned'}")
     while True:
         raw = input_fn("Select servo ID (q to return to menu): ").strip()
@@ -324,20 +327,52 @@ def move_servo(bus, servo_id, joint, input_fn, sleep_fn):
             unload_servo(bus, servo_id)
 
 
-def calibrate_unit(bus, servo_id, joint, config, config_path, input_fn, sleep_fn):
-    motor = config["motors"][joint]
-    if motor["id"] != servo_id:
-        raise ValueError(
-            f"Servo ID {servo_id} must be mapped to {joint} before calibration"
-        )
-    target = 500
-    current, duration_ms = prepare_position_move(bus, servo_id, target)
-    print(f"Calibrate unit: {joint} (ID {servo_id}); reset to 500 units.")
-    print(
-        "Jog until the joint is physically aligned with its MJCF 0-degree pose, then save."
-    )
+def calibrate_unit(bus, config, config_path, input_fn, sleep_fn):
+    available = scan_servo_ids(bus)
+    if not available:
+        print("No responding servos on this board.")
+        return
+    targets = {}
+    for servo_id in available:
+        joint = joint_for_servo(config, servo_id)
+        if joint is None:
+            raise ValueError(
+                f"Servo ID {servo_id} must be mapped before calibration initialization"
+            )
+        zero = config["motors"][joint]["zero_unit"]
+        if zero is None:
+            target = 500
+            print(
+                f"{joint} (ID {servo_id}): zero_unit unset; using nominal 500 without saving it."
+            )
+        elif (
+            type(zero) in (int, float) and math.isfinite(zero) and 0 <= zero <= MAX_UNIT
+        ):
+            target = round(zero)
+        else:
+            raise ValueError(f"Invalid zero_unit for {joint}: {zero}")
+        targets[servo_id] = target
+    initialized = []
     try:
-        apply_position_move(bus, servo_id, target, current, duration_ms, sleep_fn)
+        print(
+            "Initialize all connected servos to their zero targets before selecting one."
+        )
+        for servo_id, target in targets.items():
+            current, duration_ms = prepare_position_move(bus, servo_id, target)
+            initialized.append(servo_id)
+            apply_position_move(bus, servo_id, target, current, duration_ms, sleep_fn)
+        selected = select_servo(bus, config, input_fn, available=available)
+        if selected is None:
+            return
+        servo_id, joint = selected
+        motor = config["motors"][joint]
+        target = targets[servo_id]
+        print(
+            f"Calibrate unit: {joint} (ID {servo_id}); starting target: {target} units."
+        )
+        print(
+            "Jog until the joint is physically aligned with its MJCF 0-degree pose, then save."
+        )
         while True:
             print(
                 f"\nAbsolute target: {target} units; saved zero_unit: {motor['zero_unit']}"
@@ -379,7 +414,14 @@ def calibrate_unit(bus, servo_id, joint, config, config_path, input_fn, sleep_fn
             apply_position_move(bus, servo_id, proposed, current, duration_ms, sleep_fn)
             target = proposed
     finally:
-        unload_servo(bus, servo_id)
+        errors = []
+        for servo_id in initialized:
+            try:
+                unload_servo(bus, servo_id)
+            except Exception as exc:
+                errors.append(f"Servo {servo_id}: {exc}")
+        if errors:
+            raise RuntimeError("; ".join(errors))
 
 
 def open_bus(port):
@@ -473,28 +515,14 @@ def setup(
                 role = assign_board(config, port, input_fn)
                 save_config(path, config)
                 print(f"Board mapping: {port} => {role}")
-            elif option in ("2", "4"):
+            elif option == "4":
+                calibrate_unit(bus, config, path, input_fn, sleep_fn)
+            elif option == "2":
                 selected = select_servo(bus, config, input_fn)
                 if selected is None:
                     continue
                 servo_id, joint = selected
-                if option == "4":
-                    if joint is None:
-                        print(
-                            "Map this servo ID to a joint using option 1 before calibration."
-                        )
-                        continue
-                    calibrate_unit(
-                        bus, servo_id, joint, config, path, input_fn, sleep_fn
-                    )
-                else:
-                    move_servo(
-                        bus,
-                        servo_id,
-                        joint or "unassigned",
-                        input_fn,
-                        sleep_fn,
-                    )
+                move_servo(bus, servo_id, joint or "unassigned", input_fn, sleep_fn)
             else:
                 print("Choose 1, 2, 3, 4 or q.")
     finally:
