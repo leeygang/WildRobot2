@@ -11,7 +11,7 @@ boards:
     - left_ankle_pitch
     - left_ankle_roll
   right_leg:
-    port: /dev/serial/by-id/REPLACE_RIGHT_LEG
+    port: /dev/serial/by-id/usb-1a86_USB_Single_Serial_5C82109855-if00
     joints:
     - right_hip_pitch
     - right_hip_roll
@@ -73,22 +73,22 @@ motors:
     zero_unit: null
   right_hip_pitch:
     id: 20
-    zero_unit: null
+    zero_unit: 491
   right_hip_roll:
     id: 21
-    zero_unit: null
+    zero_unit: 510
   right_hip_yaw:
     id: 22
-    zero_unit: null
+    zero_unit: 515
   right_knee_pitch:
     id: 23
-    zero_unit: null
+    zero_unit: 525
   right_ankle_pitch:
     id: 24
-    zero_unit: null
+    zero_unit: 491
   right_ankle_roll:
     id: 25
-    zero_unit: null
+    zero_unit: 524
   neck_yaw:
     id: 2
     zero_unit: null
