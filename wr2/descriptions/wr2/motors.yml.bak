@@ -49,13 +49,13 @@ motors:
     zero_unit: null
   left_hip_roll:
     id: 11
-    zero_unit: null
+    zero_unit: 507
   left_hip_yaw:
     id: 12
     zero_unit: null
   left_knee_pitch:
     id: 13
-    zero_unit: 501
+    zero_unit: 495
   left_ankle_pitch:
     id: 14
     zero_unit: 519

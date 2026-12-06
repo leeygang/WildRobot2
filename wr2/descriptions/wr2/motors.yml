@@ -49,7 +49,7 @@ motors:
     zero_unit: null
   left_hip_roll:
     id: 11
-    zero_unit: null
+    zero_unit: 508
   left_hip_yaw:
     id: 12
     zero_unit: null
