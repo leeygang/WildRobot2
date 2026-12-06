@@ -35,108 +35,66 @@ motors:
   waist_yaw_drive:
     id: 1
     zero_unit: null
-    center_rad: null
-    calibrated: false
   left_shoulder_pitch:
     id: 30
     zero_unit: null
-    center_rad: null
-    calibrated: false
   left_shoulder_roll:
     id: 31
     zero_unit: null
-    center_rad: null
-    calibrated: false
   left_elbow_pitch:
     id: 32
     zero_unit: null
-    center_rad: null
-    calibrated: false
   left_hip_pitch:
     id: 10
     zero_unit: null
-    center_rad: null
-    calibrated: false
   left_hip_roll:
     id: 11
     zero_unit: null
-    center_rad: null
-    calibrated: false
   left_hip_yaw:
     id: 12
     zero_unit: null
-    center_rad: null
-    calibrated: false
   left_knee_pitch:
     id: 13
     zero_unit: null
-    center_rad: null
-    calibrated: false
   left_ankle_pitch:
     id: 14
-    zero_unit: null
-    center_rad: null
-    calibrated: false
+    zero_unit: 513
   left_ankle_roll:
     id: 15
-    zero_unit: null
-    center_rad: null
-    calibrated: false
+    zero_unit: 514
   right_shoulder_pitch:
     id: 40
     zero_unit: null
-    center_rad: null
-    calibrated: false
   right_shoulder_roll:
     id: 41
     zero_unit: null
-    center_rad: null
-    calibrated: false
   right_elbow_pitch:
     id: 42
     zero_unit: null
-    center_rad: null
-    calibrated: false
   right_hip_pitch:
     id: 20
     zero_unit: null
-    center_rad: null
-    calibrated: false
   right_hip_roll:
     id: 21
     zero_unit: null
-    center_rad: null
-    calibrated: false
   right_hip_yaw:
     id: 22
     zero_unit: null
-    center_rad: null
-    calibrated: false
   right_knee_pitch:
     id: 23
     zero_unit: null
-    center_rad: null
-    calibrated: false
   right_ankle_pitch:
     id: 24
     zero_unit: null
-    center_rad: null
-    calibrated: false
   right_ankle_roll:
     id: 25
     zero_unit: null
-    center_rad: null
-    calibrated: false
   neck_yaw:
     id: 2
     zero_unit: null
-    center_rad: null
-    calibrated: false
   head_pitch:
     id: 3
     zero_unit: null
-    center_rad: null
-    calibrated: false
 spi:
   cs_pin: 8
   int_pin: 17
