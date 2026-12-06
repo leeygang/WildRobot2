@@ -46,7 +46,7 @@ motors:
     zero_unit: null
   left_hip_pitch:
     id: 10
-    zero_unit: null
+    zero_unit: 528
   left_hip_roll:
     id: 11
     zero_unit: 508
