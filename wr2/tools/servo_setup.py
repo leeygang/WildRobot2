@@ -378,7 +378,7 @@ def calibrate_unit(bus, config, config_path, input_fn, sleep_fn):
                 f"\nAbsolute target: {target} units; saved zero_unit: {motor['zero_unit']}"
             )
             print(
-                "a: +1 unit\nA: +3 units\nd: -1 unit\nD: -3 units\nq: Quit without saving unsaved changes\ns: Save"
+                "a: +1 unit\nA: +3 units\nd: -1 unit\nD: -3 units\nc <unit>: Set absolute target [0–1000]\nq: Quit without saving unsaved changes\ns: Save"
             )
             command = input_fn("Calibration action: ").strip()
             if command.lower() == "q":
@@ -402,10 +402,18 @@ def calibrate_unit(bus, config, config_path, input_fn, sleep_fn):
                 )
                 continue
             delta = {"a": 1, "A": 3, "d": -1, "D": -3}.get(command)
-            if delta is None:
-                print("Choose a, A, d, D, q or s.")
-                continue
-            proposed = target + delta
+            if delta is not None:
+                proposed = target + delta
+            else:
+                parts = command.split()
+                if len(parts) != 2 or parts[0] != "c":
+                    print("Choose a, A, d, D, c <unit>, q or s.")
+                    continue
+                try:
+                    proposed = int(parts[1])
+                except ValueError:
+                    print("Enter c followed by an integer from 0 to 1000.")
+                    continue
             try:
                 current, duration_ms = prepare_position_move(bus, servo_id, proposed)
             except ValueError as exc:

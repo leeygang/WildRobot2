@@ -89,23 +89,27 @@ does not save that fallback as a measured zero. Saved zero 0 is used directly.
 Only after initialization completes does the tool list IDs and ask which one
 to calibrate. The selected servo starts from its initialized target, while the
 others hold their zero targets. Align that joint with its MJCF zero pose using
-these raw-unit jogs:
+these raw-unit commands:
 
 ```text
 a  increase 1 unit
 A  increase 3 units
 d  decrease 1 unit
 D  decrease 3 units
+c <unit>  move directly to an absolute unit value [0–1000]
 s  save the current absolute target unit
 q  exit without saving unsaved changes
 ```
+
+For example, `c 507` moves to 507 units and confirms the encoder readback.
+Press `s` to save `zero_unit: 507`; `q` exits without saving unsaved changes.
 
 The list repeats after every action, including save. Torque stays on while
 jogging; exiting the option or an error unloads all servos it initialized.
 Cancellation at the ID-selection prompt also unloads the initialized set.
 Existing electrical limits,
 position-mode, health and encoder-readback checks apply to each move.
-The target only advances after a successful jog; rejected targets leave it
+The target only advances after a successful move; rejected targets leave it
 unchanged. These keys operate on raw units independently of the shared direction.
 
 For example, starting from a saved or nominal target of 500, `a`, `a`, `A`, `s` saves:
@@ -122,7 +126,7 @@ there is no separate center angle or calibration flag. A null `zero_unit` means
 the zero reference is still unmeasured. Pressing `s` accepts the manually aligned
 zero reference; the script cannot infer physical alignment from encoder values.
 Other joint records, the shared direction and timing qualification are preserved.
-Saving keeps the option open; `q` discards later unsaved jogs and retains any
+Saving keeps the option open; `q` discards later unsaved changes and retains any
 earlier saves. Quit does not restore the previous physical position.
 
 This follows the physically referenced zero-calibration approach in local

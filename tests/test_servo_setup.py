@@ -351,6 +351,62 @@ def test_calibrate_unit_option_saves_absolute_505_and_repeats(
     assert "zero_unit=505" in output
 
 
+@pytest.mark.parametrize("unit", [0, 507, 1000])
+def test_calibrate_unit_absolute_target_saves_and_quit_discards_later_move(
+    calibration_setup, capsys, unit
+):
+    config, path, bus = calibration_setup
+    servo_setup.calibrate_unit(
+        bus,
+        config,
+        path,
+        calibration_input(replies([f"c {unit}", "s", "c 500", "q"])),
+        lambda _: None,
+    )
+    saved = yaml.safe_load(path.read_text())
+    assert saved == config
+    assert saved["motors"]["left_knee_pitch"]["zero_unit"] == unit
+    assert bus.positions[13] == 500 and not bus.loaded
+    targets = [write[2] for write in bus.writes if write[0] == "move"]
+    assert targets == [500, 500, unit, 500]
+    output = capsys.readouterr().out
+    assert f"target={unit}, measured={unit}" in output
+    assert output.count("a: +1 unit") == 4
+
+
+@pytest.mark.parametrize(
+    "limits,command",
+    [
+        ((0, 1000), "c"),
+        ((0, 1000), "c invalid"),
+        ((0, 1000), "c 507.5"),
+        ((0, 1000), "c 507 extra"),
+        ((0, 1000), "c -1"),
+        ((0, 1000), "c 1001"),
+        ((499, 600), "c 498"),
+        ((499, 600), "c 601"),
+    ],
+)
+def test_calibrate_unit_invalid_absolute_target_does_not_move_or_advance(
+    calibration_setup, limits, command
+):
+    config, path, bus = calibration_setup
+    bus.limits = limits
+    servo_setup.calibrate_unit(
+        bus,
+        config,
+        path,
+        calibration_input(replies([command, "s", "q"])),
+        lambda _: None,
+    )
+    assert (
+        yaml.safe_load(path.read_text())["motors"]["left_knee_pitch"]["zero_unit"]
+        == 500
+    )
+    assert [write[2] for write in bus.writes if write[0] == "move"] == [500, 500]
+    assert bus.positions[13] == 500 and not bus.loaded
+
+
 def test_calibrate_unit_save_removes_obsolete_fields(calibration_setup):
     config, path, bus = calibration_setup
     config["motors"]["left_knee_pitch"].update(center_rad=0.0, calibrated=False)
