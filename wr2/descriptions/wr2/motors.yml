@@ -79,9 +79,9 @@ motors:
     calibrated: false
   left_ankle_roll:
     id: 15
-    zero_unit: null
-    center_rad: null
-    calibrated: false
+    zero_unit: 514
+    center_rad: 0.0
+    calibrated: true
   right_shoulder_pitch:
     id: 40
     zero_unit: null
