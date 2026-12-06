@@ -94,9 +94,7 @@ def test_multi_servo_selection_keeps_other_servo_untouched(
 ):
     config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
     config["boards"]["left_leg"]["port"] = "/dev/ttyACM0"
-    config["motors"]["left_knee_pitch"].update(
-        id=13, zero_unit=550, center_rad=0.0, calibrated=True
-    )
+    config["motors"]["left_knee_pitch"].update(id=13, zero_unit=550)
     config["motors"]["left_ankle_pitch"]["id"] = 14
     path = tmp_path / "motors.yml"
     path.write_text(yaml.safe_dump(config))
@@ -128,9 +126,7 @@ def test_multi_servo_selection_keeps_other_servo_untouched(
     assert all(write[1] == 14 for write in bus.writes)
     assert not any("ONE physical" in prompt for prompt in prompts)
     if option == "4":
-        config["motors"]["left_ankle_pitch"].update(
-            zero_unit=505, center_rad=0.0, calibrated=True
-        )
+        config["motors"]["left_ankle_pitch"].update(zero_unit=505)
     assert yaml.safe_load(path.read_text()) == config
     output = capsys.readouterr().out
     assert "ID 13: left_knee_pitch" in output and "ID 14: left_ankle_pitch" in output
@@ -241,9 +237,7 @@ def test_calibrate_unit_option_saves_absolute_505_and_repeats(
         sleep_fn=lambda _: None,
     )
     saved = yaml.safe_load(path.read_text())
-    config["motors"]["left_knee_pitch"].update(
-        zero_unit=505, center_rad=0.0, calibrated=True
-    )
+    config["motors"]["left_knee_pitch"].update(zero_unit=505)
     assert saved == config
     assert bus.positions[13] == 505 and not bus.loaded and bus.closed
     targets = [write[2] for write in bus.writes if write[0] == "move"]
@@ -252,6 +246,48 @@ def test_calibrate_unit_option_saves_absolute_505_and_repeats(
     assert "left_knee_pitch (ID 13)" in output
     assert output.count("a: +1 unit") == 5
     assert "zero_unit=505" in output
+
+
+def test_calibrate_unit_save_removes_obsolete_fields(calibration_setup):
+    config, path, bus = calibration_setup
+    config["motors"]["left_knee_pitch"].update(center_rad=0.0, calibrated=False)
+    servo_setup.calibrate_unit(
+        bus,
+        13,
+        "left_knee_pitch",
+        config,
+        path,
+        replies(["a", "s", "q"]),
+        lambda _: None,
+    )
+    assert yaml.safe_load(path.read_text())["motors"]["left_knee_pitch"] == {
+        "id": 13,
+        "zero_unit": 501,
+    }
+
+
+@pytest.mark.parametrize("new_id", [13, 16])
+def test_id_assignment_preserves_noop_zero_and_invalidates_changed_id(
+    calibration_setup, new_id
+):
+    config, path, bus = calibration_setup
+    config["motors"]["left_knee_pitch"]["zero_unit"] = 514
+    config["timing"]["qualified"] = True
+    path.write_text(yaml.safe_dump(config))
+    servo_setup.setup(
+        path,
+        ports=["/dev/ttyACM0"],
+        bus_factory=lambda port: bus,
+        input_fn=replies(["1", "y", "1", "y", "4", str(new_id), f"SET {new_id}", "q"]),
+        sleep_fn=lambda _: None,
+    )
+    saved = yaml.safe_load(path.read_text())
+    assert saved["motors"]["left_knee_pitch"] == {
+        "id": new_id,
+        "zero_unit": 514 if new_id == 13 else None,
+    }
+    assert saved["timing"]["qualified"] is (new_id == 13)
+    assert bus.closed
 
 
 def test_calibrate_unit_decrements_are_case_sensitive(calibration_setup):
@@ -276,9 +312,7 @@ def test_calibrate_unit_decrements_are_case_sensitive(calibration_setup):
 
 def test_calibrate_unit_q_preserves_previous_zero(calibration_setup):
     config, path, bus = calibration_setup
-    config["motors"]["left_knee_pitch"].update(
-        zero_unit=497, center_rad=0.0, calibrated=True
-    )
+    config["motors"]["left_knee_pitch"].update(zero_unit=497)
     path.write_text(yaml.safe_dump(config))
     original = path.read_text()
     servo_setup.calibrate_unit(
@@ -340,9 +374,7 @@ def test_calibrate_unit_respects_limits_without_advancing_target(
 
 def test_calibrate_unit_resets_to_500_before_first_prompt(calibration_setup):
     config, path, bus = calibration_setup
-    config["motors"]["left_knee_pitch"].update(
-        zero_unit=540, center_rad=0.0, calibrated=True
-    )
+    config["motors"]["left_knee_pitch"].update(zero_unit=540)
     path.write_text(yaml.safe_dump(config))
     original = path.read_text()
     bus.positions[13] = 600
@@ -457,7 +489,7 @@ def test_complete_setup_maps_board_and_joint_then_moves(tmp_path, capsys):
     config = yaml.safe_load(path.read_text())
     assert config["boards"]["left_leg"]["port"] == "/dev/serial/by-id/left"
     assert config["motors"]["left_hip_pitch"]["id"] == 20
-    assert not config["motors"]["left_hip_pitch"]["calibrated"]
+    assert config["motors"]["left_hip_pitch"]["zero_unit"] is None
     assert not config["timing"]["qualified"]
     assert config["motors"]["right_hip_pitch"]["id"] is None
     assert path.with_suffix(".yml.bak").exists()

@@ -89,11 +89,15 @@ cp wr2/descriptions/wr2/motors.yml.example wr2/descriptions/wr2/motors.yml
 `direction` to `+1` or `-1` after measuring the installed unit polarity; leave it
 `null` until that test is complete. The loader applies it to all servo commands,
 joint-position feedback and joint velocities, and rejects per-servo direction
-overrides. Fill the physical IDs, electrical zero units and joint angles
-represented by those zero units separately for each joint. The full trained
+overrides. Each joint record contains its physical `id` and `zero_unit`, the
+absolute raw servo unit at MJCF joint angle 0 radians. The mapping is
+`joint_rad = direction * (raw_unit - zero_unit) * resolution`; there is no
+separate center angle or calibration flag. The loader requires a finite
+`zero_unit` within 0–1000 for every joint and rejects missing/null values.
+The full trained
 joint range must fit the electrical 0–1000-unit range. Check all 21 mappings,
-including the new hip-yaw, neck and head joints. Mark each calibration only after
-checking the corresponding physical joint. The sensor-to-torso quaternion comes
+including the new hip-yaw, neck and head joints. Measure each zero against the
+corresponding physical joint's model-zero pose. The sensor-to-torso quaternion comes
 from the bundle/model; confirm the BNO085 is mounted accordingly.
 
 Three bus owners operate independently at 115200 baud with a 6/6/9-servo split.

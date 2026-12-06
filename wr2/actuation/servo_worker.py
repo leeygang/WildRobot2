@@ -13,25 +13,19 @@ class ServoCalibration:
     servo_id: int
     direction: int
     zero_unit: float
-    center_rad: float
 
     def radians(self, units, resolution):
-        return self.center_rad + self.direction * (units - self.zero_unit) * resolution
+        return self.direction * (units - self.zero_unit) * resolution
 
     def units(self, radians, resolution):
-        value = int(
-            np.round(
-                self.zero_unit
-                + self.direction * (radians - self.center_rad) / resolution
-            )
-        )
+        value = int(np.round(self.zero_unit + self.direction * radians / resolution))
         if not 0 <= value <= 1000:
             raise ValueError(f"Target for {self.name} exceeds electrical servo limits")
         return value
 
     def safe_units(self, radians, resolution, lower_rad, upper_rad):
         boundaries = [
-            self.zero_unit + self.direction * (q - self.center_rad) / resolution
+            self.zero_unit + self.direction * q / resolution
             for q in (lower_rad, upper_rad)
         ]
         lower = max(0, int(np.ceil(min(boundaries))))

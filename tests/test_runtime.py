@@ -235,7 +235,7 @@ class Bus:
 
 def test_bus_watchdog_unloads_without_a_running_policy():
     bus = Bus()
-    motor = ServoCalibration("test", 1, 1, 500, 0)
+    motor = ServoCalibration("test", 1, 1, 500)
     worker = ServoWorker(
         "test",
         bus,
@@ -260,7 +260,7 @@ def test_read_only_worker_leaves_torque_unchanged():
     worker = ServoWorker(
         "test",
         bus,
-        [ServoCalibration("test", 1, 1, 500, 0)],
+        [ServoCalibration("test", 1, 1, 500)],
         command_timeout_s=0.1,
         health_interval_s=0.01,
         move_time_ms=20,
@@ -295,7 +295,7 @@ def test_bus_replaces_pending_targets_and_reports_unverified_unload():
     worker = ServoWorker(
         "test",
         bus,
-        [ServoCalibration("test", 1, 1, 500, 0)],
+        [ServoCalibration("test", 1, 1, 500)],
         command_timeout_s=0.5,
         health_interval_s=0.01,
         move_time_ms=20,
@@ -321,7 +321,7 @@ def test_bus_replaces_pending_targets_and_reports_unverified_unload():
     worker = ServoWorker(
         "test",
         bus,
-        [ServoCalibration("test", 1, 1, 500, 0)],
+        [ServoCalibration("test", 1, 1, 500)],
         command_timeout_s=0.5,
         health_interval_s=0.01,
         move_time_ms=20,
@@ -338,7 +338,7 @@ def test_encoder_velocity_uses_actual_sample_interval():
     worker = ServoWorker(
         "test",
         Bus(),
-        [ServoCalibration("test", 1, 1, 500, 0)],
+        [ServoCalibration("test", 1, 1, 500)],
         command_timeout_s=0.1,
         health_interval_s=1,
         move_time_ms=20,
@@ -350,7 +350,7 @@ def test_encoder_velocity_uses_actual_sample_interval():
 
 @pytest.mark.parametrize("direction", [-1, 1])
 def test_electrical_rounding_respects_physical_joint_limits(direction):
-    motor = ServoCalibration("test", 1, direction, 500.25, 0.1)
+    motor = ServoCalibration("test", 1, direction, 500.25)
     for position in (-0.133, 0.187):
         units = motor.safe_units(position, 0.0041887902, -0.133, 0.187)
         delivered = motor.radians(units, 0.0041887902)
@@ -358,7 +358,7 @@ def test_electrical_rounding_respects_physical_joint_limits(direction):
         assert abs(delivered - position) <= 0.0041887902
 
 
-def make_hardware(contract):
+def make_hardware(contract, direction=1):
     groups = {"left_leg": [], "right_leg": [], "upper_body": []}
     motors = {}
     for i, name in enumerate(contract.actuator_names):
@@ -367,20 +367,16 @@ def make_hardware(contract):
             if i in contract.active_indices
             else "upper_body"
         )
-        groups[group].append(
-            ServoCalibration(
-                name, i + 1, 1, 500, (contract.lower_rad[i] + contract.upper_rad[i]) / 2
-            )
-        )
+        midpoint = (contract.lower_rad[i] + contract.upper_rad[i]) / 2
+        zero_unit = 500 - direction * midpoint / contract.command_resolution_rad
+        groups[group].append(ServoCalibration(name, i + 1, direction, zero_unit))
         motors[name] = {
             "id": i + 1,
-            "zero_unit": 500,
-            "center_rad": (contract.lower_rad[i] + contract.upper_rad[i]) / 2,
-            "calibrated": True,
+            "zero_unit": zero_unit,
         }
     config = {
         "schema_version": 1,
-        "direction": 1,
+        "direction": direction,
         "motors": motors,
         "boards": {
             role: {
@@ -410,7 +406,7 @@ def make_hardware(contract):
         },
     }
     return HardwareBuild(
-        config, {role: tuple(entries) for role, entries in groups.items()}, True, True
+        config, {role: tuple(entries) for role, entries in groups.items()}, True
     )
 
 
@@ -420,11 +416,42 @@ def test_hardware_build_rejects_missing_and_duplicate_mapping(contract, tmp_path
     build = make_hardware(contract)
     path = tmp_path / "motors.yml"
     path.write_text(yaml.safe_dump(build.config))
-    assert HardwareBuild.load(path, contract).calibrated
+    assert len(HardwareBuild.load(path, contract).boards) == 3
     build.config["motors"][contract.actuator_names[1]]["id"] = 1
     path.write_text(yaml.safe_dump(build.config))
     with pytest.raises(ValueError, match="duplicate"):
         HardwareBuild.load(path, contract)
+
+
+@pytest.mark.parametrize(
+    "zero", [None, "missing", float("nan"), float("inf"), -1, 1001, True]
+)
+def test_runtime_requires_valid_zero_units_without_calibrated_flag(
+    contract, tmp_path, zero
+):
+    import yaml
+
+    config = make_hardware(contract).config
+    if zero == "missing":
+        config["motors"]["left_knee_pitch"].pop("zero_unit")
+    else:
+        config["motors"]["left_knee_pitch"]["zero_unit"] = zero
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="zero_unit"):
+        HardwareBuild.load(path, contract)
+
+
+def test_zero_unit_zero_is_a_valid_calibration(contract, tmp_path):
+    import yaml
+
+    config = make_hardware(contract, direction=-1).config
+    config["motors"]["left_knee_pitch"]["zero_unit"] = 0
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    build = HardwareBuild.load(path, contract)
+    knee = next(m for m in build.boards["left_leg"] if m.name == "left_knee_pitch")
+    assert knee.radians(0, contract.command_resolution_rad) == 0
 
 
 @pytest.mark.parametrize("direction", [-1, 1])
@@ -433,8 +460,7 @@ def test_global_direction_applies_to_all_commands_and_feedback(
 ):
     import yaml
 
-    config = make_hardware(contract).config
-    config["direction"] = direction
+    config = make_hardware(contract, direction).config
     path = tmp_path / "motors.yml"
     path.write_text(yaml.safe_dump(config))
     build = HardwareBuild.load(path, contract)
@@ -475,7 +501,10 @@ def test_global_direction_applies_to_all_commands_and_feedback(
     backend.armed = True
     target = np.asarray(
         [
-            config["motors"][name]["center_rad"] + 10 * contract.command_resolution_rad
+            direction
+            * (500 - config["motors"][name]["zero_unit"])
+            * contract.command_resolution_rad
+            + 10 * contract.command_resolution_rad
             for name in contract.actuator_names
         ],
         dtype=np.float32,

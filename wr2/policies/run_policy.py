@@ -333,8 +333,6 @@ def main():
         if args.hardware_config is None:
             parser.error("--hardware-config is required on the robot")
         build = HardwareBuild.load(args.hardware_config, bundle.contract)
-        if not args.read_only and not build.calibrated:
-            parser.error("Confirm every servo calibration before running a policy")
         if not args.read_only and not build.timing_qualified:
             parser.error(
                 "Qualify installed feedback and command timing before running a policy"

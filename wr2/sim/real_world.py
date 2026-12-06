@@ -24,7 +24,6 @@ def positive(value, name):
 class HardwareBuild:
     config: dict
     boards: dict
-    calibrated: bool
     timing_qualified: bool
 
     @classmethod
@@ -63,7 +62,6 @@ class HardwareBuild:
             },
         }
         mapped, ids, ports = {}, set(), set()
-        calibrated = True
         for role, board in boards.items():
             if set(board["joints"]) != expected[role] or len(board["joints"]) != len(
                 expected[role]
@@ -90,16 +88,14 @@ class HardwareBuild:
                 if type(sid) is not int or not 0 <= sid <= 253 or sid in ids:
                     raise ValueError(f"Invalid or duplicate servo ID for {name}")
                 ids.add(sid)
-                zero, center = value["zero_unit"], value["center_rad"]
+                zero = value.get("zero_unit")
                 if (
-                    zero is None
-                    or center is None
-                    or not np.isfinite([zero, center]).all()
+                    type(zero) not in (int, float)
+                    or not np.isfinite(zero)
                     or not 0 <= zero <= 1000
                 ):
-                    raise ValueError(f"Missing servo calibration values for {name}")
-                calibrated = calibrated and value.get("calibrated") is True
-                motor = ServoCalibration(name, sid, direction, zero, center)
+                    raise ValueError(f"Missing or invalid zero_unit for {name}")
+                motor = ServoCalibration(name, sid, direction, zero)
                 index = names.index(name)
                 # The whole trained range must be physically reachable.
                 for position in (contract.lower_rad[index], contract.upper_rad[index]):
@@ -139,7 +135,7 @@ class HardwareBuild:
             2,
         ):
             raise ValueError("Invalid SPI header tolerance")
-        return cls(config, mapped, calibrated, timing.get("qualified") is True)
+        return cls(config, mapped, timing.get("qualified") is True)
 
 
 class RealWorld:
@@ -266,10 +262,6 @@ class RealWorld:
         raise RuntimeError(f"Hardware startup failed: {last_error}")
 
     def arm(self):
-        if not self.build.calibrated:
-            raise ValueError(
-                "All 21 servo calibrations must be confirmed before arming"
-            )
         if not self.build.timing_qualified:
             raise ValueError(
                 "Installed feedback and command timing must be qualified before arming"

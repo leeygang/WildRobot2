@@ -106,15 +106,14 @@ For example, starting at 500, `a`, `a`, `A`, `s` saves:
 left_knee_pitch:
   id: 13
   zero_unit: 505
-  center_rad: 0.0
-  calibrated: true
 ```
 
 The stored `zero_unit` is the absolute commanded target, with encoder readback
-reported separately. Pressing `s` accepts that manually aligned zero reference;
-the script cannot infer physical alignment from encoder values. Save also sets
-`center_rad` to 0.0 and marks this joint's zero reference calibrated. Other
-joint records, the shared direction and timing qualification are preserved.
+reported separately. `zero_unit` always represents MJCF joint angle 0 radians;
+there is no separate center angle or calibration flag. A null `zero_unit` means
+the zero reference is still unmeasured. Pressing `s` accepts the manually aligned
+zero reference; the script cannot infer physical alignment from encoder values.
+Other joint records, the shared direction and timing qualification are preserved.
 Saving keeps the option open; `q` discards later unsaved jogs and retains any
 earlier saves. Quit does not restore the previous physical position.
 
@@ -153,12 +152,13 @@ boards:
 motors:
   left_hip_pitch:
     id: 20
-    calibrated: false
+    zero_unit: null
 ```
 
 The script preserves the shared direction, other joints, SPI settings and calibration values. A new
-joint association requires subsequent calibration; changed addressing invalidates
-timing qualification. Configuration writes are atomic, with the preceding file
+joint/ID assignment clears that joint's `zero_unit` and invalidates timing
+qualification; an unchanged assignment preserves existing values.
+Configuration writes are atomic, with the preceding file
 saved as `motors.yml.bak`. Setup establishes
 addressing; the runtime still requires complete, verified physical calibration.
 
@@ -188,7 +188,7 @@ Measure the electrical sign rather than infer it from that mate-angle example:
 4. Return to the baseline raw position. Repeat a hip test against that hip's
    exported positive rotation to confirm the common convention.
 
-`zero_unit` and `center_rad` remain per-joint reference calibration. The shared
+`zero_unit` remains the per-joint raw unit at model angle zero. The shared
 direction does not change the trained action center or MJCF axes. Leave it `null`
 until the physical test decides the sign; the software checks cover both values.
 

@@ -359,11 +359,11 @@ def calibrate_unit(bus, servo_id, joint, config, config_path, input_fn, sleep_fn
                         f"Cannot save unverified zero reference: target={target}, measured={measured}"
                     )
                 motor["zero_unit"] = target
-                motor["center_rad"] = 0.0
-                motor["calibrated"] = True
+                motor.pop("center_rad", None)
+                motor.pop("calibrated", None)
                 save_config(config_path, config)
                 print(
-                    f"Saved {joint}: zero_unit={target} (absolute target), center_rad=0.0, measured={measured}."
+                    f"Saved {joint}: zero_unit={target} (absolute target for joint 0 degrees), measured={measured}."
                 )
                 continue
             delta = {"a": 1, "A": 3, "d": -1, "D": -3}.get(command)
@@ -459,10 +459,14 @@ def setup(
                 ):
                     print("ID change cancelled")
                     continue
+                assignment_changed = (
+                    servo_id != new_id or config["motors"][joint]["id"] != new_id
+                )
                 servo_id = change_id(bus, servo_id, new_id, sleep_fn)
                 config["motors"][joint]["id"] = servo_id
-                config["motors"][joint]["calibrated"] = False
-                config["timing"]["qualified"] = False
+                if assignment_changed:
+                    config["motors"][joint]["zero_unit"] = None
+                    config["timing"]["qualified"] = False
                 save_config(path, config)
             elif option == "3":
                 print(f"Selected port: {port}; current board: {role}")
