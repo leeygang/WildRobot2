@@ -266,17 +266,6 @@ def unload_servo(bus, servo_id):
         raise RuntimeError("Could not verify torque unload")
 
 
-def set_position(bus, servo_id, target, input_fn, sleep_fn):
-    if detect_single_servo_id(bus) != servo_id:
-        raise RuntimeError("Connected servo changed; restart setup")
-    current, duration_ms = prepare_position_move(bus, servo_id, target)
-    try:
-        apply_position_move(bus, servo_id, target, current, duration_ms, sleep_fn)
-        input_fn("Press Enter to unload torque and return to the menu: ")
-    finally:
-        unload_servo(bus, servo_id)
-
-
 def move_servo(bus, servo_id, joint, input_fn, sleep_fn):
     if detect_single_servo_id(bus) != servo_id:
         raise RuntimeError("Connected servo changed; restart setup")
@@ -376,15 +365,12 @@ def setup(
                 config["motors"][joint]["calibrated"] = False
                 config["timing"]["qualified"] = False
                 save_config(path, config)
-            elif option == "2":
-                target = prompt_int("Target position", 0, MAX_UNIT, input_fn)
-                set_position(bus, servo_id, target, input_fn, sleep_fn)
             elif option == "3":
                 print(f"Selected port: {port}; current board: {role}")
                 role = assign_board(config, port, input_fn)
                 save_config(path, config)
                 print(f"Board mapping: {port} => {role}")
-            elif option == "4":
+            elif option in ("2", "4"):
                 joints = [
                     name
                     for name, value in config["motors"].items()

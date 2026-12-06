@@ -46,11 +46,13 @@ which physical joint an unknown servo belongs to.
 Position setup accepts integers 0–1000. It reads the servo's EEPROM angle limits,
 requires position-control mode and healthy voltage/temperature, then moves to
 the entered position. It uses WildRobot's 20°/s isolated-servo speed,
-checks the reached encoder position, and holds torque until Enter. It unloads
+checks the reached encoder position, and holds torque while asking for the next
+target. It unloads
 on return, failure, Ctrl-C, SIGTERM or SIGHUP. ID-only inspection leaves torque
 unchanged. No broadcast ID writes or motion commands are used.
 
-Option 4 opens a continuous move loop. It displays the detected servo's joint
+Options 2 and 4 open the same continuous move loop. It displays the detected
+servo's joint
 name from `motors.yml`, ID and current position; IDs without a saved joint
 mapping are shown as `unassigned`. Enter an integer from 0 to 1000 to move.
 After each move, the tool reads and reports the target, measured position and

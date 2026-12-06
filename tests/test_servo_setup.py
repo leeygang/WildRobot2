@@ -92,7 +92,7 @@ def test_complete_setup_maps_board_and_joint_then_moves(tmp_path, capsys):
         bus_factory=lambda port: bus,
         sleep_fn=lambda _: None,
         input_fn=replies(
-            ["1", "1", "y", "1", "1", "20", "SET 20", "2", "750", "", "q"]
+            ["1", "1", "y", "1", "1", "20", "SET 20", "2", "750", "q", "q"]
         ),
     )
     config = yaml.safe_load(path.read_text())
@@ -116,7 +116,10 @@ def test_complete_setup_maps_board_and_joint_then_moves(tmp_path, capsys):
     assert "0–1000 = 0–240°" in output
 
 
-def test_continuous_move_option_shows_joint_and_repeats_without_enter(tmp_path, capsys):
+@pytest.mark.parametrize("option", ["2", "4"])
+def test_continuous_move_option_shows_joint_and_repeats_without_enter(
+    tmp_path, capsys, option
+):
     config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
     config["boards"]["left_leg"]["port"] = "/dev/ttyACM0"
     config["motors"]["left_knee_pitch"]["id"] = 13
@@ -124,7 +127,7 @@ def test_continuous_move_option_shows_joint_and_repeats_without_enter(tmp_path, 
     path.write_text(yaml.safe_dump(config))
     bus = FakeBus((13,))
     prompts = []
-    answers = replies(["1", "y", "4", "510", "520", "q", "q"])
+    answers = replies(["1", "y", option, "510", "520", "q", "q"])
 
     def input_fn(prompt):
         prompts.append(prompt)
@@ -361,14 +364,16 @@ def test_cancel_board_reassignment_preserves_saved_mapping(tmp_path):
 def test_invalid_position_is_rejected_before_writes(target):
     bus = FakeBus()
     with pytest.raises(ValueError, match="integer"):
-        servo_setup.set_position(bus, 7, target, replies([]), lambda _: None)
+        servo_setup.prepare_position_move(bus, 7, target)
     assert not bus.writes
 
 
 @pytest.mark.parametrize("target", [0, 1000])
 def test_position_endpoints_are_legal_and_unloaded(target):
     bus = FakeBus()
-    servo_setup.set_position(bus, 7, target, replies([""]), lambda _: None)
+    servo_setup.move_servo(
+        bus, 7, "unassigned", replies([str(target), "q"]), lambda _: None
+    )
     assert bus.positions[7] == target
     assert not bus.loaded
     assert ("move", 7, target, 6000) in bus.writes
@@ -394,33 +399,8 @@ def test_servo_specific_limits_and_health_prevent_motion(
         temperature,
     )
     with pytest.raises((ValueError, RuntimeError)):
-        servo_setup.set_position(bus, 7, 0, replies([]), lambda _: None)
+        servo_setup.prepare_position_move(bus, 7, 0)
     assert not bus.writes
-
-
-@pytest.mark.parametrize("exception", [KeyboardInterrupt, EOFError])
-def test_interrupt_after_move_unloads(exception):
-    bus = FakeBus()
-
-    def input_fn(prompt):
-        assert bus.positions[7] == 750
-        raise exception()
-
-    with pytest.raises(exception):
-        servo_setup.set_position(bus, 7, 750, input_fn, lambda _: None)
-    assert not bus.loaded
-
-
-def test_failed_motion_readback_unloads():
-    bus = FakeBus()
-
-    def move(sid, position, duration):
-        bus.writes.append(("move", sid, position, duration))
-
-    bus.move = move
-    with pytest.raises(RuntimeError, match="verification failed"):
-        servo_setup.set_position(bus, 7, 750, replies([]), lambda _: None)
-    assert not bus.loaded
 
 
 def test_id_zero_is_valid_and_old_id_disappears():
