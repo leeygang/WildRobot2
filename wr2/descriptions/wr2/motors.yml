@@ -55,10 +55,10 @@ motors:
     zero_unit: null
   left_knee_pitch:
     id: 13
-    zero_unit: null
+    zero_unit: 495
   left_ankle_pitch:
     id: 14
-    zero_unit: 513
+    zero_unit: 519
   left_ankle_roll:
     id: 15
     zero_unit: 496
