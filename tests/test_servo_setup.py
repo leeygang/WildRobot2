@@ -116,10 +116,7 @@ def test_complete_setup_maps_board_and_joint_then_moves(tmp_path, capsys):
     assert "0–1000 = 0–240°" in output
 
 
-@pytest.mark.parametrize("option", ["2", "4"])
-def test_continuous_move_option_shows_joint_and_repeats_without_enter(
-    tmp_path, capsys, option
-):
+def test_continuous_move_option_shows_joint_and_repeats_without_enter(tmp_path, capsys):
     config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
     config["boards"]["left_leg"]["port"] = "/dev/ttyACM0"
     config["motors"]["left_knee_pitch"]["id"] = 13
@@ -127,7 +124,7 @@ def test_continuous_move_option_shows_joint_and_repeats_without_enter(
     path.write_text(yaml.safe_dump(config))
     bus = FakeBus((13,))
     prompts = []
-    answers = replies(["1", "y", option, "510", "520", "q", "q"])
+    answers = replies(["1", "y", "2", "510", "520", "q", "q"])
 
     def input_fn(prompt):
         prompts.append(prompt)
@@ -150,6 +147,7 @@ def test_continuous_move_option_shows_joint_and_repeats_without_enter(
     ]
     assert not any("Press Enter" in prompt for prompt in prompts)
     output = capsys.readouterr().out
+    assert "2: Move servo" in output and "4: Move servo" not in output
     assert "left_knee_pitch (ID 13)" in output
     assert "target=510, measured=510" in output and "target=520, measured=520" in output
     assert yaml.safe_load(path.read_text()) == config

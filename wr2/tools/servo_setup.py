@@ -329,7 +329,7 @@ def setup(
         save_config(path, config)
         while True:
             print(
-                "\n1: Update servo ID\n2: Set servo position [0–1000]\n3: Reassign board port\n4: Move servo\nq: Quit"
+                "\n1: Update servo ID\n2: Move servo [0–1000]\n3: Reassign board port\nq: Quit"
             )
             option = input_fn("Select option: ").strip().lower()
             if option == "q":
@@ -370,7 +370,7 @@ def setup(
                 role = assign_board(config, port, input_fn)
                 save_config(path, config)
                 print(f"Board mapping: {port} => {role}")
-            elif option in ("2", "4"):
+            elif option == "2":
                 joints = [
                     name
                     for name, value in config["motors"].items()
@@ -388,7 +388,7 @@ def setup(
                     sleep_fn,
                 )
             else:
-                print("Choose 1, 2, 3, 4 or q.")
+                print("Choose 1, 2, 3 or q.")
     finally:
         bus.close()
 
