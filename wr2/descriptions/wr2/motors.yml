@@ -1,5 +1,5 @@
 schema_version: 1
-direction: null
+direction: -1
 boards:
   left_leg:
     port: /dev/serial/by-id/usb-1a86_USB_Single_Serial_5C82107608-if00
