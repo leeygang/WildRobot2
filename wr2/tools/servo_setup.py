@@ -278,13 +278,31 @@ def apply_position_move(bus, servo_id, target, current, duration_ms, sleep_fn):
     bus.move(servo_id, target, duration_ms)
     sleep_fn(duration_ms / 1000 + 0.25)
     measured = bus.read_position(servo_id)
+    loaded = bus.read_loaded(servo_id)
     if (
         measured is None
         or abs(measured - target) > 5
-        or bus.read_loaded(servo_id) is not True
+        or loaded is not True
     ):
+        samples = [measured]
+        diagnostics = {
+            "servo_id": servo_id,
+            "torque_on": loaded,
+            "position_samples": samples,
+        }
+        try:
+            diagnostics["stored_move"] = bus.read_move_time(servo_id)
+            diagnostics["voltage_v"] = bus.read_voltage_v(servo_id)
+            diagnostics["temperature_c"] = bus.read_temperature_c(servo_id)
+            if loaded is True:
+                for _ in range(4):
+                    sleep_fn(0.1)
+                    samples.append(bus.read_position(servo_id))
+        except Exception as exc:
+            diagnostics["diagnostic_error"] = str(exc)
+        details = ", ".join(f"{name}={value}" for name, value in diagnostics.items())
         raise RuntimeError(
-            f"Position verification failed: target={target}, measured={measured}"
+            f"Position verification failed: target={target}, measured={measured}; {details}"
         )
     print(
         f"Confirmed position for servo {servo_id}: target={target}, measured={measured}, error={measured - target} units; torque is on."

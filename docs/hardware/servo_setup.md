@@ -80,6 +80,11 @@ Movement and torque commands address only the selected servo.
 
 ## Calibrate the unit for joint zero
 
+Support the torso with the legs free to move during calibration. When the robot
+stands on both feet, ground contact and body weight can resist a hip-roll jog
+and prevent the servo from reaching its target. Align the joint without forcing
+the powered servo against a hand or fixture.
+
 Option 4 requires a saved joint-to-servo-ID mapping for every responding servo
 on the selected board. It first initializes all of them to their own saved
 `zero_unit` values and verifies their readback. An unset/null zero uses the
@@ -111,6 +116,14 @@ Existing electrical limits,
 position-mode, health and encoder-readback checks apply to each move.
 The target only advances after a successful move; rejected targets leave it
 unchanged. These keys operate on raw units independently of the shared direction.
+
+If position verification fails, the error includes the torque state, voltage,
+temperature and `stored_move=(target_units, duration_ms)` read from the servo.
+While torque is on, it also collects four extra position samples with 100 ms
+pauses to help distinguish a persistent offset from settling or a transient
+readback. These are diagnostics; the original failure still unloads the servos
+and leaves unsaved calibration unchanged. Voltage is a post-move snapshot and
+does not exclude a brief supply dip during movement.
 
 For example, starting from a saved or nominal target of 500, `a`, `a`, `A`, `s` saves:
 

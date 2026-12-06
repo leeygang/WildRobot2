@@ -31,6 +31,16 @@ class FakeBus:
     def read_position(self, sid):
         return self.positions.get(sid)
 
+    def read_move_time(self, sid):
+        return next(
+            (
+                (write[2], write[3])
+                for write in reversed(self.writes)
+                if write[0] == "move" and write[1] == sid
+            ),
+            None,
+        )
+
     def read_angle_limits(self, sid):
         return self.limits
 
@@ -736,6 +746,57 @@ def test_continuous_move_failed_readback_unloads():
     assert not bus.loaded
 
 
+@pytest.mark.parametrize(
+    "positions", [[506, 506, 506, 506, 506], [506, 512, 512, 512, 512]]
+)
+def test_move_failure_diagnostics_preserve_initial_failure(positions):
+    bus = FakeBus()
+    bus.loaded = True
+    readings = iter(positions)
+    bus.read_position = lambda sid: next(readings)
+    sleeps = []
+    with pytest.raises(RuntimeError, match="verification failed") as error:
+        servo_setup.apply_position_move(bus, 7, 512, 508, 500, sleeps.append)
+    message = str(error.value)
+    assert "target=512, measured=506" in message
+    assert f"position_samples={positions}" in message
+    assert "stored_move=(512, 500)" in message
+    assert "torque_on=True" in message
+    assert "voltage_v=11.1" in message and "temperature_c=25" in message
+    assert sleeps == [0.75, 0.1, 0.1, 0.1, 0.1]
+    assert bus.writes == [("move", 7, 512, 500)]
+
+
+@pytest.mark.parametrize("diagnostic_failure", [False, True])
+def test_calibration_move_failure_diagnostics_unload_without_saving(
+    calibration_setup, diagnostic_failure
+):
+    config, path, bus = calibration_setup
+    original = path.read_text()
+    move = bus.move
+
+    def blocked_move(sid, position, duration):
+        move(sid, position, duration)
+        if position == 512:
+            bus.positions[sid] = 506
+
+    bus.move = blocked_move
+    if diagnostic_failure:
+
+        def disconnected(sid):
+            raise OSError("USB disconnected")
+
+        bus.read_move_time = disconnected
+    with pytest.raises(RuntimeError, match="target=512, measured=506") as error:
+        servo_setup.calibrate_unit(
+            bus, config, path, calibration_input(replies(["c 512"])), lambda _: None
+        )
+    assert (
+        "diagnostic_error=USB disconnected" if diagnostic_failure else "stored_move=(512, 500)"
+    ) in str(error.value)
+    assert path.read_text() == original and not bus.loaded
+
+
 def test_continuous_move_reports_measured_unit_not_requested_unit(capsys):
     bus = FakeBus()
 
@@ -1049,3 +1110,20 @@ def test_signed_position_and_id_write_protocol():
         with pytest.raises(ValueError):
             bus.write_id(old, new)
     assert len(transport.writes) == count
+
+
+@pytest.mark.parametrize("params,expected", [([0, 2, 244, 1], (512, 500)), ([0, 2], None)])
+def test_read_move_time_reports_stored_command(params, expected):
+    class Transport:
+        def write(self, packet):
+            request = parse_packets(packet)[0]
+            assert request.servo_id == 7 and request.command == 2
+            assert not request.params
+
+        def reset_input_buffer(self):
+            pass
+
+        def read_available(self, **kwargs):
+            return build_packet(7, 2, params)
+
+    assert Htd45hBus(Transport()).read_move_time(7) == expected

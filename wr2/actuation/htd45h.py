@@ -11,6 +11,7 @@ HEADER = bytes((0x55, 0x55))
 SERVO_BROADCAST_ID = 0xFE
 
 CMD_MOVE_TIME_WRITE = 1
+CMD_MOVE_TIME_READ = 2
 CMD_MOVE_STOP = 12
 CMD_ID_WRITE = 13
 CMD_ID_READ = 14
@@ -203,6 +204,15 @@ class Htd45hBus:
 
     def move_stop(self, servo_id: int) -> None:
         self._write(servo_id, CMD_MOVE_STOP)
+
+    def read_move_time(self, servo_id: int) -> tuple[int, int] | None:
+        packet = self._request(servo_id, CMD_MOVE_TIME_READ)
+        if packet is None or len(packet.params) < 4:
+            return None
+        return (
+            int(packet.params[0]) | (int(packet.params[1]) << 8),
+            int(packet.params[2]) | (int(packet.params[3]) << 8),
+        )
 
     def set_loaded(self, servo_id: int, loaded: bool) -> None:
         self._write(servo_id, CMD_LOAD_OR_UNLOAD_WRITE, (1 if loaded else 0,))
