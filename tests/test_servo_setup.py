@@ -58,6 +58,20 @@ class FakeBus:
         self.closed = True
 
 
+class MultiServoBus(FakeBus):
+    def __init__(self):
+        super().__init__((13, 14))
+        self.positions = {13: 600, 14: 800}
+        self.torque = {13: True, 14: False}
+
+    def set_loaded(self, sid, loaded):
+        self.writes.append(("loaded", sid, loaded))
+        self.torque[sid] = loaded
+
+    def read_loaded(self, sid):
+        return self.torque[sid]
+
+
 def replies(values):
     values = iter(values)
     return lambda prompt: next(values)
@@ -74,6 +88,147 @@ def calibration_setup(tmp_path):
     return config, path, FakeBus((13,))
 
 
+@pytest.mark.parametrize("option", ["2", "4"])
+def test_multi_servo_selection_keeps_other_servo_untouched(
+    tmp_path, capsys, monkeypatch, option
+):
+    config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
+    config["boards"]["left_leg"]["port"] = "/dev/ttyACM0"
+    config["motors"]["left_knee_pitch"].update(
+        id=13, zero_unit=550, center_rad=0.0, calibrated=True
+    )
+    config["motors"]["left_ankle_pitch"]["id"] = 14
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    bus = MultiServoBus()
+    monkeypatch.setattr(
+        servo_setup,
+        "detect_single_servo_id",
+        lambda bus: pytest.fail("Single-servo check outside ID update"),
+    )
+    actions = ["850", "860", "q"] if option == "2" else ["a", "a", "A", "s", "q"]
+    prompts = []
+    answers = replies(["1", "y", option, "14", *actions, "q"])
+
+    def input_fn(prompt):
+        prompts.append(prompt)
+        return answers(prompt)
+
+    servo_setup.setup(
+        path,
+        ports=["/dev/ttyACM0"],
+        bus_factory=lambda port: bus,
+        input_fn=input_fn,
+        sleep_fn=lambda _: None,
+    )
+    assert bus.closed and bus.positions[13] == 600 and bus.torque[13] is True
+    assert (
+        bus.positions[14] == (860 if option == "2" else 505) and bus.torque[14] is False
+    )
+    assert all(write[1] == 14 for write in bus.writes)
+    assert not any("ONE physical" in prompt for prompt in prompts)
+    if option == "4":
+        config["motors"]["left_ankle_pitch"].update(
+            zero_unit=505, center_rad=0.0, calibrated=True
+        )
+    assert yaml.safe_load(path.read_text()) == config
+    output = capsys.readouterr().out
+    assert "ID 13: left_knee_pitch" in output and "ID 14: left_ankle_pitch" in output
+
+
+def test_select_servo_accepts_actual_available_id_not_list_index(capsys):
+    config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
+    config["motors"]["left_knee_pitch"]["id"] = 13
+    config["motors"]["left_ankle_pitch"]["id"] = 14
+    selected = servo_setup.select_servo(
+        MultiServoBus(), config, replies(["1", "bad", "255", "14"])
+    )
+    assert selected == (14, "left_ankle_pitch")
+    assert "Choose an available servo ID" in capsys.readouterr().out
+
+
+def test_servo_selection_accepts_id_zero():
+    config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
+    config["motors"]["waist_yaw_drive"]["id"] = 0
+    bus = FakeBus((0, 13))
+    assert servo_setup.select_servo(bus, config, replies(["0"])) == (
+        0,
+        "waist_yaw_drive",
+    )
+    assert not bus.writes
+
+
+def test_servo_selection_cancel_does_not_move_any_servo(tmp_path):
+    config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
+    config["boards"]["left_leg"]["port"] = "/dev/ttyACM0"
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    bus = MultiServoBus()
+    servo_setup.setup(
+        path,
+        ports=["/dev/ttyACM0"],
+        bus_factory=lambda port: bus,
+        input_fn=replies(["1", "y", "2", "q", "q"]),
+    )
+    assert not bus.writes and bus.positions == {13: 600, 14: 800}
+    assert bus.torque == {13: True, 14: False} and bus.closed
+
+
+def test_board_reassignment_works_without_any_servo(tmp_path, monkeypatch):
+    config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
+    config["boards"]["left_leg"]["port"] = "/dev/ttyACM0"
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    bus = FakeBus(())
+    bus.read_id = lambda sid: pytest.fail("Servo query during board configuration")
+    servo_setup.setup(
+        path,
+        ports=["/dev/ttyACM0"],
+        bus_factory=lambda port: bus,
+        input_fn=replies(["1", "y", "3", "2", "q"]),
+    )
+    assert (
+        yaml.safe_load(path.read_text())["boards"]["right_leg"]["port"]
+        == "/dev/ttyACM0"
+    )
+    assert not bus.writes and bus.closed
+
+
+def test_id_update_isolation_prompt_can_cancel_without_queries(tmp_path):
+    config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
+    config["boards"]["left_leg"]["port"] = "/dev/ttyACM0"
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    bus = FakeBus()
+    bus.read_id = lambda sid: pytest.fail(
+        "Query before ID-update isolation confirmation"
+    )
+    servo_setup.setup(
+        path,
+        ports=["/dev/ttyACM0"],
+        bus_factory=lambda port: bus,
+        input_fn=replies(["1", "y", "1", "n", "q"]),
+    )
+    assert not bus.writes and bus.closed
+
+
+@pytest.mark.parametrize("option", ["2", "4"])
+def test_no_available_servos_returns_to_menu_without_motion(tmp_path, option, capsys):
+    config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
+    config["boards"]["left_leg"]["port"] = "/dev/ttyACM0"
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    bus = FakeBus(())
+    servo_setup.setup(
+        path,
+        ports=["/dev/ttyACM0"],
+        bus_factory=lambda port: bus,
+        input_fn=replies(["1", "y", option, "q"]),
+    )
+    assert "No responding servos" in capsys.readouterr().out
+    assert not bus.writes and bus.closed
+
+
 def test_calibrate_unit_option_saves_absolute_505_and_repeats(
     calibration_setup, capsys
 ):
@@ -82,7 +237,7 @@ def test_calibrate_unit_option_saves_absolute_505_and_repeats(
         path,
         ports=["/dev/ttyACM0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "y", "4", "a", "a", "A", "s", "q", "q"]),
+        input_fn=replies(["1", "y", "4", "13", "a", "a", "A", "s", "q", "q"]),
         sleep_fn=lambda _: None,
     )
     saved = yaml.safe_load(path.read_text())
@@ -296,7 +451,7 @@ def test_complete_setup_maps_board_and_joint_then_moves(tmp_path, capsys):
         bus_factory=lambda port: bus,
         sleep_fn=lambda _: None,
         input_fn=replies(
-            ["1", "1", "y", "1", "1", "20", "SET 20", "2", "750", "q", "q"]
+            ["1", "1", "y", "1", "y", "1", "20", "SET 20", "2", "20", "750", "q", "q"]
         ),
     )
     config = yaml.safe_load(path.read_text())
@@ -328,7 +483,7 @@ def test_continuous_move_option_shows_joint_and_repeats_without_enter(tmp_path, 
     path.write_text(yaml.safe_dump(config))
     bus = FakeBus((13,))
     prompts = []
-    answers = replies(["1", "y", "2", "510", "520", "q", "q"])
+    answers = replies(["1", "y", "2", "13", "510", "520", "q", "q"])
 
     def input_fn(prompt):
         prompts.append(prompt)
@@ -420,11 +575,11 @@ def test_continuous_move_reports_measured_unit_not_requested_unit(capsys):
     assert bus.positions[7] == 698 and not bus.loaded
 
 
-def test_continuous_move_rejects_multiple_servos_before_motion():
+def test_continuous_move_allows_multiple_servos_and_moves_only_selected_id():
     bus = FakeBus((7, 8))
-    with pytest.raises(RuntimeError, match="exactly one"):
-        servo_setup.move_servo(bus, 7, "unassigned", replies([]), lambda _: None)
-    assert not bus.writes
+    servo_setup.move_servo(bus, 7, "unassigned", replies(["750", "q"]), lambda _: None)
+    assert bus.positions == {7: 750, 8: 500}
+    assert all(write[1] == 7 for write in bus.writes)
 
 
 def test_continuous_move_health_failure_after_target_unloads():
@@ -445,18 +600,23 @@ def test_continuous_move_health_failure_after_target_unloads():
 
 
 @pytest.mark.parametrize("ids", [(), (1, 2)])
-def test_zero_or_multiple_servos_error_before_any_write(tmp_path, ids):
+def test_zero_or_multiple_servos_reject_id_update_before_any_write(
+    tmp_path, ids, capsys
+):
     bus = FakeBus(ids)
     path = tmp_path / "motors.yml"
-    with pytest.raises(RuntimeError, match="exactly one"):
-        servo_setup.setup(
-            path,
-            ports=["/dev/ttyUSB0"],
-            bus_factory=lambda port: bus,
-            input_fn=replies(["1", "1", "y"]),
-        )
+    servo_setup.setup(
+        path,
+        ports=["/dev/ttyUSB0"],
+        bus_factory=lambda port: bus,
+        input_fn=replies(["1", "1", "y", "1", "y", "q"]),
+    )
     assert not bus.writes and bus.closed
-    assert not path.exists()
+    assert "Expected exactly one" in capsys.readouterr().out
+    assert (
+        yaml.safe_load(path.read_text())["motors"]
+        == yaml.safe_load(servo_setup.TEMPLATE.read_text())["motors"]
+    )
 
 
 def test_board_confirmation_precedes_servo_access(tmp_path):
@@ -520,7 +680,7 @@ def test_reassign_board_port_is_saved_and_used_by_joint_menu(tmp_path):
         path,
         ports=["/dev/ttyACM0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "y", "3", "2", "1", "1", "20", "SET 20", "q"]),
+        input_fn=replies(["1", "y", "3", "2", "1", "y", "1", "20", "SET 20", "q"]),
         sleep_fn=lambda _: None,
     )
     saved = yaml.safe_load(path.read_text())
@@ -630,7 +790,7 @@ def test_duplicate_joint_id_does_not_change_hardware(tmp_path):
         path,
         ports=["/dev/ttyUSB0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "1", "y", "1", "1", "20", "q"]),
+        input_fn=replies(["1", "1", "y", "1", "y", "1", "20", "q"]),
     )
     assert not bus.writes and bus.closed
     assert yaml.safe_load(path.read_text())["motors"]["right_hip_pitch"]["id"] == 20
@@ -642,7 +802,7 @@ def test_id_change_cancelled_before_writes(tmp_path):
         tmp_path / "motors.yml",
         ports=["/dev/ttyUSB0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "1", "y", "1", "1", "20", "n", "q"]),
+        input_fn=replies(["1", "1", "y", "1", "y", "1", "20", "n", "q"]),
     )
     assert not bus.writes
 

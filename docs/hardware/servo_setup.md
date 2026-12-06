@@ -1,7 +1,8 @@
-# Set up one HTD-45H servo
+# Set up HTD-45H servos
 
-Run on the Raspberry Pi with exactly one physical servo attached to the chosen
-USB TTL board. Stop the policy runtime before opening its serial port.
+Run on the Raspberry Pi and stop the policy runtime before opening the board's
+serial port. Move and calibration modes support multiple connected servos with
+unique IDs. ID updates require exactly one physical servo connected.
 
 ```bash
 uv sync --locked --python 3.10 --extra runtime
@@ -10,7 +11,7 @@ uv run --no-sync python -m wr2.tools.servo_setup
 
 Use `--config PATH` to select a different hardware file. The default is
 `wr2/descriptions/wr2/motors.yml`; an absent file is initialized from the tracked
-`motors.yml.example` after successful servo detection.
+`motors.yml.example` after confirming the selected board port.
 
 `motors.yml` holds the physical robot configuration. To initialize it
 explicitly before running setup, copy the template once from the checkout root:
@@ -25,10 +26,9 @@ The interactive sequence is:
    by-id/by-path names, and display their configured board names.
 2. Select a port. Its saved board name is used automatically; an unassigned
    port prompts for `left_leg`, `right_leg` or `upper_body`. Confirm the port/name
-   pair and single-servo connection.
-3. Scan every address 0–253 twice. Stop on zero, multiple or inconsistent
-   responding IDs; display the detected ID and current encoder position.
-   Save the confirmed board-port mapping only after detection succeeds.
+   pair.
+3. Save the confirmed board-port mapping. Board configuration does not require
+   any servo to be connected.
 4. Choose **1: update ID**, **2: move servo**, **3: reassign board port**,
    **4: calibrate_unit**, or **q: quit**.
 
@@ -37,7 +37,10 @@ Its previous role's port is cleared to avoid duplicate assignments. Other joint
 IDs and calibration values are preserved; routing changes invalidate timing
 qualification. The new board name also selects the joint list for ID setup.
 
-ID setup accepts 0–253, including zero. Select a joint from the chosen board to
+Only option 1 asks for physical single-servo isolation and rejects zero or
+multiple responding IDs. A rejected ID update returns to the setup menu without
+writing any servo ID. ID setup accepts 0–253, including zero. Select a joint
+from the chosen board to
 save the verified ID into its mapping. The tool requires `SET <id>`, checks that the new
 address responds and the old address disappears, and rescans before saving.
 It refuses duplicate IDs assigned to another configured joint. It does not infer
@@ -51,7 +54,14 @@ target. It unloads
 on return, failure, Ctrl-C, SIGTERM or SIGHUP. ID-only inspection leaves torque
 unchanged. No broadcast ID writes or motion commands are used.
 
-Option 2 opens the continuous move loop. It displays the detected
+Options 2 and 4 scan the selected board and list every responding servo ID with
+its joint name from `motors.yml`. Select the actual servo ID, rather than the
+list position; `q` returns to the setup menu. IDs without a mapping display as
+`unassigned`; they can move in raw units but require a joint mapping before
+calibration. These modes do not enforce a single-servo connection.
+
+Option 2 opens the continuous move loop for the selected servo. It displays the
+detected
 servo's joint
 name from `motors.yml`, ID and current position; IDs without a saved joint
 mapping are shown as `unassigned`. Enter an integer from 0 to 1000 to move.
@@ -63,12 +73,14 @@ rejected and the prompt repeats.
 The servo holds torque between moves. `q` exits move mode, unloads the servo and
 returns to the setup menu; use `q` again to exit setup. Interruptions and failed
 readback or health checks also unload after motion begins. Exiting before any
-target leaves the existing torque state unchanged. The tool scans all IDs on
-entry to move mode and verifies the selected ID before each subsequent move.
+target leaves the existing torque state unchanged. The tool scans all IDs during
+servo selection and verifies the selected ID before each subsequent move.
+Movement and torque commands address only the selected servo.
 
 ## Calibrate the unit for joint zero
 
-Option 4 requires a saved joint-to-servo-ID mapping. It always resets the motor
+Option 4 requires a saved joint-to-servo-ID mapping. After selecting a responding
+servo ID, it always resets that motor
 to raw unit **500** before showing the controls, even if `zero_unit` was saved
 previously. This is the starting candidate for the joint's 0-degree reference.
 Align the physical joint with its MJCF zero pose using these raw-unit jogs:
@@ -166,8 +178,9 @@ frame when converting its parent-first mate order into the kinematic tree.
 Measure the electrical sign rather than infer it from that mate-angle example:
 
 1. Support the robot with the left knee slightly bent, inside its joint range,
-   rather than at the straight-leg endpoint. Connect only its servo.
-2. Run `servo_setup`, note the current raw position, and use option 2 to increase
+   rather than at the straight-leg endpoint.
+2. Run `servo_setup`, select the knee's servo ID in option 2, note its current raw
+   position, and increase
    it by a small amount, such as five units (1.2 degrees), within EEPROM limits.
 3. If the knee moves toward straight, its MJCF angle increases: set the shared
    `direction: 1`. If it bends further backward, its angle decreases: use

@@ -9,8 +9,8 @@ with ToddlerBot-aligned RSL-RL and Brax PPO backends. The Raspberry Pi runtime
 provides CPU ONNX inference, three USB HTD-45H bus workers and SPI BNO085 feedback.
 Physical calibration and timing qualification precede supported policy trials;
 see [runtime setup, export and validation](docs/design/runtime.md).
-Use [servo setup](docs/hardware/servo_setup.md) to discover a USB board and
-configure one isolated HTD-45H servo's ID or position.
+Use [servo setup](docs/hardware/servo_setup.md) to discover a USB board, program
+isolated servo IDs, and move or calibrate selected HTD-45H servos.
 
 ## Architecture
 

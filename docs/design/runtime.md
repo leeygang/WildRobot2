@@ -111,8 +111,8 @@ The adapter converts xyzw sensor quaternions to canonical wxyz and applies the
 model's mount transform. Initial heading is zeroed without removing roll/pitch.
 No magnetometer or synthetic gyro-only orientation fallback is used.
 
-For initial board-port mapping and programming one isolated servo's ID or raw
-position, use [the servo setup tool](../hardware/servo_setup.md):
+For board-port mapping, isolated ID programming, and movement or zero-unit
+calibration of selected servos, use [the servo setup tool](../hardware/servo_setup.md):
 
 ```bash
 uv run --no-sync python -m wr2.tools.servo_setup

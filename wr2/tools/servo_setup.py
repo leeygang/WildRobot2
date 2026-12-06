@@ -1,4 +1,4 @@
-"""Discover a USB board and set the ID or position of one isolated HTD-45H.
+"""Discover a USB board and configure or move selected HTD-45H servos.
 
 References: WildRobot runtime/scripts/{calibrate,set_sysid_servo_id}.py;
 HTD-45H User Manual p.5 and Hiwonder Bus Servo Communication Protocol pp.4–5.
@@ -107,14 +107,7 @@ def select_board(config, ports, input_fn):
         role = assign_board(config, port, input_fn)
     else:
         print(f"Using assigned board: {role}")
-    if (
-        input_fn(
-            f"Use {port} => {role}, with exactly ONE physical servo connected? [y/N]: "
-        )
-        .strip()
-        .lower()
-        != "y"
-    ):
+    if input_fn(f"Use {port} => {role}? [y/N]: ").strip().lower() != "y":
         raise KeyboardInterrupt("Board selection cancelled")
     # A physical board has one role; reject an alias assigned to another role.
     for other, board in boards.items():
@@ -150,7 +143,7 @@ def save_config(path, config):
     print(f"Saved board/joint mapping: {path}")
 
 
-def detect_single_servo_id(bus):
+def scan_servo_ids(bus):
     print("Scanning servo IDs 0–253 twice (about four seconds)...")
     found = set()
     inventories = []
@@ -166,15 +159,50 @@ def detect_single_servo_id(bus):
                 found.add(servo_id)
                 inventory.add(servo_id)
         inventories.append(inventory)
-    if len(found) != 1:
-        raise RuntimeError(
-            f"Expected exactly one responding servo; detected {sorted(found)}. Disconnect all other servos."
-        )
     if any(inventory != found for inventory in inventories):
         raise RuntimeError(
             "Servo inventory changed during scanning; check power and wiring"
         )
-    return found.pop()
+    return tuple(sorted(found))
+
+
+def detect_single_servo_id(bus):
+    found = scan_servo_ids(bus)
+    if len(found) != 1:
+        raise RuntimeError(
+            f"Expected exactly one responding servo; detected {list(found)}. Disconnect all other servos."
+        )
+    return found[0]
+
+
+def select_servo(bus, config, input_fn):
+    available = scan_servo_ids(bus)
+    if not available:
+        print("No responding servos on this board.")
+        return None
+    joints = {}
+    print("Available servo IDs:")
+    for servo_id in available:
+        names = [
+            name for name, motor in config["motors"].items() if motor["id"] == servo_id
+        ]
+        if len(names) > 1:
+            raise ValueError(
+                f"Servo ID {servo_id} is mapped to multiple joints: {names}"
+            )
+        joints[servo_id] = names[0] if names else None
+        print(f"  ID {servo_id}: {joints[servo_id] or 'unassigned'}")
+    while True:
+        raw = input_fn("Select servo ID (q to return to menu): ").strip()
+        if raw.lower() == "q":
+            return None
+        try:
+            servo_id = int(raw)
+        except ValueError:
+            servo_id = None
+        if servo_id in available:
+            return servo_id, joints[servo_id]
+        print("Choose an available servo ID, or q.")
 
 
 def change_id(bus, current_id, new_id, sleep_fn):
@@ -267,7 +295,7 @@ def unload_servo(bus, servo_id):
 
 
 def move_servo(bus, servo_id, joint, input_fn, sleep_fn):
-    if detect_single_servo_id(bus) != servo_id:
+    if bus.read_id(servo_id) != servo_id:
         raise RuntimeError("Connected servo changed; restart setup")
     position = bus.read_position(servo_id)
     if position is None:
@@ -302,8 +330,6 @@ def calibrate_unit(bus, servo_id, joint, config, config_path, input_fn, sleep_fn
         raise ValueError(
             f"Servo ID {servo_id} must be mapped to {joint} before calibration"
         )
-    if detect_single_servo_id(bus) != servo_id:
-        raise RuntimeError("Connected servo changed; restart setup")
     target = 500
     current, duration_ms = prepare_position_move(bus, servo_id, target)
     print(f"Calibrate unit: {joint} (ID {servo_id}); reset to 500 units.")
@@ -379,13 +405,7 @@ def setup(
     )
     bus = bus_factory(port)
     try:
-        servo_id = detect_single_servo_id(bus)
-        position = bus.read_position(servo_id)
-        if position is None:
-            raise RuntimeError("Failed to read servo position")
-        print(
-            f"Board: {role}; port: {port}; servo ID: {servo_id}; position: {position} units."
-        )
+        print(f"Board: {role}; port: {port}.")
         save_config(path, config)
         while True:
             print(
@@ -395,6 +415,25 @@ def setup(
             if option == "q":
                 return
             if option == "1":
+                if (
+                    input_fn(
+                        "Update ID requires exactly ONE physical servo connected. Continue? [y/N]: "
+                    )
+                    .strip()
+                    .lower()
+                    != "y"
+                ):
+                    print("ID update cancelled")
+                    continue
+                try:
+                    servo_id = detect_single_servo_id(bus)
+                except RuntimeError as exc:
+                    print(f"ERROR: {exc}")
+                    continue
+                position = bus.read_position(servo_id)
+                if position is None:
+                    raise RuntimeError("Failed to read servo position")
+                print(f"servo ID: {servo_id}; position: {position} units.")
                 joints = config["boards"][role]["joints"]
                 print("Joint mapping:")
                 for i, joint in enumerate(joints, 1):
@@ -431,29 +470,24 @@ def setup(
                 save_config(path, config)
                 print(f"Board mapping: {port} => {role}")
             elif option in ("2", "4"):
-                joints = [
-                    name
-                    for name, value in config["motors"].items()
-                    if value["id"] == servo_id
-                ]
-                if len(joints) > 1:
-                    raise ValueError(
-                        f"Servo ID {servo_id} is mapped to multiple joints: {joints}"
-                    )
+                selected = select_servo(bus, config, input_fn)
+                if selected is None:
+                    continue
+                servo_id, joint = selected
                 if option == "4":
-                    if not joints:
+                    if joint is None:
                         print(
                             "Map this servo ID to a joint using option 1 before calibration."
                         )
                         continue
                     calibrate_unit(
-                        bus, servo_id, joints[0], config, path, input_fn, sleep_fn
+                        bus, servo_id, joint, config, path, input_fn, sleep_fn
                     )
                 else:
                     move_servo(
                         bus,
                         servo_id,
-                        joints[0] if joints else "unassigned",
+                        joint or "unassigned",
                         input_fn,
                         sleep_fn,
                     )
