@@ -20,7 +20,7 @@ boards:
     - right_ankle_pitch
     - right_ankle_roll
   upper_body:
-    port: /dev/serial/by-path/REPLACE_UPPER_BODY
+    port: /dev/serial/by-id/usb-1a86_USB_Single_Serial_5C4C127022-if00
     joints:
     - waist_yaw_drive
     - left_shoulder_pitch
@@ -64,7 +64,7 @@ motors:
     zero_unit: 496
   right_shoulder_pitch:
     id: 40
-    zero_unit: null
+    zero_unit: 141
   right_shoulder_roll:
     id: 41
     zero_unit: null
@@ -76,7 +76,7 @@ motors:
     zero_unit: 491
   right_hip_roll:
     id: 21
-    zero_unit: 510
+    zero_unit: 509
   right_hip_yaw:
     id: 22
     zero_unit: 515
