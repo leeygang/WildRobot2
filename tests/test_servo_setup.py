@@ -120,7 +120,7 @@ def test_multi_servo_selection_keeps_other_servo_untouched(
     )
     actions = ["850", "860", "q"] if option == "2" else ["a", "a", "A", "s", "q"]
     prompts = []
-    answers = replies(["1", "y", option, "14", *actions, "q"])
+    answers = replies(["1", option, "14", *actions, "q"])
 
     def input_fn(prompt):
         prompts.append(prompt)
@@ -157,7 +157,7 @@ def test_calibration_initializes_all_saved_zeros_before_servo_selection(tmp_path
     path = tmp_path / "motors.yml"
     path.write_text(yaml.safe_dump(config))
     bus = MultiServoBus()
-    answers = replies(["1", "y", "4", "14", "a", "s", "q", "q"])
+    answers = replies(["1", "4", "14", "a", "s", "q", "q"])
 
     def input_fn(prompt):
         if "Select servo ID" in prompt:
@@ -190,7 +190,7 @@ def test_calibration_servo_selection_cancel_unloads_initialized_servos(tmp_path)
         path,
         ports=["/dev/ttyACM0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "y", "4", "q", "q"]),
+        input_fn=replies(["1", "4", "q", "q"]),
         sleep_fn=lambda _: None,
     )
     assert bus.positions == {13: 540, 14: 513} and bus.torque == {13: False, 14: False}
@@ -277,7 +277,7 @@ def test_servo_selection_cancel_does_not_move_any_servo(tmp_path):
         path,
         ports=["/dev/ttyACM0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "y", "2", "q", "q"]),
+        input_fn=replies(["1", "2", "q", "q"]),
     )
     assert not bus.writes and bus.positions == {13: 600, 14: 800}
     assert bus.torque == {13: True, 14: False} and bus.closed
@@ -294,7 +294,7 @@ def test_board_reassignment_works_without_any_servo(tmp_path, monkeypatch):
         path,
         ports=["/dev/ttyACM0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "y", "3", "2", "q"]),
+        input_fn=replies(["1", "3", "2", "q"]),
     )
     assert (
         yaml.safe_load(path.read_text())["boards"]["right_leg"]["port"]
@@ -316,7 +316,7 @@ def test_id_update_isolation_prompt_can_cancel_without_queries(tmp_path):
         path,
         ports=["/dev/ttyACM0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "y", "1", "n", "q"]),
+        input_fn=replies(["1", "1", "n", "q"]),
     )
     assert not bus.writes and bus.closed
 
@@ -332,7 +332,7 @@ def test_no_available_servos_returns_to_menu_without_motion(tmp_path, option, ca
         path,
         ports=["/dev/ttyACM0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "y", option, "q"]),
+        input_fn=replies(["1", option, "q"]),
     )
     assert "No responding servos" in capsys.readouterr().out
     assert not bus.writes and bus.closed
@@ -346,7 +346,7 @@ def test_calibrate_unit_option_saves_absolute_505_and_repeats(
         path,
         ports=["/dev/ttyACM0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "y", "4", "13", "a", "a", "A", "s", "q", "q"]),
+        input_fn=replies(["1", "4", "13", "a", "a", "A", "s", "q", "q"]),
         sleep_fn=lambda _: None,
     )
     saved = yaml.safe_load(path.read_text())
@@ -441,7 +441,7 @@ def test_id_assignment_preserves_noop_zero_and_invalidates_changed_id(
         path,
         ports=["/dev/ttyACM0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "y", "1", "y", "4", str(new_id), f"SET {new_id}", "q"]),
+        input_fn=replies(["1", "1", "y", "4", str(new_id), f"SET {new_id}", "q"]),
         sleep_fn=lambda _: None,
     )
     saved = yaml.safe_load(path.read_text())
@@ -615,7 +615,7 @@ def test_copied_motors_example_can_bootstrap_setup(tmp_path):
         path,
         ports=["/dev/ttyACM0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "1", "y", "q"]),
+        input_fn=replies(["1", "1", "q"]),
     )
     config = yaml.safe_load(path.read_text())
     assert config["boards"]["left_leg"]["port"] == "/dev/ttyACM0"
@@ -634,7 +634,7 @@ def test_complete_setup_maps_board_and_joint_then_moves(tmp_path, capsys):
         bus_factory=lambda port: bus,
         sleep_fn=lambda _: None,
         input_fn=replies(
-            ["1", "1", "y", "1", "y", "1", "20", "SET 20", "2", "20", "750", "q", "q"]
+            ["1", "1", "1", "y", "1", "20", "SET 20", "2", "20", "750", "q", "q"]
         ),
     )
     config = yaml.safe_load(path.read_text())
@@ -666,7 +666,7 @@ def test_continuous_move_option_shows_joint_and_repeats_without_enter(tmp_path, 
     path.write_text(yaml.safe_dump(config))
     bus = FakeBus((13,))
     prompts = []
-    answers = replies(["1", "y", "2", "13", "510", "520", "q", "q"])
+    answers = replies(["1", "2", "13", "510", "520", "q", "q"])
 
     def input_fn(prompt):
         prompts.append(prompt)
@@ -843,7 +843,7 @@ def test_zero_or_multiple_servos_reject_id_update_before_any_write(
         path,
         ports=["/dev/ttyUSB0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "1", "y", "1", "y", "q"]),
+        input_fn=replies(["1", "1", "1", "y", "q"]),
     )
     assert not bus.writes and bus.closed
     assert "Expected exactly one" in capsys.readouterr().out
@@ -853,16 +853,16 @@ def test_zero_or_multiple_servos_reject_id_update_before_any_write(
     )
 
 
-def test_board_confirmation_precedes_servo_access(tmp_path):
+def test_cancelled_board_selection_precedes_servo_access(tmp_path):
     def forbidden(port):
-        pytest.fail("Opened servo bus before board confirmation")
+        pytest.fail("Opened servo bus before board selection")
 
-    with pytest.raises(KeyboardInterrupt, match="selection cancelled"):
+    with pytest.raises(KeyboardInterrupt, match="Cancelled"):
         servo_setup.setup(
             tmp_path / "motors.yml",
             ports=["/dev/ttyUSB0"],
             bus_factory=forbidden,
-            input_fn=replies(["1", "1", "n"]),
+            input_fn=replies(["q"]),
         )
     assert not (tmp_path / "motors.yml").exists()
 
@@ -888,11 +888,12 @@ def test_named_port_reuses_mapping_without_assignment_prompt(tmp_path, use_alias
     path.write_text(yaml.safe_dump(config))
     bus = FakeBus()
     prompts = []
-    answers = replies(["1", "y", "q"])
+    answers = replies(["1", "q"])
 
     def input_fn(prompt):
         prompts.append(prompt)
         assert "Assign this port" not in prompt
+        assert not prompt.startswith("Use ")
         return answers(prompt)
 
     servo_setup.setup(
@@ -914,7 +915,7 @@ def test_reassign_board_port_is_saved_and_used_by_joint_menu(tmp_path):
         path,
         ports=["/dev/ttyACM0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "y", "3", "2", "1", "y", "1", "20", "SET 20", "q"]),
+        input_fn=replies(["1", "3", "2", "1", "y", "1", "20", "SET 20", "q"]),
         sleep_fn=lambda _: None,
     )
     saved = yaml.safe_load(path.read_text())
@@ -933,7 +934,7 @@ def test_reassign_board_port_is_saved_and_used_by_joint_menu(tmp_path):
         path,
         ports=["/dev/ttyACM0"],
         bus_factory=lambda port: next_bus,
-        input_fn=replies(["1", "y", "q"]),
+        input_fn=replies(["1", "q"]),
     )
     assert not next_bus.writes and next_bus.closed
 
@@ -950,7 +951,7 @@ def test_cancel_board_reassignment_preserves_saved_mapping(tmp_path):
             path,
             ports=["/dev/ttyACM0"],
             bus_factory=lambda port: bus,
-            input_fn=replies(["1", "y", "3", "q"]),
+            input_fn=replies(["1", "3", "q"]),
         )
     assert yaml.safe_load(path.read_text()) == config
     assert not bus.writes and bus.closed
@@ -1024,7 +1025,7 @@ def test_duplicate_joint_id_does_not_change_hardware(tmp_path):
         path,
         ports=["/dev/ttyUSB0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "1", "y", "1", "y", "1", "20", "q"]),
+        input_fn=replies(["1", "1", "1", "y", "1", "20", "q"]),
     )
     assert not bus.writes and bus.closed
     assert yaml.safe_load(path.read_text())["motors"]["right_hip_pitch"]["id"] == 20
@@ -1036,7 +1037,7 @@ def test_id_change_cancelled_before_writes(tmp_path):
         tmp_path / "motors.yml",
         ports=["/dev/ttyUSB0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "1", "y", "1", "y", "1", "20", "n", "q"]),
+        input_fn=replies(["1", "1", "1", "y", "1", "20", "n", "q"]),
     )
     assert not bus.writes
 

@@ -11,7 +11,7 @@ uv run --no-sync python -m wr2.tools.servo_setup
 
 Use `--config PATH` to select a different hardware file. The default is
 `wr2/descriptions/wr2/motors.yml`; an absent file is initialized from the tracked
-`motors.yml.example` after confirming the selected board port.
+`motors.yml.example` after selecting the board port and name.
 
 `motors.yml` holds the physical robot configuration. To initialize it
 explicitly before running setup, copy the template once from the checkout root:
@@ -25,9 +25,8 @@ The interactive sequence is:
 1. Automatically enumerate online USB serial ports, preferring stable Linux
    by-id/by-path names, and display their configured board names.
 2. Select a port. Its saved board name is used automatically; an unassigned
-   port prompts for `left_leg`, `right_leg` or `upper_body`. Confirm the port/name
-   pair.
-3. Save the confirmed board-port mapping. Board configuration does not require
+   port prompts for `left_leg`, `right_leg` or `upper_body`.
+3. Save the selected board-port mapping. Board configuration does not require
    any servo to be connected.
 4. Choose **1: update ID**, **2: move servo**, **3: reassign board port**,
    **4: calibrate_unit**, or **q: quit**.

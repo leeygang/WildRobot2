@@ -107,8 +107,6 @@ def select_board(config, ports, input_fn):
         role = assign_board(config, port, input_fn)
     else:
         print(f"Using assigned board: {role}")
-    if input_fn(f"Use {port} => {role}? [y/N]: ").strip().lower() != "y":
-        raise KeyboardInterrupt("Board selection cancelled")
     # A physical board has one role; reject an alias assigned to another role.
     for other, board in boards.items():
         if (
