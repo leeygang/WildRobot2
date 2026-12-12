@@ -37,13 +37,13 @@ motors:
     zero_unit: null
   left_shoulder_pitch:
     id: 30
-    zero_unit: null
+    zero_unit: 874
   left_shoulder_roll:
     id: 31
-    zero_unit: null
+    zero_unit: 895
   left_elbow_pitch:
     id: 32
-    zero_unit: null
+    zero_unit: 475
   left_hip_pitch:
     id: 10
     zero_unit: 528
