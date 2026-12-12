@@ -850,7 +850,7 @@ def test_complete_setup_maps_board_and_joint_then_moves(tmp_path, capsys):
     assert config["motors"]["left_hip_pitch"]["zero_unit"] is None
     assert not config["timing"]["qualified"]
     assert config["motors"]["right_hip_pitch"]["id"] is None
-    assert path.with_suffix(".yml.bak").exists()
+    assert not path.with_suffix(".yml.bak").exists()
     assert bus.closed and not bus.loaded
     assert bus.positions == {20: 750}
     assert bus.writes == [

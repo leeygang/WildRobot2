@@ -185,8 +185,7 @@ motors:
 The script preserves the shared direction, other joints, SPI settings and calibration values. A new
 joint/ID assignment clears that joint's `zero_unit` and invalidates timing
 qualification; an unchanged assignment preserves existing values.
-Configuration writes are atomic, with the preceding file
-saved as `motors.yml.bak`. Setup establishes
+Configuration writes are atomic and update `motors.yml` directly. Setup establishes
 addressing; the runtime still requires complete, verified physical calibration.
 
 ## Test the shared direction

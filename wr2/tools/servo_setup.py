@@ -10,7 +10,6 @@ from contextlib import ExitStack
 import math
 import os
 from pathlib import Path
-import shutil
 import signal
 import tempfile
 import time
@@ -132,8 +131,6 @@ def save_config(path, config):
             yaml.safe_dump(config, stream, sort_keys=False)
             stream.flush()
             os.fsync(stream.fileno())
-        if path.exists():
-            shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
         os.replace(temporary, path)
     finally:
         if temporary is not None:
