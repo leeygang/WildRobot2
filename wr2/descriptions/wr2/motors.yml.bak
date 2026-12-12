@@ -67,7 +67,7 @@ motors:
     zero_unit: 141
   right_shoulder_roll:
     id: 41
-    zero_unit: 516
+    zero_unit: 130
   right_elbow_pitch:
     id: 42
     zero_unit: null
