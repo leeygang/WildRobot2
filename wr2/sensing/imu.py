@@ -25,6 +25,57 @@ def normalize_quaternion_wxyz(quaternion: npt.ArrayLike) -> FloatArray:
     return quat.astype(np.float32)
 
 
+def axis_map_to_quaternion(axis_map) -> FloatArray:
+    """Convert WildRobot's right-handed sensor-to-body axis map to wxyz."""
+    if not isinstance(axis_map, (list, tuple)) or len(axis_map) != 3:
+        raise ValueError("imu.axis_map must contain three signed sensor axes")
+    matrix = np.zeros((3, 3), dtype=np.float64)
+    for row, axis in enumerate(axis_map):
+        if not isinstance(axis, str) or axis not in (
+            "+X",
+            "-X",
+            "+Y",
+            "-Y",
+            "+Z",
+            "-Z",
+        ):
+            raise ValueError("imu.axis_map entries must be +X/-X/+Y/-Y/+Z/-Z")
+        matrix[row, "XYZ".index(axis[1])] = 1 if axis[0] == "+" else -1
+    if not np.isclose(np.linalg.det(matrix), 1):
+        raise ValueError("imu.axis_map must use distinct axes and be right-handed")
+    trace = np.trace(matrix)
+    if trace > -1:
+        quat = [
+            1 + trace,
+            matrix[2, 1] - matrix[1, 2],
+            matrix[0, 2] - matrix[2, 0],
+            matrix[1, 0] - matrix[0, 1],
+        ]
+    else:
+        i = int(np.argmax(np.diag(matrix)))
+        j, k = (i + 1) % 3, (i + 2) % 3
+        scale = 2 * np.sqrt(1 + matrix[i, i] - matrix[j, j] - matrix[k, k])
+        quat = np.zeros(4)
+        quat[0] = (matrix[k, j] - matrix[j, k]) / scale
+        quat[i + 1] = scale / 4
+        quat[j + 1] = (matrix[j, i] + matrix[i, j]) / scale
+        quat[k + 1] = (matrix[k, i] + matrix[i, k]) / scale
+    return normalize_quaternion_wxyz(quat)
+
+
+def hardware_imu_mount(config, model_mount) -> FloatArray:
+    """Use a measured physical axis map, otherwise the exported model mount."""
+    imu = config.get("imu", {})
+    if not isinstance(imu, dict):
+        raise ValueError("imu must be a mapping")
+    axis_map = imu.get("axis_map")
+    return (
+        normalize_quaternion_wxyz(model_mount)
+        if axis_map is None
+        else axis_map_to_quaternion(axis_map)
+    )
+
+
 def quaternion_conjugate_wxyz(quaternion: npt.ArrayLike) -> FloatArray:
     quat = normalize_quaternion_wxyz(quaternion).copy()
     quat[1:] *= -1.0

@@ -9,8 +9,8 @@ import yaml
 
 from wr2.actuation.htd45h import Htd45hBus, SerialTransport, SerialTransportConfig
 from wr2.actuation.servo_worker import ServoCalibration, ServoWorker
-from wr2.sensing.bno085 import Bno085Worker, SpiSensor
-from wr2.sensing.imu import quaternion_multiply_wxyz
+from wr2.sensing.bno085 import Bno085Worker, SpiSensor, validate_spi_config
+from wr2.sensing.imu import hardware_imu_mount, quaternion_multiply_wxyz
 from wr2.sim.interface import RobotObservation, _vector
 
 
@@ -119,22 +119,8 @@ class HardwareBuild:
             or not 0 < timing["max_tilt_rad"] < np.pi / 2
         ):
             raise ValueError("Invalid command watchdog or tilt threshold")
-        spi = config["spi"]
-        pins = [spi[name] for name in ("cs_pin", "int_pin", "reset_pin", "wake_pin")]
-        if (
-            spi["cs_pin"] not in (7, 8)
-            or len(set(pins)) != 4
-            or any(type(p) is not int or not 0 <= p <= 27 for p in pins)
-        ):
-            raise ValueError("Invalid SPI BCM pin assignment")
-        positive(spi["baudrate"], "SPI baudrate")
-        positive(spi["sampling_hz"], "IMU sampling_hz")
-        if type(spi["read_skip_bytes"]) is not int or spi["read_skip_bytes"] not in (
-            0,
-            1,
-            2,
-        ):
-            raise ValueError("Invalid SPI header tolerance")
+        validate_spi_config(config["spi"])
+        hardware_imu_mount(config, contract.sensor_to_torso_quat_wxyz)
         return cls(config, mapped, timing.get("qualified") is True)
 
 
@@ -167,7 +153,8 @@ class RealWorld:
             imu
             if imu is not None
             else Bno085Worker(
-                SpiSensor(build.config["spi"]), contract.sensor_to_torso_quat_wxyz
+                SpiSensor(build.config["spi"]),
+                hardware_imu_mount(build.config, contract.sensor_to_torso_quat_wxyz),
             )
         )
 

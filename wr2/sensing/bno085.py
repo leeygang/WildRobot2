@@ -16,6 +16,29 @@ import numpy as np
 from wr2.sensing.imu import canonicalize_sensor_sample
 
 
+def validate_spi_config(config):
+    pins = [config[name] for name in ("cs_pin", "int_pin", "reset_pin", "wake_pin")]
+    if (
+        config["cs_pin"] not in (7, 8)
+        or len(set(pins)) != 4
+        or any(type(pin) is not int or not 0 <= pin <= 27 for pin in pins)
+    ):
+        raise ValueError("Invalid SPI BCM pin assignment")
+    for name, label in (
+        ("baudrate", "SPI baudrate"),
+        ("sampling_hz", "IMU sampling_hz"),
+    ):
+        value = config[name]
+        if value is None or not np.isfinite(value) or value <= 0:
+            raise ValueError(f"{label} must be a measured, positive value")
+    if type(config["read_skip_bytes"]) is not int or config["read_skip_bytes"] not in (
+        0,
+        1,
+        2,
+    ):
+        raise ValueError("Invalid SPI header tolerance")
+
+
 @dataclass(frozen=True)
 class ImuReading:
     quaternion: np.ndarray

@@ -97,8 +97,9 @@ separate center angle or calibration flag. The loader requires a finite
 The full trained
 joint range must fit the electrical 0–1000-unit range. Check all 21 mappings,
 including the new hip-yaw, neck and head joints. Measure each zero against the
-corresponding physical joint's model-zero pose. The sensor-to-torso quaternion comes
-from the bundle/model; confirm the BNO085 is mounted accordingly.
+corresponding physical joint's model-zero pose. The sensor-to-torso quaternion
+defaults to the bundle/model. A measured `imu.axis_map` in `motors.yml` supplies
+the physical mounting transform after [IMU setup](../hardware/setup_imu.md).
 
 Three bus owners operate independently at 115200 baud with a 6/6/9-servo split.
 They round-robin encoders, stagger temperature/voltage/torque-enable reads and
@@ -112,7 +113,8 @@ The SPI worker retains WildRobot's mode-3, manual-CS, wake-pin and two-byte
 header handling. Game rotation vectors and gyro have separate receive timestamps.
 Stationary reports remain fresh; repeated report sequences do not renew ages.
 The adapter converts xyzw sensor quaternions to canonical wxyz and applies the
-model's mount transform. Initial heading is zeroed without removing roll/pitch.
+physical mount transform, using the model mount when no measured axis map is
+saved. Initial heading is zeroed without removing roll/pitch.
 No magnetometer or synthetic gyro-only orientation fallback is used.
 
 For board-port mapping, isolated ID programming, and movement or zero-unit
@@ -120,6 +122,13 @@ calibration of selected servos, use [the servo setup tool](../hardware/servo_set
 
 ```bash
 uv run --no-sync python -m wr2.tools.servo_setup
+```
+
+For BNO085 robot-axis calibration over the configured SPI connection, use
+[IMU setup](../hardware/setup_imu.md):
+
+```bash
+uv run --no-sync python -m wr2.tools.setup_imu
 ```
 
 ## Read-only qualification and supported trials

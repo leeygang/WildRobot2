@@ -423,6 +423,17 @@ def test_hardware_build_rejects_missing_and_duplicate_mapping(contract, tmp_path
         HardwareBuild.load(path, contract)
 
 
+def test_hardware_build_rejects_left_handed_imu_calibration(contract, tmp_path):
+    import yaml
+
+    config = make_hardware(contract).config
+    config["imu"] = {"axis_map": ["+X", "+Y", "-Z"]}
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="right-handed"):
+        HardwareBuild.load(path, contract)
+
+
 @pytest.mark.parametrize(
     "zero", [None, "missing", float("nan"), float("inf"), -1, 1001, True]
 )

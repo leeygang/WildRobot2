@@ -42,6 +42,11 @@ motors:
   neck_yaw: {id: null, zero_unit: null}
   head_pitch: {id: null, zero_unit: null}
 
+imu:
+  # Run wr2.tools.setup_imu to measure the physical sensor-to-torso axes.
+  # null uses the exported model's mounting quaternion.
+  axis_map: null
+
 spi:
   cs_pin: 8
   int_pin: 17
