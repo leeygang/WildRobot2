@@ -303,21 +303,26 @@ def test_board_reassignment_works_without_any_servo(tmp_path, monkeypatch):
     assert not bus.writes and bus.closed
 
 
-def test_id_update_isolation_prompt_can_cancel_without_queries(tmp_path):
+def test_id_update_scans_without_isolation_confirmation(tmp_path, capsys):
     config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
     config["boards"]["left_leg"]["port"] = "/dev/ttyACM0"
     path = tmp_path / "motors.yml"
     path.write_text(yaml.safe_dump(config))
     bus = FakeBus()
-    bus.read_id = lambda sid: pytest.fail(
-        "Query before ID-update isolation confirmation"
-    )
-    servo_setup.setup(
-        path,
-        ports=["/dev/ttyACM0"],
-        bus_factory=lambda port: bus,
-        input_fn=replies(["1", "1", "n", "q"]),
-    )
+    answers = replies(["1", "1", "q"])
+
+    def input_fn(prompt):
+        assert "ONE physical" not in prompt and "Continue?" not in prompt
+        return answers(prompt)
+
+    with pytest.raises(KeyboardInterrupt, match="Cancelled"):
+        servo_setup.setup(
+            path,
+            ports=["/dev/ttyACM0"],
+            bus_factory=lambda port: bus,
+            input_fn=input_fn,
+        )
+    assert "servo ID: 7; position: 500" in capsys.readouterr().out
     assert not bus.writes and bus.closed
 
 
@@ -441,7 +446,7 @@ def test_id_assignment_preserves_noop_zero_and_invalidates_changed_id(
         path,
         ports=["/dev/ttyACM0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "1", "y", "4", str(new_id), f"SET {new_id}", "q"]),
+        input_fn=replies(["1", "1", "4", str(new_id), f"SET {new_id}", "q"]),
         sleep_fn=lambda _: None,
     )
     saved = yaml.safe_load(path.read_text())
@@ -634,7 +639,7 @@ def test_complete_setup_maps_board_and_joint_then_moves(tmp_path, capsys):
         bus_factory=lambda port: bus,
         sleep_fn=lambda _: None,
         input_fn=replies(
-            ["1", "1", "1", "y", "1", "20", "SET 20", "2", "20", "750", "q", "q"]
+            ["1", "1", "1", "1", "20", "SET 20", "2", "20", "750", "q", "q"]
         ),
     )
     config = yaml.safe_load(path.read_text())
@@ -843,7 +848,7 @@ def test_zero_or_multiple_servos_reject_id_update_before_any_write(
         path,
         ports=["/dev/ttyUSB0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "1", "1", "y", "q"]),
+        input_fn=replies(["1", "1", "1", "q"]),
     )
     assert not bus.writes and bus.closed
     assert "Expected exactly one" in capsys.readouterr().out
@@ -915,7 +920,7 @@ def test_reassign_board_port_is_saved_and_used_by_joint_menu(tmp_path):
         path,
         ports=["/dev/ttyACM0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "3", "2", "1", "y", "1", "20", "SET 20", "q"]),
+        input_fn=replies(["1", "3", "2", "1", "1", "20", "SET 20", "q"]),
         sleep_fn=lambda _: None,
     )
     saved = yaml.safe_load(path.read_text())
@@ -1025,7 +1030,7 @@ def test_duplicate_joint_id_does_not_change_hardware(tmp_path):
         path,
         ports=["/dev/ttyUSB0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "1", "1", "y", "1", "20", "q"]),
+        input_fn=replies(["1", "1", "1", "1", "20", "q"]),
     )
     assert not bus.writes and bus.closed
     assert yaml.safe_load(path.read_text())["motors"]["right_hip_pitch"]["id"] == 20
@@ -1037,7 +1042,7 @@ def test_id_change_cancelled_before_writes(tmp_path):
         tmp_path / "motors.yml",
         ports=["/dev/ttyUSB0"],
         bus_factory=lambda port: bus,
-        input_fn=replies(["1", "1", "1", "y", "1", "20", "n", "q"]),
+        input_fn=replies(["1", "1", "1", "1", "20", "n", "q"]),
     )
     assert not bus.writes
 

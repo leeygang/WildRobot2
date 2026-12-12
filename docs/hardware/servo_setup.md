@@ -36,8 +36,8 @@ Its previous role's port is cleared to avoid duplicate assignments. Other joint
 IDs and calibration values are preserved; routing changes invalidate timing
 qualification. The new board name also selects the joint list for ID setup.
 
-Only option 1 asks for physical single-servo isolation and rejects zero or
-multiple responding IDs. A rejected ID update returns to the setup menu without
+Option 1 automatically scans the board and rejects zero or multiple responding
+IDs. A rejected ID update returns to the setup menu without
 writing any servo ID. ID setup accepts 0–253, including zero. Select a joint
 from the chosen board to
 save the verified ID into its mapping. The tool requires `SET <id>`, checks that the new

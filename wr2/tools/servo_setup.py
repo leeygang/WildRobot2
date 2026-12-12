@@ -481,16 +481,6 @@ def setup(
             if option == "q":
                 return
             if option == "1":
-                if (
-                    input_fn(
-                        "Update ID requires exactly ONE physical servo connected. Continue? [y/N]: "
-                    )
-                    .strip()
-                    .lower()
-                    != "y"
-                ):
-                    print("ID update cancelled")
-                    continue
                 try:
                     servo_id = detect_single_servo_id(bus)
                 except RuntimeError as exc:
