@@ -1,4 +1,4 @@
-"""Discover a USB board and configure or move selected HTD-45H servos.
+"""Discover USB boards and configure or move selected HTD-45H servos.
 
 References: WildRobot runtime/scripts/{calibrate,set_sysid_servo_id}.py;
 HTD-45H User Manual p.5 and Hiwonder Bus Servo Communication Protocol pp.4–5.
@@ -6,6 +6,7 @@ HTD-45H User Manual p.5 and Hiwonder Bus Servo Communication Protocol pp.4–5.
 
 import argparse
 import copy
+from contextlib import ExitStack
 import math
 import os
 from pathlib import Path
@@ -93,30 +94,29 @@ def assign_board(config, port, input_fn):
     return role
 
 
+def board_for_port(config, port):
+    names = [
+        name
+        for name, board in config["boards"].items()
+        if board["port"] and Path(board["port"]).resolve() == Path(port).resolve()
+    ]
+    if len(names) > 1:
+        raise ValueError(f"Port {port} is assigned to multiple boards: {names}")
+    return names[0] if names else None
+
+
 def select_board(config, ports, input_fn):
     if not ports:
         raise RuntimeError("No USB serial ports detected")
-    boards = config["boards"]
-    names = {Path(b["port"]).resolve(): name for name, b in boards.items() if b["port"]}
     print("Available USB board ports:")
     for i, port in enumerate(ports, 1):
-        print(f"  {i}: {port} => {names.get(Path(port).resolve(), 'unassigned')}")
+        print(f"  {i}: {port} => {board_for_port(config, port) or 'unassigned'}")
     port = ports[prompt_int("Select board port", 1, len(ports), input_fn) - 1]
-    role = names.get(Path(port).resolve())
+    role = board_for_port(config, port)
     if role is None:
         role = assign_board(config, port, input_fn)
     else:
         print(f"Using assigned board: {role}")
-    # A physical board has one role; reject an alias assigned to another role.
-    for other, board in boards.items():
-        if (
-            other != role
-            and board["port"]
-            and Path(board["port"]).resolve() == Path(port).resolve()
-        ):
-            raise ValueError(
-                f"Port is already assigned to {other}; correct that mapping first"
-            )
     return role, port
 
 
@@ -182,17 +182,32 @@ def joint_for_servo(config, servo_id):
     return names[0] if names else None
 
 
-def select_servo(bus, config, input_fn, available=None):
+def scan_connected_servos(buses):
+    available = {}
+    for role, bus in buses.items():
+        print(f"Scanning board: {role}")
+        for servo_id in scan_servo_ids(bus):
+            if servo_id in available:
+                raise RuntimeError(
+                    f"Servo ID {servo_id} responds on both {available[servo_id][0]} and {role}; update IDs on one board at a time."
+                )
+            available[servo_id] = role, bus
+    return available
+
+
+def select_servo(buses, config, input_fn, available=None):
     if available is None:
-        available = scan_servo_ids(bus)
+        available = scan_connected_servos(buses)
     if not available:
-        print("No responding servos on this board.")
+        print("No responding servos on the connected boards.")
         return None
     joints = {}
     print("Available servo IDs:")
-    for servo_id in available:
+    for servo_id in sorted(available):
         joints[servo_id] = joint_for_servo(config, servo_id)
-        print(f"  ID {servo_id}: {joints[servo_id] or 'unassigned'}")
+        print(
+            f"  ID {servo_id}: {joints[servo_id] or 'unassigned'}; board: {available[servo_id][0]}"
+        )
     while True:
         raw = input_fn("Select servo ID (q to return to menu): ").strip()
         if raw.lower() == "q":
@@ -202,7 +217,7 @@ def select_servo(bus, config, input_fn, available=None):
         except ValueError:
             servo_id = None
         if servo_id in available:
-            return servo_id, joints[servo_id]
+            return servo_id, joints[servo_id], available[servo_id][1]
         print("Choose an available servo ID, or q.")
 
 
@@ -343,10 +358,10 @@ def move_servo(bus, servo_id, joint, input_fn, sleep_fn):
             unload_servo(bus, servo_id)
 
 
-def calibrate_unit(bus, config, config_path, input_fn, sleep_fn):
-    available = scan_servo_ids(bus)
+def calibrate_unit(buses, config, config_path, input_fn, sleep_fn):
+    available = scan_connected_servos(buses)
     if not available:
-        print("No responding servos on this board.")
+        print("No responding servos on the connected boards.")
         return
     targets = {}
     for servo_id in available:
@@ -374,13 +389,14 @@ def calibrate_unit(bus, config, config_path, input_fn, sleep_fn):
             "Initialize all connected servos to their zero targets before selecting one."
         )
         for servo_id, target in targets.items():
+            _, bus = available[servo_id]
             current, duration_ms = prepare_position_move(bus, servo_id, target)
-            initialized.append(servo_id)
+            initialized.append((servo_id, bus))
             apply_position_move(bus, servo_id, target, current, duration_ms, sleep_fn)
-        selected = select_servo(bus, config, input_fn, available=available)
+        selected = select_servo(buses, config, input_fn, available=available)
         if selected is None:
             return
-        servo_id, joint = selected
+        servo_id, joint, bus = selected
         motor = config["motors"][joint]
         target = targets[servo_id]
         print(
@@ -439,7 +455,7 @@ def calibrate_unit(bus, config, config_path, input_fn, sleep_fn):
             target = proposed
     finally:
         errors = []
-        for servo_id in initialized:
+        for servo_id, bus in initialized:
             try:
                 unload_servo(bus, servo_id)
             except Exception as exc:
@@ -466,14 +482,30 @@ def setup(
     )
     if not isinstance(config, dict) or config.get("schema_version") != 1:
         raise ValueError("Unsupported hardware configuration schema")
-    role, port = select_board(
-        config, detect_usb_serial_ports() if ports is None else ports, input_fn
-    )
-    bus = bus_factory(port)
-    try:
-        print(f"Board: {role}; port: {port}.")
-        save_config(path, config)
+    ports = detect_usb_serial_ports() if ports is None else ports
+    if not ports:
+        raise RuntimeError("No USB serial ports detected")
+    with ExitStack() as stack:
+        connections = {}
+
+        def get_bus(port):
+            resolved = Path(port).resolve()
+            if resolved not in connections:
+                bus = bus_factory(port)
+                stack.callback(bus.close)
+                connections[resolved] = bus
+            return connections[resolved]
+
         while True:
+            unassigned = [p for p in ports if board_for_port(config, p) is None]
+            if unassigned:
+                print("Unassigned USB board ports:")
+                for port in unassigned:
+                    print(f"  {port} => unassigned")
+                    assign_board(config, port, input_fn)
+                if any(board_for_port(config, p) is None for p in ports):
+                    continue
+                save_config(path, config)
             print(
                 "\n1: Update servo ID\n2: Move servo [0–1000]\n3: Reassign board port\n4: calibrate_unit (joint 0 degrees)\nq: Quit"
             )
@@ -481,6 +513,9 @@ def setup(
             if option == "q":
                 return
             if option == "1":
+                role, port = select_board(config, ports, input_fn)
+                bus = get_bus(port)
+                print(f"Board: {role}; port: {port}.")
                 try:
                     servo_id = detect_single_servo_id(bus)
                 except RuntimeError as exc:
@@ -525,22 +560,23 @@ def setup(
                     config["timing"]["qualified"] = False
                 save_config(path, config)
             elif option == "3":
+                role, port = select_board(config, ports, input_fn)
                 print(f"Selected port: {port}; current board: {role}")
                 role = assign_board(config, port, input_fn)
                 save_config(path, config)
                 print(f"Board mapping: {port} => {role}")
-            elif option == "4":
-                calibrate_unit(bus, config, path, input_fn, sleep_fn)
-            elif option == "2":
-                selected = select_servo(bus, config, input_fn)
-                if selected is None:
-                    continue
-                servo_id, joint = selected
-                move_servo(bus, servo_id, joint or "unassigned", input_fn, sleep_fn)
+            elif option in ("2", "4"):
+                buses = {board_for_port(config, p): get_bus(p) for p in ports}
+                if option == "4":
+                    calibrate_unit(buses, config, path, input_fn, sleep_fn)
+                else:
+                    selected = select_servo(buses, config, input_fn)
+                    if selected is None:
+                        continue
+                    servo_id, joint, bus = selected
+                    move_servo(bus, servo_id, joint or "unassigned", input_fn, sleep_fn)
             else:
                 print("Choose 1, 2, 3, 4 or q.")
-    finally:
-        bus.close()
 
 
 def main():

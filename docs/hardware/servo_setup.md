@@ -11,7 +11,7 @@ uv run --no-sync python -m wr2.tools.servo_setup
 
 Use `--config PATH` to select a different hardware file. The default is
 `wr2/descriptions/wr2/motors.yml`; an absent file is initialized from the tracked
-`motors.yml.example` after selecting the board port and name.
+`motors.yml.example` after assigning detected ports to board names.
 
 `motors.yml` holds the physical robot configuration. To initialize it
 explicitly before running setup, copy the template once from the checkout root:
@@ -23,21 +23,22 @@ cp -n wr2/descriptions/wr2/motors.yml.example wr2/descriptions/wr2/motors.yml
 The interactive sequence is:
 
 1. Automatically enumerate online USB serial ports, preferring stable Linux
-   by-id/by-path names, and display their configured board names.
-2. Select a port. Its saved board name is used automatically; an unassigned
-   port prompts for `left_leg`, `right_leg` or `upper_body`.
-3. Save the selected board-port mapping. Board configuration does not require
-   any servo to be connected.
-4. Choose **1: update ID**, **2: move servo**, **3: reassign board port**,
+   by-id/by-path names, and resolve their saved board mappings.
+2. Display only unassigned ports and assign each to `left_leg`, `right_leg` or
+   `upper_body`, then save the mappings. When all ports are assigned, startup
+   goes directly to the menu. Board assignment does not require any servo.
+3. Choose **1: update ID**, **2: move servo**, **3: reassign board port**,
    **4: calibrate_unit**, or **q: quit**.
 
-Option 3 changes the board name for the selected port and saves the mapping.
+Option 3 first selects a board port, then changes its board name and saves the
+mapping.
 Its previous role's port is cleared to avoid duplicate assignments. Other joint
 IDs and calibration values are preserved; routing changes invalidate timing
 qualification. The new board name also selects the joint list for ID setup.
 
-Option 1 automatically scans the board and rejects zero or multiple responding
-IDs. A rejected ID update returns to the setup menu without
+Option 1 first lists the available ports and asks which board to use. It opens
+and scans only that board and rejects zero or multiple responding IDs.
+A rejected ID update returns to the setup menu without
 writing any servo ID. ID setup accepts 0–253, including zero. Select a joint
 from the chosen board to
 save the verified ID into its mapping. The tool requires `SET <id>`, checks that the new
@@ -53,10 +54,12 @@ target. It unloads
 on return, failure, Ctrl-C, SIGTERM or SIGHUP. ID-only inspection leaves torque
 unchanged. No broadcast ID writes or motion commands are used.
 
-Options 2 and 4 scan the selected board and list every responding servo ID with
-its joint name from `motors.yml`. Calibration initializes the connected servos
-before displaying this selection prompt. Select the actual servo ID, rather than the
-list position; `q` returns to the setup menu. IDs without a mapping display as
+Options 2 and 4 scan all connected assigned boards and list every responding
+servo ID with its joint name from `motors.yml` and detected board name, without
+asking for a board port. Duplicate IDs across boards are rejected before motion;
+use option 1 on the affected board to change an ID. Calibration initializes the
+connected servos before displaying this selection prompt. Select the actual
+servo ID, rather than the list position; `q` returns to the setup menu. IDs without a mapping display as
 `unassigned`; they can move in raw units but require a joint mapping before
 calibration. These modes do not enforce a single-servo connection.
 
@@ -85,8 +88,8 @@ and prevent the servo from reaching its target. Align the joint without forcing
 the powered servo against a hand or fixture.
 
 Option 4 requires a saved joint-to-servo-ID mapping for every responding servo
-on the selected board. It first initializes all of them to their own saved
-`zero_unit` values and verifies their readback. An unset/null zero uses the
+across the connected assigned boards. It first initializes all of them to their
+own saved `zero_unit` values and verifies their readback. An unset/null zero uses the
 previous nominal starting target of 500, with an explicit message; initialization
 does not save that fallback as a measured zero. Saved zero 0 is used directly.
 
