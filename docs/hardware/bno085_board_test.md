@@ -111,6 +111,9 @@ GPIO wake also checks that the commanded low level reads back low before
 waiting for INT. A failed readback restores the high level and aborts the send.
 `wake_handshake_required` distinguishes GPIO testing from the CS-only/fixed
 comparisons. A CS-only pass does not qualify the GPIO wake path.
+Control events also record host request/completion times and the first six
+full-duplex receive bytes (`rx_prefix_hex`) to distinguish actual replies from
+idle bytes or a falsely parsed header during a write.
 
 For a failure, inspect its stage and the preceding packet hex. All-FF or invalid
 headers usually indicate mode, MISO/MOSI, CS or power wiring issues. Product/
@@ -149,6 +152,55 @@ the product/feature/stream path works while GPIO wake remains unqualified;
 inspect the PS0 wire/strap and INT handshake. The capture alone cannot establish
 whether that timeout is a wiring, board or handshake-behavior issue. Keep the
 original logs; do not interpret the absent stream measurements as gyro failure.
+
+### GPIO/CS-only comparison — 2026-12-13, 15:05
+
+Both new captures used the exact GPIO25 wiring, 50 kHz, two-byte header
+tolerance, and driver SHA256
+`87dd7abc4cda09f529f1d9451c30471a6f22c38a75edbaa12ab3f4a84191a671`
+(commit `fb8081f`). Neither passed startup:
+
+| Capture | Passed cycles | Product request | Failure |
+|---|---:|---|---|
+| `bno085_20261213_150508_264303` (GPIO) | 0/3 | Blocked before SPI TX | No INT acknowledgement of WAKE |
+| `bno085_20261213_150513_379818` (CS-only) | 0/3 | SPI TX completed in all cycles | No product ID response |
+
+All six cycles received the 272-byte SHTP advertisement, control startup
+response `f1 00 84 ...`, and executable/reset-complete `01`. No invalid-header
+error occurred. The GPIO attempts passed the Pi GPIO25 LOW readback check;
+this establishes the Pi pin's level, not continuity to the board's PS0 pad.
+The CS-only capture's first cycle also parsed a channel-0/sequence-249 packet
+with 508 zero payload bytes during the product write. It is not a product
+reply or evidence of successful MOSI control. The original logs did not save
+the full-duplex raw header, so its cause cannot be established from them.
+
+No product metadata, feature acknowledgements, gyro/quaternion stream or idle
+recovery was tested. Report rates/gaps are correctly null, and all six cycles
+closed their owned resources. These results validate startup receive traffic
+but do not qualify the board/driver or establish a failed gyro.
+
+Source comparison found a WR2 startup difference: it drained packets for a
+fixed second before querying the product. WildRobot `_initialize` and
+[SparkFun `beginSPI`](https://github.com/sparkfun/SparkFun_BNO080_Arduino_Library/blob/master/src/SparkFun_BNO080_Arduino_Library.cpp)
+read two startup packets and query immediately. WR2 now follows that sequence,
+preserves subsequent packets through normal/full-duplex processing, and reports
+a missing startup packet explicitly. A regression test reproduces the previous
+drain/order difference. This correction still requires a Pi rerun; it does not
+prove the physical cause of either recorded failure.
+
+ToddlerBot `toddlerbot/sensing/IMU.py` uses Adafruit `BNO08X_I2C` and enables
+the same gyro/game-vector reports. It provides no SPI/PS0 wake implementation.
+The local WildRobot SPI driver and SparkFun SPI startup are the applicable
+transport references; changing sensor reports or fusion settings is not
+supported by these startup-only failures.
+
+With the updated checkout on the Pi, rerun the GPIO and CS-only commands above.
+If both still fail, with power off check continuity from physical pin **22 to
+PS0/WAKE**, **19 to ADDR/MOSI**, and **11 to INT**, and verify PS1's 3.3V
+connection. A Pi GPIO readback alone cannot verify those board connections.
+With a logic analyzer, inspect WAKE/INT and the MOSI product request
+`06 00 02 00 f9 00` while CS is low. The updated control events retain the raw
+receive prefix and timing for the next review.
 
 Times measure **host monotonic receipt**, not independently calibrated sensor
 acquisition latency. Gyro means/SDs are descriptive unless the board stayed

@@ -255,7 +255,7 @@ def test_full_duplex_write_retains_a_partial_incoming_report(monkeypatch):
     np.testing.assert_array_equal(sensor.readings[8][0], [0, 0, 0, 1])
 
 
-def test_fixed_open_and_cleanup_never_claim_gpio25(monkeypatch):
+def test_fixed_open_queries_after_two_packets_and_never_claims_gpio25(monkeypatch):
     gpio = SimpleNamespace(BCM=11, IN=0, OUT=1, HIGH=1, LOW=0, PUD_UP=22,
                            setmode=Mock(), setup=Mock(), cleanup=Mock(), output=Mock())
     rpi = ModuleType("RPi")
@@ -268,9 +268,14 @@ def test_fixed_open_and_cleanup_never_claim_gpio25(monkeypatch):
     clock = Clock()
     monkeypatch.setattr("wr2.sensing.bno085.time.monotonic", clock)
     monkeypatch.setattr("wr2.sensing.bno085.time.sleep", clock.sleep)
-    monkeypatch.setattr(sensor, "poll", lambda: None)
+    startup = [(0, 0, b"advertisement"), (2, 0, b"\xf1"), (1, 0, b"\x01")]
+    monkeypatch.setattr(sensor, "ready", lambda: bool(startup))
+    monkeypatch.setattr(sensor, "read_packet", lambda: startup.pop(0))
     def send(channel, payload):
         if payload[0] == 0xF9:
+            # WildRobot/SparkFun query immediately after two startup packets.
+            assert startup == [(1, 0, b"\x01")]
+            assert clock() < .1
             sensor.handle_packet(2, 0, struct.pack("<BBBBIIH", 0xF8, 1, 2, 3, 123, 456, 7), clock())
         else:
             response = bytearray(payload)
@@ -283,6 +288,7 @@ def test_fixed_open_and_cleanup_never_claim_gpio25(monkeypatch):
     assert set(gpio.cleanup.call_args.args[0]) == {8, 17, 27}
     spi.open.assert_called_once_with(0, 0)
     spi.close.assert_called_once()
+    assert not startup
 
 
 def test_report_interval_requires_new_matching_acknowledgement(monkeypatch):
@@ -296,6 +302,32 @@ def test_report_interval_requires_new_matching_acknowledgement(monkeypatch):
     monkeypatch.setattr(sensor, "poll", lambda: None)
     with pytest.raises(RuntimeError, match="interval 0us"):
         sensor.set_report_interval(2, 0)
+
+
+@pytest.mark.parametrize("available", [0, 1])
+def test_missing_startup_packet_stops_before_product_request(monkeypatch, available):
+    gpio = SimpleNamespace(BCM=11, IN=0, OUT=1, HIGH=1, LOW=0, PUD_UP=22,
+                           setmode=Mock(), setup=Mock(), cleanup=Mock(), output=Mock())
+    rpi = ModuleType("RPi")
+    rpi.GPIO = gpio
+    monkeypatch.setitem(sys.modules, "RPi", rpi)
+    monkeypatch.setitem(sys.modules, "RPi.GPIO", gpio)
+    spi = SimpleNamespace(open=Mock(), close=Mock())
+    monkeypatch.setitem(sys.modules, "spidev", SimpleNamespace(SpiDev=lambda: spi))
+    sensor = SpiSensor(config())
+    clock = Clock()
+    monkeypatch.setattr("wr2.sensing.bno085.time.monotonic", clock)
+    monkeypatch.setattr("wr2.sensing.bno085.time.sleep", clock.sleep)
+    startup = [(0, 0, b"advertisement")] * available
+    monkeypatch.setattr(sensor, "ready", lambda: bool(startup))
+    monkeypatch.setattr(sensor, "read_packet", lambda: startup.pop(0))
+    sensor.send = Mock()
+    label = "initialization" if available else "advertisement"
+    with pytest.raises(RuntimeError, match=f"Missing BNO085 startup {label} packet"):
+        sensor.open()
+    sensor.close()
+    sensor.send.assert_not_called()
+    spi.close.assert_called_once()
 
 
 def test_cli_explicit_fixed_mode_preserves_hardware_config(tmp_path, monkeypatch):
@@ -342,7 +374,7 @@ def test_gpio25_send_pulses_wake_and_observes_gpio17_ack(monkeypatch):
         return pins[25]  # The simulated board asserts INT when WAKE goes low.
     sensor.gpio = SimpleNamespace(HIGH=1, LOW=0,
                                   output=Mock(side_effect=output), input=Mock(side_effect=read))
-    sensor.spi = SimpleNamespace(xfer2=Mock(side_effect=lambda data: [0] * len(data)))
+    sensor.spi = SimpleNamespace(xfer2=Mock(side_effect=[[5, 0, 1, 0], [1, 0]]))
     monkeypatch.setattr("wr2.sensing.bno085.time.sleep", lambda duration: None)
     sensor.send(2, b"\xf9\0")
     assert [call.args for call in sensor.gpio.output.call_args_list] == [
@@ -351,6 +383,9 @@ def test_gpio25_send_pulses_wake_and_observes_gpio17_ack(monkeypatch):
     assert [call.args[0] for call in sensor.gpio.input.call_args_list] == [25, 17]
     assert sensor.wake_acknowledgements == 1
     assert events[-1]["wake_acknowledged"] is True
+    assert events[-1]["rx_prefix_hex"] == "050001000100"
+    assert events[0]["host_requested_s"] <= events[-1]["host_sent_s"]
+    assert list(sensor.pending) == [(1, 0, b"\x01")]
 
 
 def test_cs_only_comparison_keeps_gpio25_high_without_faking_wake():
@@ -403,6 +438,8 @@ def test_gpio25_is_high_before_reset_is_released(monkeypatch):
     clock = Clock()
     monkeypatch.setattr("wr2.sensing.bno085.time.monotonic", clock)
     monkeypatch.setattr("wr2.sensing.bno085.time.sleep", clock.sleep)
+    monkeypatch.setattr(sensor, "ready", lambda: True)
+    monkeypatch.setattr(sensor, "read_packet", lambda: (0, 0, b""))
     monkeypatch.setattr(sensor, "poll", lambda: None)
     def send(channel, payload):
         if payload[0] == 0xF9:

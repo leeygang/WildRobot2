@@ -38,11 +38,12 @@ class ProbeSensor(SpiSensor):
 
     def send(self, channel, payload):
         self.emit(dict(event="control_request", channel=channel, payload_hex=payload.hex(),
-                       wake_pin=self.config.get("wake_pin")))
-        super().send(channel, payload)
+                       wake_pin=self.config.get("wake_pin"), host_requested_s=time.monotonic()))
+        received = super().send(channel, payload)
         wake = self.config.get("wake_pin") is not None and self.config.get("wake_on_send", True)
         self.wake_acknowledgements += int(wake)
-        self.emit(dict(event="control_sent", channel=channel, wake_acknowledged=wake))
+        self.emit(dict(event="control_sent", channel=channel, wake_acknowledged=wake,
+                       host_sent_s=time.monotonic(), rx_prefix_hex=received[:6].hex()))
 
     def handle_packet(self, channel, sequence, payload, received_s):
         self.packets[channel] += 1

@@ -100,10 +100,15 @@ class SpiSensor:
         self.pin("reset_pin", False)
         time.sleep(0.02)
         self.pin("reset_pin", True)
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline:
-            self.poll()
-            time.sleep(0.002)
+        # Match WildRobot/SparkFun: consume the advertisement and unsolicited
+        # init response, then query immediately instead of draining into idle.
+        for label in ("advertisement", "initialization"):
+            deadline = time.monotonic() + 1.0
+            while not self.ready():
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Missing BNO085 startup {label} packet")
+                time.sleep(0.002)
+            self.handle_packet(*self.read_packet(), time.monotonic())
         self.send(2, bytes([0xF9, 0]))
         self.wait_for(lambda: self.product_ready, "product ID")
         for report in (0x08, 0x02):
@@ -160,6 +165,7 @@ class SpiSensor:
             self.pin("cs_pin", True)
 
     def send(self, channel, payload):
+        """Send a packet, returning bytes received during the write for diagnostics."""
         tx = (
             struct.pack("<HBB", len(payload) + 4, channel, self.sequence[channel])
             + payload
@@ -198,6 +204,7 @@ class SpiSensor:
             self.pin("cs_pin", True)
             self.pin("wake_pin", True)
         self.sequence[channel] = (self.sequence[channel] + 1) % 256
+        return raw
 
     def handle_packet(self, channel, sequence, payload, received_s):
         if not payload:
