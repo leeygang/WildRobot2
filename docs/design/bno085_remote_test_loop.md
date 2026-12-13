@@ -1,0 +1,254 @@
+# Mac-controlled BNO085 test and repair loop
+
+Status: proposed design; the remote loop is not implemented yet.
+
+The Mac should own experiment selection, source analysis, code changes, commits
+and acceptance. The Raspberry Pi should run bounded instances of the existing
+production-driver probe and return observations. Use SSH/SCP and files for this
+single-device workflow.
+
+## Existing code and references
+
+- `wr2/agents/autonomous_walking_loop.py` already implements Mac-owned remote
+  execution, local analysis, a structured coding-agent decision, validated local
+  commits and durable state. Reuse these patterns. Its locomotion imports,
+  training gates and change allowlist (which excludes sensing) make the module
+  itself unsuitable as the IMU runner.
+- `wr2/tools/probe_bno085.py` already tests reset, product/feature responses,
+  unique gyro/game-vector reports, runtime sample validity, idle recovery and
+  cleanup through `wr2/sensing/bno085.py::SpiSensor`.
+- `scripts/scp_from_remote.sh --wrdev` establishes the defaults
+  `leeygang@wrdev.local` and `/home/leeygang/projects/WildRobot2`. Its result
+  group/path conventions can also retrieve loop artifacts manually.
+- Local WildRobot `runtime/wr_runtime/hardware/bno085.py::_initialize` and
+  [SparkFun `beginSPI`](https://github.com/sparkfun/SparkFun_BNO080_Arduino_Library/blob/master/src/SparkFun_BNO080_Arduino_Library.cpp)
+  are the applicable SPI startup references.
+- ToddlerBot `toddlerbot/sensing/IMU.py` uses Adafruit `BNO08X_I2C`, gyro/game
+  rotation reports and a threaded acquisition path. Its default sensor interval
+  is 5,000 us; WR2's current SPI profile requests 20,000 us (50 Hz). Keep the
+  current WR2 acquisition target for this qualification rather than copying
+  ToddlerBot's I2C transport or introducing its filtering into startup debugging.
+- [OpenHTF](https://github.com/google/openhtf) provides the established pattern
+  of test phases, measured acceptance limits, attached observations and teardown.
+  Apply those concepts to the existing probe; an additional framework dependency
+  is unnecessary for one sensor.
+
+A read-only SSH preflight attempted during design returned exit 255 with
+`Operation not permitted`. Connectivity, Pi environment and permissions remain
+unverified; this is not evidence that the Pi or sensor is faulty.
+
+## Responsibilities and control flow
+
+```mermaid
+flowchart LR
+    M[Mac supervisor] -->|Committed snapshot and recipe over SSH/SCP| P[Pi probe job]
+    P -->|Raw packets, GPIO observations, summary and exit status| A[Mac analyzer]
+    A -->|Acceptance passed| C[Independent confirmation]
+    C -->|All confirmation passed| Q[Qualified revision and SPI profile]
+    A -->|Another experiment needed| D[Mac coding agent]
+    D -->|One evidence-based test or driver patch| V[Validate decision, tests and commit]
+    V --> M
+    A -->|Physical observation required| H[Actionable hardware check]
+```
+
+The supervisor owns the state machine and executes typed actions. The analyzer
+owns pass/fail and establishes facts. The coding agent proposes hypotheses and
+implements a bounded repair when needed. It cannot declare qualification or
+change acceptance limits. The Pi runs one hardware job at a time and performs
+no autonomous code editing.
+
+Persist transitions through `preflight`, `syncing`, `running`, `collecting`,
+`analyzing`, `improving` and `confirming`. Terminal states are `passed`,
+`needs_hardware_action`, `infrastructure_error`, `budget_exhausted` and `stopped`.
+
+Each iteration:
+
+1. Validate one recipe and committed source revision; record the hypothesis,
+   expected observation and condition that would disprove it.
+2. Upload that revision and recipe, start one Pi job and wait for its completion.
+3. Collect its artifacts even when the probe fails. Probe exit **1** is an
+   experiment outcome. SSH exit **255**, missing artifacts or an invalid
+   manifest are infrastructure failures, not sensor failures.
+4. Recompute measurements on the Mac and classify the first failed phase.
+5. Confirm a candidate that passes; otherwise select one discriminating test
+   or make one source-grounded driver change with a regression test and commit.
+6. Continue until qualification, an actionable physical dependency, an
+   infrastructure failure, an operator stop or the experiment budget.
+
+This is an adaptive diagnosis loop, not a grid search over SPI settings.
+
+## Source transfer and Pi execution
+
+Create an isolated Mac Git worktree for the campaign. Start from the current
+committed revision, require a clean worktree before each upload and preserve
+every tested revision with a local commit. Package the exact committed source
+with `git archive` and copy it into a revision-specific Pi directory below
+`results/imu_loop/<session>/source/<sha>/`. This supports testing local commits
+without publishing them or modifying the Pi's active robot checkout.
+
+Provision the isolated Pi environment with the existing locked runtime setup:
+`uv sync --locked --python 3.10 --extra runtime`. Reuse a provisioned revision's
+environment for subsequent recipes. Record Python, architecture, package
+versions, `uv.lock` hash and source hashes. Invoke the snapshot's Python/module
+from its own directory and verify the reported driver hash against the manifest.
+
+Before a hardware job, verify SSH-key access, runtime imports, SPI0 CE0 access
+and exclusive IMU ownership. Use the current BCM pins: CS 8, INT 17, RESET 27,
+WAKE 25, with PS1 fixed high. Pass a generated SPI-only configuration to the
+probe; motor calibration and servo commands are outside this loop.
+
+Add a shared nonblocking device lock, keyed by SPI bus/device, to the production
+`SpiSensor` lifecycle. Probe, runtime worker and axis setup then use the same
+lock. A campaign-specific lock alone cannot prevent two sensor users from
+resetting one board. Existing processes running older code must be detected as
+conflicts before testing; report the owner instead of terminating it silently.
+Use the repository's servo campaign lock as an implementation reference and
+[Linux `flock`](https://man7.org/linux/man-pages/man1/flock.1.html) semantics.
+
+A small Pi job wrapper records identity/state and launches the probe in an
+owned process group with a deadline derived from its recipe. It saves logs to
+the attempt directory, allows SIGINT cleanup, and escalates termination only
+after a grace period. Forced termination leaves cleanup unconfirmed.
+
+Start the wrapper in a detached session with `setsid`/`nohup` and redirected
+stdio, so its deadline remains active if the SSH connection or Mac disappears.
+SSH waits by observing the saved job state. Its completion record is written
+atomically. Record a deadline expiry or interruption separately, retaining
+partial observations and never accepting an interrupted job as a pass.
+On reconnect/resume, inspect that
+attempt's job identity, completion record and device lock before taking any
+action: wait for a live job, collect a completed job, or classify an interrupted
+job. Never launch the same attempt twice because an SSH response was lost.
+This needs no persistent remote service or job queue.
+
+## Artifacts and measured acceptance
+
+Mirror this directory on the Mac and Pi:
+
+```text
+results/imu_loop/<session>/
+  state.json
+  acceptance.json
+  attempts/0001/
+    recipe.json
+    manifest.json
+    job.json
+    probe.log
+    summary.json
+    packets.jsonl
+    analysis.json
+    decision.json
+    coding_agent.log
+    verification.log
+```
+
+The manifest identifies session/attempt, source commit, driver/probe hashes,
+SPI profile and environment. Completed job records include the exit status and
+artifact hashes. Download into a temporary local directory, verify the bundle,
+then rename it atomically. Retain failure captures and interrupted logs.
+
+The Mac analyzer validates the manifest and cross-checks `summary.json` against
+raw packet/report/control events. Recompute unique sequence counts, rates,
+maximum host gaps, quaternion norms and finite values; preserve separate gyro
+and quaternion freshness. A startup failure leaves stream metrics untested,
+with null rates/gaps. Host timestamps describe Pi receipt, not sensor acquisition
+latency or Mac/Pi clock synchronization. Modulo-256 loss counts are estimates.
+
+Freeze the current probe acceptance at campaign start:
+
+- A complete product response and exact feature-interval acknowledgements for
+  gyro and game rotation; consistent firmware identity across resets.
+- Requested 50 Hz, each measured unique-report stream at least 40 Hz, maximum
+  host gap at most 100 ms, finite values and raw quaternion norm 0.9–1.1.
+- Valid production-driver samples with independently fresh gyro/quaternion
+  timestamps; repeated values may be fresh, repeated sequences may not.
+- Two-second drained idle, INT high before GPIO wake recovery, successful
+  re-enable and fresh post-idle reports.
+- All seven control requests complete with the GPIO wake handshake, and
+  cleanup completes. Record commanded/read-back WAKE and observed INT levels
+  at the handshake boundaries, alongside control RX bytes and timestamps.
+
+Screen with one 10-second cycle. A promising profile must then pass three
+10-second reset/stream/idle cycles and an independent three-cycle, 60-second
+confirmation run on the same source revision and SPI profile. Any driver or
+profile change invalidates prior confirmation. A CS-only result is diagnostic;
+final qualification requires GPIO wake for the user's GPIO25 wiring.
+
+Write the qualified commit and complete `qualified_spi.yaml` to the session
+result. The initial profile is 50 kHz with two-byte header tolerance. Evidence
+may justify another supported baudrate/preamble, but final confirmation must
+use that exact recorded profile. Changing physical pins or lowering the
+measurement limits cannot make a campaign pass.
+
+## Choosing the next experiment
+
+Start by running the current startup correction (`af1bfc1`) in GPIO mode. The
+previous captures predate that correction and failed before sensor reporting.
+
+| Observed failure | Next useful action |
+|---|---|
+| GPIO wake timeout | Run CS-only on the same revision/profile once; compare control TX/RX and recorded pin levels. |
+| CS-only passes, GPIO fails | Investigate PS0/INT wake timing against the SPI references; request board-pad/continuity evidence if software observations cannot distinguish wiring. |
+| Both modes lack product replies | Inspect boot order, full-duplex RX and outgoing control framing; choose one source-supported sequencing/framing test. Pi readback cannot prove MOSI reaches the board. |
+| Invalid header | Use captured header bytes to test the specific preamble/framing hypothesis; change one transport parameter at a time. |
+| Product succeeds, feature acknowledgement fails | Check FD/FC payload lengths, intervals and full-duplex packet handling; reproduce the defect locally before patching. |
+| Feature acknowledgements succeed, fusion remains invalid | Separate missing reports from zero accuracy or invalid norms; report required physical movement/calibration rather than accepting normalized bad data. |
+| Slow reports, repeated sequences or stale resume | Check packet draining, sequence wrap and receipt timestamps; test a bandwidth/timing change only when captures support it. |
+| Cleanup or ownership failure | Resolve resource ownership/cleanup before another hardware job. |
+| All screening gates pass | Run independent confirmation with unchanged revision/profile. |
+
+Use a structured coding-agent decision containing action, evidence locations,
+hypothesis, expected outcome, falsification condition, next recipe and source
+reference. Allow only `run_test`, `patch_driver` or `needs_hardware_action`.
+Validate recipe arguments against a finite set of supported modes, preambles,
+baudrates and bounded durations; construct SSH commands from validated values.
+
+For a patch, permit the BNO085 driver and its focused tests. Probe changes may
+add diagnostics but must preserve the frozen acceptance contract. Freeze the
+supervisor, analyzer, acceptance file and physical wiring. Validate the diff,
+rerun relevant tests and require one new local commit before uploading it.
+Use the existing Mac coding-agent invocation/structured-output pattern.
+
+Identical failed revision/profile recipes are not retried without a new
+observation or a stated reproducibility check. A proposed initial budget is
+20 hardware attempts and two hours, with a per-agent timeout. Exhaustion records
+`budget_exhausted`, never `passed`. A physical dependency records
+`needs_hardware_action` with an exact measurement or wiring check and retains
+all state for resume.
+
+## Minimal implementation and verification
+
+Proposed files:
+
+- `wr2/agents/bno085_test_loop.py`: Mac commands `run`, `status`, `resume`,
+  `stop`; SSH/SCP lifecycle, durable state, decision validation and internal
+  bounded Pi job execution.
+- `wr2/tools/analyze_bno085.py`: pure local artifact validation, measured
+  acceptance and failure classification.
+- A small structured decision schema beside the supervisor; extend the
+  existing probe only for missing observations and shared resource ownership.
+- Focused runner/analyzer tests using captured artifacts and fake SSH/jobs.
+
+Implementation order and verification:
+
+1. Build the analyzer first. Verify both recorded 15:05 captures fail startup
+   with untested streams; reject mismatched hashes and false passes.
+2. Add one Mac-to-Pi run and artifact return. Verify an exact committed revision
+   executes and exit 1 still returns a complete failure bundle.
+3. Add bounded jobs and ownership. Verify overlapping jobs are refused,
+   interruption cleans up, and lost SSH/partial transfers never duplicate a job.
+4. Add the deterministic GPIO/CS-only comparison and confirmation stages.
+   Verify CS-only cannot finish GPIO qualification or reuse old confirmation.
+5. Add one structured coding-agent repair per iteration. Verify allowlist,
+   frozen gates, meaningful tests, commit identity and failed-patch rejection.
+6. Exercise the complete loop on `wrdev.local`; verify screening and independent
+   confirmation artifacts before reporting that the driver works on the Pi.
+
+The proposed Mac interface is
+`uv run python -m wr2.agents.bno085_test_loop run --host wrdev.local`, with
+`status`, `resume` and `stop` selecting the saved session. This command becomes
+available only after implementation.
+
+SSH outcome semantics follow the
+[OpenSSH manual](https://man.openbsd.org/ssh.1#EXIT_STATUS). Detailed current
+probe behavior and wiring are in [the board-test guide](../hardware/bno085_board_test.md).
