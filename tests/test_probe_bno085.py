@@ -260,7 +260,7 @@ def test_report_interval_requires_new_matching_acknowledgement(monkeypatch):
         sensor.set_report_interval(2, 0)
 
 
-def test_cli_fixed_default_preserves_hardware_config(tmp_path, monkeypatch):
+def test_cli_explicit_fixed_mode_preserves_hardware_config(tmp_path, monkeypatch):
     import yaml
     path = tmp_path / "motors.yml"
     path.write_text(yaml.safe_dump(dict(spi=config(25), motors={"untested": {"id": None}})))
@@ -270,6 +270,133 @@ def test_cli_fixed_default_preserves_hardware_config(tmp_path, monkeypatch):
         received.append(config)
         return dict(passed=True, interrupted=False)
     monkeypatch.setattr(probe_bno085, "probe", probe)
-    assert probe_bno085.main(["--config", str(path), "--output", str(tmp_path / "out")]) == 0
+    assert probe_bno085.main(["--config", str(path), "--wake-mode", "fixed",
+                             "--output", str(tmp_path / "out")]) == 0
     assert received[0]["wake_pin"] is None
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("use_config", [False, True])
+def test_cli_default_uses_the_supplied_gpio25_wiring(tmp_path, monkeypatch, use_config):
+    received = []
+    def probe(config, output, **kwargs):
+        received.append(config)
+        return dict(passed=True, interrupted=False)
+    monkeypatch.setattr(probe_bno085, "probe", probe)
+    args = ["--output", str(tmp_path / "out")]
+    if use_config:
+        import yaml
+        path = tmp_path / "motors.yml"
+        path.write_text(yaml.safe_dump(dict(spi=config(25))))
+        args += ["--config", str(path)]
+    assert probe_bno085.main(args) == 0
+    assert received == [config(25)]
+
+
+def test_gpio25_send_pulses_wake_and_observes_gpio17_ack(monkeypatch):
+    events = []
+    sensor = probe_bno085.ProbeSensor(config(25), events.append)
+    pins = {25: 1}
+    def output(pin, value):
+        pins[pin] = value
+    def read(pin):
+        assert pin == 17
+        return pins[25]  # The simulated board asserts INT when WAKE goes low.
+    sensor.gpio = SimpleNamespace(HIGH=1, LOW=0,
+                                  output=Mock(side_effect=output), input=Mock(side_effect=read))
+    sensor.spi = SimpleNamespace(xfer2=Mock(side_effect=lambda data: [0] * len(data)))
+    monkeypatch.setattr("wr2.sensing.bno085.time.sleep", lambda duration: None)
+    sensor.send(2, b"\xf9\0")
+    assert [call.args for call in sensor.gpio.output.call_args_list] == [
+        (25, 0), (8, 0), (25, 1), (8, 1), (25, 1),
+    ]
+    sensor.gpio.input.assert_called_once_with(17)
+    assert sensor.wake_acknowledgements == 1
+    assert events[-1]["wake_acknowledged"] is True
+
+
+def test_gpio25_is_high_before_reset_is_released(monkeypatch):
+    events = []
+    gpio = SimpleNamespace(BCM=11, IN=0, OUT=1, HIGH=1, LOW=0, PUD_UP=22,
+                           setmode=Mock(), cleanup=Mock(),
+                           setup=lambda pin, mode, **kw: events.append(("setup", pin, kw.get("initial"))),
+                           output=lambda pin, value: events.append(("output", pin, value)))
+    rpi = ModuleType("RPi")
+    rpi.GPIO = gpio
+    monkeypatch.setitem(sys.modules, "RPi", rpi)
+    monkeypatch.setitem(sys.modules, "RPi.GPIO", gpio)
+    spi = SimpleNamespace(open=Mock(), close=Mock())
+    monkeypatch.setitem(sys.modules, "spidev", SimpleNamespace(SpiDev=lambda: spi))
+    sensor = SpiSensor(config(25))
+    clock = Clock()
+    monkeypatch.setattr("wr2.sensing.bno085.time.monotonic", clock)
+    monkeypatch.setattr("wr2.sensing.bno085.time.sleep", clock.sleep)
+    monkeypatch.setattr(sensor, "poll", lambda: None)
+    def send(channel, payload):
+        if payload[0] == 0xF9:
+            sensor.handle_packet(2, 0, struct.pack("<BBBBIIH", 0xF8, 1, 2, 3, 123, 456, 7), clock())
+        else:
+            response = bytearray(payload)
+            response[0] = 0xFC
+            sensor.handle_packet(2, 0, response, clock())
+    monkeypatch.setattr(sensor, "send", send)
+    sensor.open()
+    sensor.close()
+    assert events.index(("setup", 25, 1)) < events.index(("setup", 27, 1))
+    assert events.index(("setup", 25, 1)) < events.index(("output", 27, 1))
+    assert set(gpio.cleanup.call_args.args[0]) == {8, 17, 27, 25}
+    assert spi.mode == 3 and spi.no_cs is True and spi.max_speed_hz == 50000
+
+
+def test_gpio_probe_cannot_verify_wake_with_int_stuck_low(tmp_path):
+    clock = Clock()
+    def factory(config, emit):
+        sensor = Sensor(config, emit, clock)
+        sensor.ready = lambda: True
+        return sensor
+    result = probe_bno085.probe(config(25), tmp_path / "capture", duration_s=.3,
+                               cycles=1, sensor_factory=factory,
+                               clock=clock, sleep_fn=clock.sleep)
+    assert not result["passed"]
+    assert result["cycles"][0]["idle_int_low"] is True
+    assert "INT remains LOW" in " ".join(result["cycles"][0]["errors"])
+
+
+def test_gpio_mapping_runs_complete_startup_stream_and_idle_probe(tmp_path):
+    clock = Clock()
+    class GpioSensor(Sensor):
+        def __init__(self, config, emit):
+            super().__init__(config, emit, clock)
+            self.levels = {25: 1}
+            self.gpio = SimpleNamespace(HIGH=1, LOW=0,
+                output=lambda pin, value: self.levels.update({pin: value}),
+                input=lambda pin: self.levels[25])
+            self.spi = SimpleNamespace(xfer2=lambda values: [0] * len(values))
+
+        def ready(self):
+            return self.gpio.input(17) == 0
+
+        def open(self):
+            self.send(2, b"\xf9\0")
+            super().open()
+            for kind in REPORTS:
+                self.set_report_interval(kind, 20000)
+
+        def set_report_interval(self, kind, interval_us):
+            payload = bytearray(17)
+            payload[:2] = bytes([0xFD, kind])
+            struct.pack_into("<I", payload, 5, interval_us)
+            self.send(2, payload)
+            super().set_report_interval(kind, interval_us)
+
+    REPORTS = (2, 8)
+    result = probe_bno085.probe(config(25), tmp_path / "capture", duration_s=.3,
+                               cycles=1, sensor_factory=GpioSensor,
+                               clock=clock, sleep_fn=clock.sleep)
+    assert result["passed"]
+    cycle = result["cycles"][0]
+    assert cycle["wake_acknowledgements"] == 7
+    assert cycle["idle_int_low"] is False and cycle["idle_resume_passed"]
+    assert cycle["closed"]
+    records = [json.loads(x) for x in (tmp_path / "capture/packets.jsonl").read_text().splitlines()]
+    assert sum(x.get("wake_acknowledged", False) for x in records) == 7

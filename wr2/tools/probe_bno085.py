@@ -1,6 +1,6 @@
 """Test a GY-BNO08X/Taobao SPI board through the production BNO085 driver.
 
-Default wiring fixes PS0/PS1 high; GPIO25 is not touched. References:
+Default wiring connects PS0/WAKE to GPIO25 and fixes PS1 high. References:
 WildRobot runtime/docs/bno08x_rpi_install_and_test.md and BNO08x datasheet
 https://cdn.sparkfun.com/assets/1/3/4/5/9/BNO080_Datasheet_v1.3.pdf, sections 1.3.4/6.5.3.
 """
@@ -34,6 +34,15 @@ class ProbeSensor(SpiSensor):
         self.capture_start = None
         self.packets = Counter()
         self.reports = {report: [] for report in REPORTS}
+        self.wake_acknowledgements = 0
+
+    def send(self, channel, payload):
+        self.emit(dict(event="control_request", channel=channel, payload_hex=payload.hex(),
+                       wake_pin=self.config.get("wake_pin")))
+        super().send(channel, payload)
+        wake = self.config.get("wake_pin") is not None
+        self.wake_acknowledgements += int(wake)
+        self.emit(dict(event="control_sent", channel=channel, wake_acknowledged=wake))
 
     def handle_packet(self, channel, sequence, payload, received_s):
         self.packets[channel] += 1
@@ -145,6 +154,8 @@ def probe(config, output, *, duration_s=10., cycles=3, max_gap_s=.1,
                     sensor.poll()
                     sleep_fn(.001)
                 result["idle_int_low"] = sensor.ready()
+                if config.get("wake_pin") is not None and result["idle_int_low"]:
+                    raise RuntimeError("INT remains LOW after draining idle reports; GPIO wake cannot be verified")
                 resumed = clock()
                 for report in REPORTS:
                     sensor.set_report_interval(report, round(1_000_000 / config["sampling_hz"]))
@@ -181,6 +192,7 @@ def probe(config, output, *, duration_s=10., cycles=3, max_gap_s=.1,
                           reports_seen=sorted(sensor.readings),
                           packets_by_channel={str(k): v for k, v in sensor.packets.items()},
                           invalid_runtime_updates=invalid,
+                          wake_acknowledgements=sensor.wake_acknowledgements,
                           reports={name: report_metrics(sensor.reports[report], start, end)
                                    for report, name in REPORTS.items()})
             for name, metrics in result["reports"].items():
@@ -195,6 +207,9 @@ def probe(config, output, *, duration_s=10., cycles=3, max_gap_s=.1,
                     result["errors"].append("Raw quaternion norm outside 0.9–1.1")
             if invalid:
                 result["errors"].append("Production driver returned invalid runtime samples")
+            if (config.get("wake_pin") is not None
+                    and sensor.wake_acknowledgements < 1 + 3 * len(REPORTS)):
+                result["errors"].append("Not all startup/idle control requests completed with GPIO wake")
             result["passed"] = not result["errors"]
             summary["cycles"].append(result)
             emit(dict(event="cycle_summary", **result))
@@ -209,7 +224,7 @@ def probe(config, output, *, duration_s=10., cycles=3, max_gap_s=.1,
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="Read only the spi block of motors.yml")
-    parser.add_argument("--wake-mode", choices=["fixed", "gpio"], default="fixed",
+    parser.add_argument("--wake-mode", choices=["fixed", "gpio"], default="gpio",
                         help="fixed: PS0 tied high, no wake GPIO; gpio: PS0 must be GPIO-controlled")
     parser.add_argument("--baudrate", type=int)
     parser.add_argument("--read-skip-bytes", type=int, choices=[0, 1, 2])

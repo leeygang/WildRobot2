@@ -80,7 +80,8 @@ class SpiSensor:
         c = self.config
         GPIO.setmode(GPIO.BCM)
         GPIO.setup(c["int_pin"], GPIO.IN, pull_up_down=GPIO.PUD_UP)
-        for pin in (c["cs_pin"], c["reset_pin"], c.get("wake_pin")):
+        # Establish the SPI-select/WAKE level before releasing sensor reset.
+        for pin in (c["cs_pin"], c.get("wake_pin"), c["reset_pin"]):
             if pin is not None:
                 GPIO.setup(pin, GPIO.OUT, initial=GPIO.HIGH)
         self.spi = spidev.SpiDev()

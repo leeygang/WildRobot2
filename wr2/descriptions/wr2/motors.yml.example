@@ -51,9 +51,9 @@ spi:
   cs_pin: 8
   int_pin: 17
   reset_pin: 27
-  # Taobao/GY-BNO08X board: PS0/PS1 tied to 3.3V; leave GPIO25 untouched.
-  # Use 25 only when PS0/WAKE is connected to GPIO25 instead of a direct 3.3V tie.
-  wake_pin: null
+  # Current Taobao/GY-BNO08X wiring: PS0/WAKE -> GPIO25; PS1 -> 3.3V.
+  # Set null only for the alternative wiring with PS0 fixed directly to 3.3V.
+  wake_pin: 25
   baudrate: 50000
   read_skip_bytes: 2
   sampling_hz: 50
