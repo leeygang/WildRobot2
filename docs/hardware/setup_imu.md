@@ -12,7 +12,10 @@ The script reads SPI pins, speed and report rate from
 `wr2/descriptions/wr2/motors.yml`. Use `--config PATH` for a different hardware
 file. Motor IDs and zero units can still be unmeasured during IMU setup.
 
-The existing pins are CS GPIO8, INT GPIO17, RESET GPIO27 and WAKE GPIO25, with
+First run the [board/driver probe](bno085_board_test.md). For the existing
+fixed PS0/PS1-to-3.3V wiring, set `spi.wake_pin: null` in the hardware file.
+GPIO25 is used only with a physically GPIO-controlled PS0/WAKE connection.
+The pins are CS GPIO8, INT GPIO17 and RESET GPIO27, with
 50 kHz SPI and 50 Hz sensor reports. The tool uses the same SPI driver and
 background reader as the runtime, with raw sensor-frame values during capture.
 

@@ -12,7 +12,8 @@ see [runtime setup, export and validation](docs/design/runtime.md).
 Use [servo setup](docs/hardware/servo_setup.md) to discover a USB board, program
 isolated servo IDs, and move or calibrate selected HTD-45H servos.
 Use [IMU setup](docs/hardware/setup_imu.md) to measure BNO085 robot axes over SPI
-and save the physical mounting map for the runtime.
+and save the physical mounting map after the
+[Taobao board/driver test](docs/hardware/bno085_board_test.md) passes.
 
 ## Architecture
 

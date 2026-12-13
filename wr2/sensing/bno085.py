@@ -17,10 +17,12 @@ from wr2.sensing.imu import canonicalize_sensor_sample
 
 
 def validate_spi_config(config):
-    pins = [config[name] for name in ("cs_pin", "int_pin", "reset_pin", "wake_pin")]
+    pins = [config[name] for name in ("cs_pin", "int_pin", "reset_pin")]
+    if config.get("wake_pin") is not None:
+        pins.append(config["wake_pin"])
     if (
         config["cs_pin"] not in (7, 8)
-        or len(set(pins)) != 4
+        or len(set(pins)) != len(pins)
         or any(type(pin) is not int or not 0 <= pin <= 27 for pin in pins)
     ):
         raise ValueError("Invalid SPI BCM pin assignment")
@@ -50,6 +52,7 @@ class ImuReading:
 def packet_prefix(raw, skip_bytes):
     for offset in range(min(skip_bytes, len(raw) - 4) + 1):
         length, channel, sequence = struct.unpack_from("<HBB", raw, offset)
+        length &= 0x7FFF
         if 4 <= length <= 512 and channel < 6:
             payload = raw[offset + 4 : offset + length]
             return channel, sequence, payload, length - 4 - len(payload)
@@ -63,9 +66,11 @@ class SpiSensor:
         self.sequence = [0] * 6
         self.pending = deque()
         self.features = set()
+        self.feature_intervals = {}
         self.readings = {}
         self.report_sequence = {}
         self.product_ready = False
+        self.product_info = None
 
     def open(self):
         import RPi.GPIO as GPIO
@@ -75,8 +80,9 @@ class SpiSensor:
         c = self.config
         GPIO.setmode(GPIO.BCM)
         GPIO.setup(c["int_pin"], GPIO.IN, pull_up_down=GPIO.PUD_UP)
-        for pin in (c["cs_pin"], c["reset_pin"], c["wake_pin"]):
-            GPIO.setup(pin, GPIO.OUT, initial=GPIO.HIGH)
+        for pin in (c["cs_pin"], c["reset_pin"], c.get("wake_pin")):
+            if pin is not None:
+                GPIO.setup(pin, GPIO.OUT, initial=GPIO.HIGH)
         self.spi = spidev.SpiDev()
         self.spi.open(0, 0 if c["cs_pin"] == 8 else 1)
         self.spi.max_speed_hz = c["baudrate"]
@@ -91,11 +97,18 @@ class SpiSensor:
         self.send(2, bytes([0xF9, 0]))
         self.wait_for(lambda: self.product_ready, "product ID")
         for report in (0x08, 0x02):
-            payload = bytearray(17)
-            payload[0:2] = bytes([0xFD, report])
-            struct.pack_into("<I", payload, 5, round(1_000_000 / c["sampling_hz"]))
-            self.send(2, payload)
-            self.wait_for(lambda: report in self.features, f"sensor feature {report}")
+            self.set_report_interval(report, round(1_000_000 / c["sampling_hz"]))
+
+    def set_report_interval(self, report, interval_us):
+        """Configure a received feature interval; zero disables that report."""
+        payload = bytearray(17)
+        payload[0:2] = bytes([0xFD, report])
+        struct.pack_into("<I", payload, 5, interval_us)
+        self.features.discard(report)
+        self.feature_intervals.pop(report, None)
+        self.send(2, payload)
+        self.wait_for(lambda: self.feature_intervals.get(report) == interval_us,
+                      f"sensor feature {report} interval {interval_us}us")
 
     def wait_for(self, ready, label):
         deadline = time.monotonic() + 2.0
@@ -107,7 +120,9 @@ class SpiSensor:
         raise RuntimeError(f"BNO085 timed out enabling {label}")
 
     def pin(self, name, value):
-        self.gpio.output(self.config[name], self.gpio.HIGH if value else self.gpio.LOW)
+        pin = self.config.get(name)
+        if pin is not None:
+            self.gpio.output(pin, self.gpio.HIGH if value else self.gpio.LOW)
 
     def ready(self):
         return self.gpio.input(self.config["int_pin"]) == self.gpio.LOW
@@ -130,14 +145,17 @@ class SpiSensor:
             struct.pack("<HBB", len(payload) + 4, channel, self.sequence[channel])
             + payload
         )
-        self.pin("wake_pin", False)
-        time.sleep(0.002)
-        deadline = time.monotonic() + 0.5
-        while not self.ready():
-            if time.monotonic() > deadline:
-                self.pin("wake_pin", True)
-                raise RuntimeError("BNO085 did not acknowledge SPI wake")
-            time.sleep(0.0005)
+        # Fixed-high PS0 uses CS requests as in the original Adafruit/WR path;
+        # product/feature response packets establish successful control traffic.
+        if self.config.get("wake_pin") is not None:
+            self.pin("wake_pin", False)
+            time.sleep(0.002)
+            deadline = time.monotonic() + 0.5
+            while not self.ready():
+                if time.monotonic() > deadline:
+                    self.pin("wake_pin", True)
+                    raise RuntimeError("BNO085 did not acknowledge SPI wake")
+                time.sleep(0.0005)
         self.pin("cs_pin", False)
         try:
             raw = bytes(self.spi.xfer2(list(tx[:4])))
@@ -164,9 +182,19 @@ class SpiSensor:
             return
         if channel == 2:
             if payload[0] == 0xF8:
+                if len(payload) < 14:
+                    raise ValueError("Truncated BNO085 product ID response")
+                self.product_info = dict(
+                    reset_cause=payload[1], software_major=payload[2],
+                    software_minor=payload[3],
+                    software_part=struct.unpack_from("<I", payload, 4)[0],
+                    software_build=struct.unpack_from("<I", payload, 8)[0],
+                    software_patch=struct.unpack_from("<H", payload, 12)[0],
+                )
                 self.product_ready = True
             elif payload[0] == 0xFC and len(payload) >= 17:
                 self.features.add(payload[1])
+                self.feature_intervals[payload[1]] = struct.unpack_from("<I", payload, 5)[0]
             return
         if channel not in (3, 4):
             return
@@ -213,7 +241,9 @@ class SpiSensor:
             return None
         quat, quat_time, quat_accuracy = self.readings[8]
         gyro, gyro_time, _ = self.readings[2]
-        if quat_accuracy == 0:
+        norm = float(np.linalg.norm(quat))
+        if (quat_accuracy == 0 or not np.isfinite(norm) or abs(norm - 1) > .1
+                or not np.isfinite(gyro).all()):
             return None
         canonical = canonicalize_sensor_sample(
             sensor_to_world_quat_wxyz=quat[[3, 0, 1, 2]],
@@ -235,6 +265,7 @@ class SpiSensor:
                 [
                     self.config[name]
                     for name in ("cs_pin", "int_pin", "reset_pin", "wake_pin")
+                    if self.config.get(name) is not None
                 ]
             )
 

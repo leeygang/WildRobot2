@@ -109,8 +109,11 @@ actual intervals between successful replies. The command duration is 20 ms,
 matching WR2's low-load qualification protocol. Command submission, completion
 and queue latency are recorded separately.
 
-The SPI worker retains WildRobot's mode-3, manual-CS, wake-pin and two-byte
-header handling. Game rotation vectors and gyro have separate receive timestamps.
+The SPI worker retains WildRobot's mode-3, manual-CS and two-byte header handling.
+Use `spi.wake_pin: null` for the existing fixed PS0/PS1-to-3.3V wiring; GPIO25
+wake is optional and requires PS0 connected to that GPIO. Run the
+[board/driver probe](../hardware/bno085_board_test.md) before axis setup or trials.
+Game rotation vectors and gyro have separate receive timestamps.
 Stationary reports remain fresh; repeated report sequences do not renew ages.
 The adapter converts xyzw sensor quaternions to canonical wxyz and applies the
 physical mount transform, using the model mount when no measured axis map is
