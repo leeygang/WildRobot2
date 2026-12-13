@@ -40,7 +40,7 @@ class ProbeSensor(SpiSensor):
         self.emit(dict(event="control_request", channel=channel, payload_hex=payload.hex(),
                        wake_pin=self.config.get("wake_pin")))
         super().send(channel, payload)
-        wake = self.config.get("wake_pin") is not None
+        wake = self.config.get("wake_pin") is not None and self.config.get("wake_on_send", True)
         self.wake_acknowledgements += int(wake)
         self.emit(dict(event="control_sent", channel=channel, wake_acknowledged=wake))
 
@@ -88,6 +88,7 @@ def probe(config, output, *, duration_s=10., cycles=3, max_gap_s=.1,
           min_rate_fraction=.8, idle_s=2., sensor_factory=ProbeSensor,
           clock=time.monotonic, sleep_fn=time.sleep):
     validate_spi_config(config)
+    wake_required = config.get("wake_pin") is not None and config.get("wake_on_send", True)
     if (not np.isfinite([duration_s, max_gap_s, min_rate_fraction, idle_s]).all()
             or duration_s <= 0 or max_gap_s <= 0 or not 0 < min_rate_fraction <= 1
             or idle_s <= 0
@@ -96,6 +97,7 @@ def probe(config, output, *, duration_s=10., cycles=3, max_gap_s=.1,
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     summary = dict(schema_version=1, spi=config, requested_cycles=cycles,
+                   wake_handshake_required=wake_required,
                    duration_per_cycle_s=duration_s, max_host_gap_s=max_gap_s,
                    min_rate_fraction=min_rate_fraction,
                    idle_s=idle_s,
@@ -109,7 +111,7 @@ def probe(config, output, *, duration_s=10., cycles=3, max_gap_s=.1,
 
             sensor = sensor_factory(config, emit)
             result = dict(cycle=index + 1, passed=False, protocol_ok=False,
-                          errors=[], stage="startup")
+                          stream_tested=False, errors=[], stage="startup")
             start, end = clock(), None
             invalid = 0
             try:
@@ -127,6 +129,7 @@ def probe(config, output, *, duration_s=10., cycles=3, max_gap_s=.1,
                     sensor.poll()
                     sleep_fn(.001)
                 result["stage"] = "stream"
+                result["stream_tested"] = True
                 start = sensor.capture_start = clock()
                 previous = None
                 while clock() - start < duration_s:
@@ -154,7 +157,7 @@ def probe(config, output, *, duration_s=10., cycles=3, max_gap_s=.1,
                     sensor.poll()
                     sleep_fn(.001)
                 result["idle_int_low"] = sensor.ready()
-                if config.get("wake_pin") is not None and result["idle_int_low"]:
+                if wake_required and result["idle_int_low"]:
                     raise RuntimeError("INT remains LOW after draining idle reports; GPIO wake cannot be verified")
                 resumed = clock()
                 for report in REPORTS:
@@ -193,9 +196,14 @@ def probe(config, output, *, duration_s=10., cycles=3, max_gap_s=.1,
                           packets_by_channel={str(k): v for k, v in sensor.packets.items()},
                           invalid_runtime_updates=invalid,
                           wake_acknowledgements=sensor.wake_acknowledgements,
-                          reports={name: report_metrics(sensor.reports[report], start, end)
+                          reports={name: (dict(tested=True, **report_metrics(sensor.reports[report], start, end))
+                                          if result["stream_tested"] else
+                                          dict(tested=False, count=0, rate_hz=None,
+                                               max_host_gap_s=None, last_host_age_s=None))
                                    for report, name in REPORTS.items()})
             for name, metrics in result["reports"].items():
+                if not metrics["tested"]:
+                    continue
                 if metrics["count"] < 2 or metrics["rate_hz"] < min_rate_fraction * config["sampling_hz"]:
                     result["errors"].append(f"{name}: too few/slow unique reports")
                 if metrics["max_host_gap_s"] > max_gap_s:
@@ -207,7 +215,7 @@ def probe(config, output, *, duration_s=10., cycles=3, max_gap_s=.1,
                     result["errors"].append("Raw quaternion norm outside 0.9–1.1")
             if invalid:
                 result["errors"].append("Production driver returned invalid runtime samples")
-            if (config.get("wake_pin") is not None
+            if (not result["errors"] and wake_required
                     and sensor.wake_acknowledgements < 1 + 3 * len(REPORTS)):
                 result["errors"].append("Not all startup/idle control requests completed with GPIO wake")
             result["passed"] = not result["errors"]
@@ -224,8 +232,8 @@ def probe(config, output, *, duration_s=10., cycles=3, max_gap_s=.1,
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="Read only the spi block of motors.yml")
-    parser.add_argument("--wake-mode", choices=["fixed", "gpio"], default="gpio",
-                        help="fixed: PS0 tied high, no wake GPIO; gpio: PS0 must be GPIO-controlled")
+    parser.add_argument("--wake-mode", choices=["fixed", "gpio", "cs-only"], default="gpio",
+                        help="gpio: pulse PS0 and require INT; cs-only: hold PS0 GPIO high and send via CS; fixed: PS0 tied to 3.3V")
     parser.add_argument("--baudrate", type=int)
     parser.add_argument("--read-skip-bytes", type=int, choices=[0, 1, 2])
     parser.add_argument("--duration", type=float, default=10.)
@@ -244,6 +252,9 @@ def main(argv=None):
         config["wake_pin"] = None
     elif config.get("wake_pin") is None:
         raise ValueError("GPIO wake mode requires a configured wake_pin")
+    config.pop("wake_on_send", None)
+    if args.wake_mode == "cs-only":
+        config["wake_on_send"] = False
     for name in ("baudrate", "read_skip_bytes"):
         if getattr(args, name) is not None:
             config[name] = getattr(args, name)

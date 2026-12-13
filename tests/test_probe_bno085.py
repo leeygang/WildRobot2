@@ -57,6 +57,35 @@ def test_header_continuation_flag_uses_payload_length():
     assert packet_prefix(b"\0\0" + header + b"abcd", 2) == (3, 255, b"abcd", 0)
 
 
+def test_captured_552_byte_startup_header_is_not_rejected():
+    # Actual first-cycle failure in bno085_20261213_113350_808532.
+    assert packet_prefix(bytes.fromhex("280200000002"), 2) == (0, 0, b"\0\2", 546)
+
+
+@pytest.mark.parametrize("size", [16, 256, 512, 1024, 4096, 32767])
+@pytest.mark.parametrize("preamble", [0, 2])
+def test_large_lengths_do_not_shift_the_configured_two_byte_header(size, preamble):
+    header = struct.pack("<HBB", size, 3, 7)
+    assert packet_prefix(bytes(preamble) + header, 2) == (3, 7, b"", size - 4)
+
+
+def test_one_byte_preamble_is_used_when_explicitly_configured():
+    assert packet_prefix(b"\0" + struct.pack("<HBB", 16, 3, 7), 1) == (3, 7, b"", 12)
+
+
+def test_large_packet_reads_keep_cs_asserted_and_bound_spi_chunks():
+    sensor = SpiSensor(config())
+    sensor.gpio = SimpleNamespace(HIGH=1, LOW=0, output=Mock())
+    payload = bytes(5000)
+    sensor.spi = SimpleNamespace(xfer2=Mock(side_effect=[
+        list(struct.pack("<HBB", len(payload) + 4, 0, 0) + payload[:2]),
+        list(payload[2:4098]), list(payload[4098:]),
+    ]))
+    assert sensor.read_packet() == (0, 0, payload)
+    assert [len(call.args[0]) for call in sensor.spi.xfer2.call_args_list] == [6, 4096, 902]
+    assert [call.args for call in sensor.gpio.output.call_args_list] == [(8, 0), (8, 1)]
+
+
 @pytest.mark.parametrize("quat", [[0, 0, 0, 0], [0, 0, 0, 1.5], [0, 0, 0, np.nan]])
 def test_bad_raw_quaternion_is_not_normalized_into_valid_runtime_data(quat):
     sensor = SpiSensor(config())
@@ -191,9 +220,18 @@ def test_probe_failure_and_interrupt_preserve_logs_and_close(tmp_path, options):
     assert result["interrupted"] == options.get("interrupt", False)
 
 
+def test_startup_failure_does_not_invent_stream_measurements(tmp_path):
+    result, _ = run_capture(tmp_path, cycles=1, fail=True)
+    cycle = result["cycles"][0]
+    assert cycle["errors"] == ["RuntimeError: Product response missing"]
+    assert cycle["reports"]["gyro"]["tested"] is False
+    assert cycle["reports"]["gyro"]["rate_hz"] is None
+
+
 def test_gpio_wake_still_requires_acknowledgement(monkeypatch):
     sensor = SpiSensor(config(25))
-    sensor.gpio = SimpleNamespace(HIGH=1, LOW=0, output=Mock(), input=Mock(return_value=1))
+    sensor.gpio = SimpleNamespace(HIGH=1, LOW=0, output=Mock(),
+                                  input=Mock(side_effect=lambda pin: 0 if pin == 25 else 1))
     sensor.spi = SimpleNamespace(xfer2=Mock())
     times = iter(np.arange(0, 1, .1))
     monkeypatch.setattr("wr2.sensing.bno085.time.monotonic", lambda: next(times))
@@ -300,7 +338,7 @@ def test_gpio25_send_pulses_wake_and_observes_gpio17_ack(monkeypatch):
     def output(pin, value):
         pins[pin] = value
     def read(pin):
-        assert pin == 17
+        assert pin in (17, 25)
         return pins[25]  # The simulated board asserts INT when WAKE goes low.
     sensor.gpio = SimpleNamespace(HIGH=1, LOW=0,
                                   output=Mock(side_effect=output), input=Mock(side_effect=read))
@@ -310,9 +348,43 @@ def test_gpio25_send_pulses_wake_and_observes_gpio17_ack(monkeypatch):
     assert [call.args for call in sensor.gpio.output.call_args_list] == [
         (25, 0), (8, 0), (25, 1), (8, 1), (25, 1),
     ]
-    sensor.gpio.input.assert_called_once_with(17)
+    assert [call.args[0] for call in sensor.gpio.input.call_args_list] == [25, 17]
     assert sensor.wake_acknowledgements == 1
     assert events[-1]["wake_acknowledged"] is True
+
+
+def test_cs_only_comparison_keeps_gpio25_high_without_faking_wake():
+    c = dict(config(25), wake_on_send=False)
+    events = []
+    sensor = probe_bno085.ProbeSensor(c, events.append)
+    sensor.gpio = SimpleNamespace(HIGH=1, LOW=0, output=Mock(), input=Mock())
+    sensor.spi = SimpleNamespace(xfer2=Mock(side_effect=lambda values: [0] * len(values)))
+    sensor.send(2, b"\xf9\0")
+    sensor.gpio.input.assert_not_called()
+    assert (25, 0) not in [call.args for call in sensor.gpio.output.call_args_list]
+    assert sensor.wake_acknowledgements == 0
+    assert events[-1]["wake_acknowledged"] is False
+
+
+def test_wake_pin_high_readback_stops_before_spi_and_releases_pin(monkeypatch):
+    sensor = SpiSensor(config(25))
+    sensor.gpio = SimpleNamespace(HIGH=1, LOW=0, output=Mock(), input=Mock(return_value=1))
+    sensor.spi = SimpleNamespace(xfer2=Mock())
+    monkeypatch.setattr("wr2.sensing.bno085.time.sleep", lambda duration: None)
+    with pytest.raises(RuntimeError, match="could not pull LOW"):
+        sensor.send(2, b"\xf9\0")
+    assert sensor.gpio.output.call_args.args == (25, 1)
+    sensor.spi.xfer2.assert_not_called()
+
+
+def test_cli_cs_only_keeps_configured_ps0_gpio_but_disables_wake(tmp_path, monkeypatch):
+    received = []
+    def probe(config, output, **kwargs):
+        received.append(config)
+        return dict(passed=True, interrupted=False)
+    monkeypatch.setattr(probe_bno085, "probe", probe)
+    assert probe_bno085.main(["--wake-mode", "cs-only", "--output", str(tmp_path / "out")]) == 0
+    assert received == [dict(config(25), wake_on_send=False)]
 
 
 def test_gpio25_is_high_before_reset_is_released(monkeypatch):

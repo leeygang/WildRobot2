@@ -27,14 +27,25 @@ The probe defaults to **GPIO wake**, matching this mapping. The driver sets
 GPIO25 high before releasing RESET to select SPI, then pulls it low for host
 requests and requires INT to assert low before sending. Real product/feature
 responses must follow the wake handshake.
-Default transport is SPI0 CE0, mode 3, **50 kHz**, with up to **two leading
-preamble bytes**, matching the WildRobot board profile.
+Default transport is SPI0 CE0, mode 3, **50 kHz**, with a configured **two-zero-byte
+preamble**, matching the WildRobot board profile. Unprefixed startup packets
+are accepted too; choose `--read-skip-bytes 1` only for a measured one-byte
+preamble, or 0 for no preamble. The parser does not scan arbitrary shifted
+headers, which could turn padding into a false large packet.
+The parser accepts the SHTP 15-bit length range, including startup packets
+larger than 512 bytes. Payload reads use at most 4096 bytes per SPI call while
+manual CS remains asserted.
 
 Use `--wake-mode gpio` explicitly for clarity. A GPIO output must not pull down
 against a direct 3.3V connection. Do not change wiring while powered.
 For the alternative fixed-PS0 WildRobot wiring, use `--wake-mode fixed` and
 `spi.wake_pin: null`; that mode leaves GPIO25 untouched and validates CS
 requests through their product/feature responses.
+
+For a comparison on the **same GPIO25 wiring**, use `--wake-mode cs-only`.
+It initializes/holds GPIO25 high to select SPI, sends requests through CS,
+and does not pulse PS0 low or claim a WAKE acknowledgement. This separates
+SPI control/replies from the GPIO-WAKE handshake without leaving PS0 floating.
 
 ## Run on Raspberry Pi 4
 
@@ -96,11 +107,48 @@ is created under `results/imu/`.
 `wake_acknowledgements` counts completed GPIO-wake requests; `control_request`
 and `control_sent` events show the corresponding outgoing packets and wake
 status. The three requested cycles must all pass.
+GPIO wake also checks that the commanded low level reads back low before
+waiting for INT. A failed readback restores the high level and aborts the send.
+`wake_handshake_required` distinguishes GPIO testing from the CS-only/fixed
+comparisons. A CS-only pass does not qualify the GPIO wake path.
 
 For a failure, inspect its stage and the preceding packet hex. All-FF or invalid
 headers usually indicate mode, MISO/MOSI, CS or power wiring issues. Product/
 feature timeouts distinguish startup/control problems from missing or stale
 streams. `protocol_ok` can be true while fusion/readiness or stream checks fail.
+If startup fails before capture begins, report measurements are marked
+`tested: false` with null rates/gaps; missing measurements are not extra
+stream-test failures.
+
+### Recorded startup failure — 2026-12-13
+
+`results/imu/bno085_20261213_113350_808532` failed all three cycles at startup.
+Its recorded driver hash matches the tested GPIO-wake version. Cycle 1 received
+header `28 02 00 00 00 02`: a structurally valid **552-byte, channel-0** header,
+previously rejected by the incorrect 512-byte cap. The payload was not read,
+so that capture cannot validate the complete packet. The cap is now corrected.
+
+Cycles 2/3 decoded a 272-byte SHTP advertisement, a control-channel startup
+packet and the executable/reset-complete packet. The receive side is operating;
+this does not yet validate MOSI or product/feature control replies. Both first
+product requests were blocked by the GPIO wake timeout **before SPI transmission**.
+No product reply, enabled reports, gyro/quaternion capture or idle recovery was
+verified. All three attempts released their owned resources.
+
+After updating the checkout, compare:
+
+```bash
+uv run --no-sync python -m wr2.tools.probe_bno085 \
+  --wake-mode gpio --duration 10 --cycles 3
+uv run --no-sync python -m wr2.tools.probe_bno085 \
+  --wake-mode cs-only --duration 10 --cycles 3
+```
+
+Both keep PS0 under GPIO25 control with the same pins. If only CS-only succeeds,
+the product/feature/stream path works while GPIO wake remains unqualified;
+inspect the PS0 wire/strap and INT handshake. The capture alone cannot establish
+whether that timeout is a wiring, board or handshake-behavior issue. Keep the
+original logs; do not interpret the absent stream measurements as gyro failure.
 
 Times measure **host monotonic receipt**, not independently calibrated sensor
 acquisition latency. Gyro means/SDs are descriptive unless the board stayed

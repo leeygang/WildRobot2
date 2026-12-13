@@ -16,6 +16,10 @@ import numpy as np
 from wr2.sensing.imu import canonicalize_sensor_sample
 
 
+MAX_SHTP_PACKET_LENGTH = 0x7FFF
+SPI_READ_CHUNK = 4096
+
+
 def validate_spi_config(config):
     pins = [config[name] for name in ("cs_pin", "int_pin", "reset_pin")]
     if config.get("wake_pin") is not None:
@@ -26,6 +30,8 @@ def validate_spi_config(config):
         or any(type(pin) is not int or not 0 <= pin <= 27 for pin in pins)
     ):
         raise ValueError("Invalid SPI BCM pin assignment")
+    if type(config.get("wake_on_send", True)) is not bool:
+        raise ValueError("wake_on_send must be a boolean")
     for name, label in (
         ("baudrate", "SPI baudrate"),
         ("sampling_hz", "IMU sampling_hz"),
@@ -50,10 +56,13 @@ class ImuReading:
 
 
 def packet_prefix(raw, skip_bytes):
-    for offset in range(min(skip_bytes, len(raw) - 4) + 1):
+    # Honor the configured zero preamble; do not mistake a shifted header for
+    # a large packet. This board also returns unprefixed startup packets.
+    offset = skip_bytes if skip_bytes and not any(raw[:skip_bytes]) else 0
+    if len(raw) >= offset + 4:
         length, channel, sequence = struct.unpack_from("<HBB", raw, offset)
         length &= 0x7FFF
-        if 4 <= length <= 512 and channel < 6:
+        if 4 <= length <= MAX_SHTP_PACKET_LENGTH and channel < 6:
             payload = raw[offset + 4 : offset + length]
             return channel, sequence, payload, length - 4 - len(payload)
     raise ValueError(f"Invalid BNO085 SHTP header: {raw.hex()}")
@@ -128,6 +137,15 @@ class SpiSensor:
     def ready(self):
         return self.gpio.input(self.config["int_pin"]) == self.gpio.LOW
 
+    def read_bytes(self, count):
+        """Read SHTP payloads within Linux spidev's default transfer size."""
+        data = bytearray()
+        while count:
+            size = min(count, SPI_READ_CHUNK)
+            data.extend(self.spi.xfer2([0] * size))
+            count -= size
+        return bytes(data)
+
     def read_packet(self):
         self.pin("cs_pin", False)
         try:
@@ -136,7 +154,7 @@ class SpiSensor:
                 raw, self.config["read_skip_bytes"]
             )
             if remaining:
-                payload += bytes(self.spi.xfer2([0] * remaining))
+                payload += self.read_bytes(remaining)
             return channel, sequence, payload
         finally:
             self.pin("cs_pin", True)
@@ -148,9 +166,12 @@ class SpiSensor:
         )
         # Fixed-high PS0 uses CS requests as in the original Adafruit/WR path;
         # product/feature response packets establish successful control traffic.
-        if self.config.get("wake_pin") is not None:
+        if self.config.get("wake_pin") is not None and self.config.get("wake_on_send", True):
             self.pin("wake_pin", False)
             time.sleep(0.002)
+            if self.gpio.input(self.config["wake_pin"]) != self.gpio.LOW:
+                self.pin("wake_pin", True)
+                raise RuntimeError("PS0/WAKE GPIO could not pull LOW; check the 3.3V strap and GPIO wiring")
             deadline = time.monotonic() + 0.5
             while not self.ready():
                 if time.monotonic() > deadline:
@@ -171,7 +192,7 @@ class SpiSensor:
                 if received is not None:
                     channel_rx, sequence_rx, body, remaining = received
                     if remaining:
-                        body += bytes(self.spi.xfer2([0] * remaining))
+                        body += self.read_bytes(remaining)
                     self.pending.append((channel_rx, sequence_rx, body))
         finally:
             self.pin("cs_pin", True)
