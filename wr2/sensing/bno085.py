@@ -7,7 +7,10 @@ Only received sensor reports advance freshness, including stationary reports.
 
 from collections import deque
 from dataclasses import dataclass
+import fcntl
+import os
 import struct
+import tempfile
 import threading
 import time
 
@@ -80,8 +83,29 @@ class SpiSensor:
         self.report_sequence = {}
         self.product_ready = False
         self.product_info = None
+        self.device_lock = None
+
+    def lock_device(self):
+        device = 0 if self.config["cs_pin"] == 8 else 1
+        handle = open(f"{tempfile.gettempdir()}/wr2-bno085-spi0-{device}.lock", "a+")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.seek(0)
+            owner = handle.read().strip()
+            handle.close()
+            raise RuntimeError(f"BNO085 SPI0 CE{device} is already in use: {owner}") from None
+        handle.seek(0)
+        handle.truncate()
+        handle.write(str(os.getpid()))
+        handle.flush()
+        self.device_lock = handle
+
+    def trace(self, event, **fields):
+        """The diagnostic subclass records observations without extra GPIO reads."""
 
     def open(self):
+        self.lock_device()
         import RPi.GPIO as GPIO
         import spidev
 
@@ -175,15 +199,19 @@ class SpiSensor:
         if self.config.get("wake_pin") is not None and self.config.get("wake_on_send", True):
             self.pin("wake_pin", False)
             time.sleep(0.002)
-            if self.gpio.input(self.config["wake_pin"]) != self.gpio.LOW:
+            wake_low = self.gpio.input(self.config["wake_pin"]) == self.gpio.LOW
+            self.trace("wake_check", wake_low=wake_low)
+            if not wake_low:
                 self.pin("wake_pin", True)
                 raise RuntimeError("PS0/WAKE GPIO could not pull LOW; check the 3.3V strap and GPIO wiring")
             deadline = time.monotonic() + 0.5
             while not self.ready():
                 if time.monotonic() > deadline:
+                    self.trace("wake_ack", int_low=False)
                     self.pin("wake_pin", True)
                     raise RuntimeError("BNO085 did not acknowledge SPI wake")
                 time.sleep(0.0005)
+            self.trace("wake_ack", int_low=True)
         self.pin("cs_pin", False)
         try:
             raw = bytes(self.spi.xfer2(list(tx[:4])))
@@ -287,16 +315,22 @@ class SpiSensor:
         )
 
     def close(self):
-        if self.spi is not None:
-            self.spi.close()
-        if self.gpio is not None:
-            self.gpio.cleanup(
-                [
-                    self.config[name]
-                    for name in ("cs_pin", "int_pin", "reset_pin", "wake_pin")
-                    if self.config.get(name) is not None
-                ]
-            )
+        try:
+            if self.spi is not None:
+                self.spi.close()
+        finally:
+            try:
+                if self.gpio is not None:
+                    self.gpio.cleanup([
+                        self.config[name]
+                        for name in ("cs_pin", "int_pin", "reset_pin", "wake_pin")
+                        if self.config.get(name) is not None
+                    ])
+            finally:
+                self.spi = self.gpio = None
+                if self.device_lock is not None:
+                    self.device_lock.close()
+                    self.device_lock = None
 
 
 class Bno085Worker:

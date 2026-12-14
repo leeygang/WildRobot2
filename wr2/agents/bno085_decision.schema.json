@@ -1,0 +1,32 @@
+{
+  "type": "object",
+  "properties": {
+    "action": {"type": "string", "enum": ["run_test", "patch_driver", "needs_hardware_action"]},
+    "summary": {"type": "string"},
+    "evidence": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+    "hypothesis": {"type": "string"},
+    "expected_outcome": {"type": "string"},
+    "falsification_condition": {"type": "string"},
+    "reference": {"type": "string"},
+    "reproducibility_check": {"type": "boolean"},
+    "recipe": {
+      "anyOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "properties": {
+            "wake_mode": {"type": "string", "enum": ["gpio", "cs-only"]},
+            "baudrate": {"type": "integer", "enum": [50000, 100000, 400000, 1000000]},
+            "read_skip_bytes": {"type": "integer", "enum": [0, 1, 2]},
+            "duration_s": {"type": "integer", "enum": [10]},
+            "cycles": {"type": "integer", "enum": [1]}
+          },
+          "required": ["wake_mode", "baudrate", "read_skip_bytes", "duration_s", "cycles"],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "required": ["action", "summary", "evidence", "hypothesis", "expected_outcome", "falsification_condition", "reference", "reproducibility_check", "recipe"],
+  "additionalProperties": false
+}

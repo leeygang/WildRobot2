@@ -1,6 +1,6 @@
 # Mac-controlled BNO085 test and repair loop
 
-Status: proposed design; the remote loop is not implemented yet.
+Status: implemented; Raspberry Pi qualification requires a successful live campaign.
 
 The Mac should own experiment selection, source analysis, code changes, commits
 and acceptance. The Raspberry Pi should run bounded instances of the existing
@@ -85,6 +85,8 @@ every tested revision with a local commit. Package the exact committed source
 with `git archive` and copy it into a revision-specific Pi directory below
 `results/imu_loop/<session>/source/<sha>/`. This supports testing local commits
 without publishing them or modifying the Pi's active robot checkout.
+The archive contains the sensor/supervisor modules and package inputs needed by
+the probe, keeping uploads small. All of those files are hashed in the manifest.
 
 Provision the isolated Pi environment with the existing locked runtime setup:
 `uv sync --locked --python 3.10 --extra runtime`. Reuse a provisioned revision's
@@ -203,22 +205,22 @@ reference. Allow only `run_test`, `patch_driver` or `needs_hardware_action`.
 Validate recipe arguments against a finite set of supported modes, preambles,
 baudrates and bounded durations; construct SSH commands from validated values.
 
-For a patch, permit the BNO085 driver and its focused tests. Probe changes may
-add diagnostics but must preserve the frozen acceptance contract. Freeze the
-supervisor, analyzer, acceptance file and physical wiring. Validate the diff,
+For a patch, permit only `wr2/sensing/bno085.py` and
+`tests/test_probe_bno085.py`, requiring both a repair and a regression test.
+Freeze the probe, supervisor, analyzer, schema, acceptance file and physical wiring. Validate the diff,
 rerun relevant tests and require one new local commit before uploading it.
 Use the existing Mac coding-agent invocation/structured-output pattern.
 
 Identical failed revision/profile recipes are not retried without a new
-observation or a stated reproducibility check. A proposed initial budget is
+observation or a stated reproducibility check. The default budget is
 20 hardware attempts and two hours, with a per-agent timeout. Exhaustion records
 `budget_exhausted`, never `passed`. A physical dependency records
 `needs_hardware_action` with an exact measurement or wiring check and retains
 all state for resume.
 
-## Minimal implementation and verification
+## Implementation and verification
 
-Proposed files:
+Files:
 
 - `wr2/agents/bno085_test_loop.py`: Mac commands `run`, `status`, `resume`,
   `stop`; SSH/SCP lifecycle, durable state, decision validation and internal
@@ -229,7 +231,7 @@ Proposed files:
   existing probe only for missing observations and shared resource ownership.
 - Focused runner/analyzer tests using captured artifacts and fake SSH/jobs.
 
-Implementation order and verification:
+Verification:
 
 1. Build the analyzer first. Verify both recorded 15:05 captures fail startup
    with untested streams; reject mismatched hashes and false passes.
@@ -244,10 +246,68 @@ Implementation order and verification:
 6. Exercise the complete loop on `wrdev.local`; verify screening and independent
    confirmation artifacts before reporting that the driver works on the Pi.
 
-The proposed Mac interface is
-`uv run python -m wr2.agents.bno085_test_loop run --host wrdev.local`, with
-`status`, `resume` and `stop` selecting the saved session. This command becomes
-available only after implementation.
+## Run from the Mac
+
+Use SSH-key access with an already verified host key for
+`leeygang@wrdev.local`. Enable Pi SPI and use the board-test guide's existing
+device permissions. Stop other IMU/SPI users before testing; conflicting users
+are reported and remain running. The Mac coding-agent step uses the installed,
+authenticated Codex CLI, as in the walking loop. Check these prerequisites from
+the Mac terminal:
+
+```bash
+ssh leeygang@wrdev.local true
+codex exec --ephemeral "Reply with OK"
+```
+
+Run from a clean, committed Mac checkout. The commands below install the Mac
+test dependencies through the project's existing extras; the runner provisions
+the Pi snapshot's locked Python 3.10 runtime environment automatically.
+
+```bash
+# Validate and preview without SSH, source uploads or a new worktree.
+uv run --extra dev --extra sim python -m wr2.agents.bno085_test_loop run --dry-run
+
+# Start the autonomous campaign; keep this foreground Mac process running.
+uv run --extra dev --extra sim python -m wr2.agents.bno085_test_loop run --host wrdev.local
+
+# Query from a second Mac terminal.
+uv run --no-sync python -m wr2.agents.bno085_test_loop status --latest
+uv run --no-sync python -m wr2.agents.bno085_test_loop status --latest --json
+
+# Request cleanup of an active job or coding-agent turn.
+uv run --no-sync python -m wr2.agents.bno085_test_loop stop --latest
+
+# Adopt an existing job and continue after interruption/connectivity recovery.
+uv run --no-sync python -m wr2.agents.bno085_test_loop resume --latest
+
+# Resume a physical dependency with the actual new observation.
+uv run --no-sync python -m wr2.agents.bno085_test_loop resume --latest \
+  --note "Verified continuity from physical pin 22 to the board PS0 pad"
+```
+
+Use `--session-id ID` to select a particular campaign. Connection overrides are
+`--user`, `--port` and `--remote-repo` on `run`; resume uses the saved target.
+Defaults are 20 hardware attempts, 120 active minutes and 15 minutes per coding
+turn. `--max-attempts` and `--max-minutes` set budgets on run or explicitly extend
+them on resume; `--codex-path` and `--codex-timeout-minutes` configure a new run.
+A new revision/profile always starts with GPIO screening. CS-only is diagnostic.
+
+Exit codes: **0** qualified, **2** budget exhausted, **3** physical observation
+needed, **4** infrastructure/validation error, **130** stopped. A probe's own
+exit 1 is collected and analyzed; it is not a supervisor infrastructure error.
+The successful session records `qualified_commit` and `qualified_spi.yaml`.
+Its commits remain on the local `imu-loop/<session>` branch/worktree. Applying
+the qualified profile to the active robot is a separate deployment action.
+
+The test suite uses the two original failed captures, a stationary SH-2 board
+model driving the actual probe, fake SSH failures and local execution of the
+real launch/reservation scripts with a fake worker. No unit test accesses GPIO.
+
+```bash
+uv run --extra dev --extra sim pytest tests/test_probe_bno085.py \
+  tests/test_analyze_bno085.py tests/test_bno085_test_loop.py tests/test_setup_imu.py
+```
 
 SSH outcome semantics follow the
 [OpenSSH manual](https://man.openbsd.org/ssh.1#EXIT_STATUS). Detailed current

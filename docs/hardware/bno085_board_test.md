@@ -49,8 +49,8 @@ SPI control/replies from the GPIO-WAKE handshake without leaving PS0 floating.
 
 ## Run on Raspberry Pi 4
 
-For the proposed Mac-controlled run/analyze/repair workflow, see the
-[remote test-loop design](../design/bno085_remote_test_loop.md).
+For the Mac-controlled run/analyze/repair workflow, see the
+[remote test-loop guide](../design/bno085_remote_test_loop.md#run-from-the-mac).
 
 Enable SPI (`dtparam=spi=on` in `/boot/firmware/config.txt` on Ubuntu), reboot,
 and check `/dev/spidev0.0`. Use the established GPIO/SPI access permissions.

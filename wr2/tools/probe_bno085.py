@@ -31,6 +31,7 @@ class ProbeSensor(SpiSensor):
     def __init__(self, config, emit):
         super().__init__(config)
         self.emit = emit
+        self.clock = time.monotonic
         self.capture_start = None
         self.packets = Counter()
         self.reports = {report: [] for report in REPORTS}
@@ -38,12 +39,15 @@ class ProbeSensor(SpiSensor):
 
     def send(self, channel, payload):
         self.emit(dict(event="control_request", channel=channel, payload_hex=payload.hex(),
-                       wake_pin=self.config.get("wake_pin"), host_requested_s=time.monotonic()))
+                       wake_pin=self.config.get("wake_pin"), host_requested_s=self.clock()))
         received = super().send(channel, payload)
         wake = self.config.get("wake_pin") is not None and self.config.get("wake_on_send", True)
         self.wake_acknowledgements += int(wake)
         self.emit(dict(event="control_sent", channel=channel, wake_acknowledged=wake,
-                       host_sent_s=time.monotonic(), rx_prefix_hex=received[:6].hex()))
+                       host_sent_s=self.clock(), rx_prefix_hex=received[:6].hex()))
+
+    def trace(self, event, **fields):
+        self.emit(dict(event=event, host_received_s=self.clock(), **fields))
 
     def handle_packet(self, channel, sequence, payload, received_s):
         self.packets[channel] += 1
@@ -109,8 +113,12 @@ def probe(config, output, *, duration_s=10., cycles=3, max_gap_s=.1,
         for index in range(cycles):
             def emit(record):
                 stream.write(json.dumps(dict(record, cycle=index + 1), allow_nan=False) + "\n")
+                if record["event"] in ("control_request", "wake_ack", "capture_started",
+                                        "capture_finished", "cycle_summary"):
+                    stream.flush()
 
             sensor = sensor_factory(config, emit)
+            sensor.clock = clock
             result = dict(cycle=index + 1, passed=False, protocol_ok=False,
                           stream_tested=False, errors=[], stage="startup")
             start, end = clock(), None
@@ -132,6 +140,7 @@ def probe(config, output, *, duration_s=10., cycles=3, max_gap_s=.1,
                 result["stage"] = "stream"
                 result["stream_tested"] = True
                 start = sensor.capture_start = clock()
+                emit(dict(event="capture_started", host_received_s=start))
                 previous = None
                 while clock() - start < duration_s:
                     sensor.poll()
@@ -142,22 +151,27 @@ def probe(config, output, *, duration_s=10., cycles=3, max_gap_s=.1,
                         if reading is None:
                             invalid += 1
                         else:
-                            emit(dict(event="runtime_sample", quaternion_wxyz=reading.quaternion.tolist(),
+                            emit(dict(event="runtime_sample", host_received_s=clock(),
+                                      quaternion_wxyz=reading.quaternion.tolist(),
                                       gyro_rad_s=reading.angular_velocity.tolist(),
                                       quaternion_time_s=reading.quaternion_time_s,
                                       gyro_time_s=reading.gyro_time_s))
                     sleep_fn(.001)
                 end = clock()
+                emit(dict(event="capture_finished", host_received_s=end))
                 # Exercise host-initiated control after the report streams stop.
                 sensor.capture_start = None
                 result["stage"] = "idle_resume"
                 for report in REPORTS:
                     sensor.set_report_interval(report, 0)
-                deadline = clock() + idle_s
+                idle_start = clock()
+                emit(dict(event="idle_started", host_received_s=idle_start))
+                deadline = idle_start + idle_s
                 while clock() < deadline:
                     sensor.poll()
                     sleep_fn(.001)
                 result["idle_int_low"] = sensor.ready()
+                emit(dict(event="idle_drained", host_received_s=clock(), int_low=result["idle_int_low"]))
                 if wake_required and result["idle_int_low"]:
                     raise RuntimeError("INT remains LOW after draining idle reports; GPIO wake cannot be verified")
                 resumed = clock()
@@ -170,7 +184,8 @@ def probe(config, output, *, duration_s=10., cycles=3, max_gap_s=.1,
                     if (reading is not None and reading.quaternion_time_s >= resumed
                             and reading.gyro_time_s >= resumed):
                         result["idle_resume_passed"] = True
-                        emit(dict(event="idle_resumed", quaternion_time_s=reading.quaternion_time_s,
+                        emit(dict(event="idle_resumed", host_received_s=clock(), resume_requested_s=resumed,
+                                  quaternion_time_s=reading.quaternion_time_s,
                                   gyro_time_s=reading.gyro_time_s))
                         break
                     if clock() >= deadline:

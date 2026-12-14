@@ -14,6 +14,8 @@ isolated servo IDs, and move or calibrate selected HTD-45H servos.
 Use [IMU setup](docs/hardware/setup_imu.md) to measure BNO085 robot axes over SPI
 and save the physical mounting map after the
 [Taobao board/driver test](docs/hardware/bno085_board_test.md) passes.
+Use the [Mac-controlled IMU test loop](docs/design/bno085_remote_test_loop.md#run-from-the-mac)
+to run, analyze and repair the driver against `wrdev.local` over SSH.
 
 ## Architecture
 

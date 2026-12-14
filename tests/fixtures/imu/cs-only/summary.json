@@ -1,0 +1,139 @@
+{
+  "schema_version": 1,
+  "spi": {
+    "cs_pin": 8,
+    "int_pin": 17,
+    "reset_pin": 27,
+    "wake_pin": 25,
+    "baudrate": 50000,
+    "read_skip_bytes": 2,
+    "sampling_hz": 50,
+    "wake_on_send": false
+  },
+  "requested_cycles": 3,
+  "wake_handshake_required": false,
+  "duration_per_cycle_s": 10.0,
+  "max_host_gap_s": 0.1,
+  "min_rate_fraction": 0.8,
+  "idle_s": 2.0,
+  "driver_sha256": "87dd7abc4cda09f529f1d9451c30471a6f22c38a75edbaa12ab3f4a84191a671",
+  "timestamp_basis": "host monotonic receipt; not sensor acquisition latency",
+  "passed": false,
+  "interrupted": false,
+  "cycles": [
+    {
+      "cycle": 1,
+      "passed": false,
+      "protocol_ok": false,
+      "stream_tested": false,
+      "errors": [
+        "RuntimeError: BNO085 timed out enabling product ID"
+      ],
+      "stage": "startup",
+      "closed": true,
+      "product_info": null,
+      "enabled_reports": [],
+      "acknowledged_intervals_us": {},
+      "reports_seen": [],
+      "packets_by_channel": {
+        "0": 2,
+        "2": 1,
+        "1": 1
+      },
+      "invalid_runtime_updates": 0,
+      "wake_acknowledgements": 0,
+      "reports": {
+        "gyro": {
+          "tested": false,
+          "count": 0,
+          "rate_hz": null,
+          "max_host_gap_s": null,
+          "last_host_age_s": null
+        },
+        "game_rotation_vector": {
+          "tested": false,
+          "count": 0,
+          "rate_hz": null,
+          "max_host_gap_s": null,
+          "last_host_age_s": null
+        }
+      }
+    },
+    {
+      "cycle": 2,
+      "passed": false,
+      "protocol_ok": false,
+      "stream_tested": false,
+      "errors": [
+        "RuntimeError: BNO085 timed out enabling product ID"
+      ],
+      "stage": "startup",
+      "closed": true,
+      "product_info": null,
+      "enabled_reports": [],
+      "acknowledged_intervals_us": {},
+      "reports_seen": [],
+      "packets_by_channel": {
+        "0": 1,
+        "2": 1,
+        "1": 1
+      },
+      "invalid_runtime_updates": 0,
+      "wake_acknowledgements": 0,
+      "reports": {
+        "gyro": {
+          "tested": false,
+          "count": 0,
+          "rate_hz": null,
+          "max_host_gap_s": null,
+          "last_host_age_s": null
+        },
+        "game_rotation_vector": {
+          "tested": false,
+          "count": 0,
+          "rate_hz": null,
+          "max_host_gap_s": null,
+          "last_host_age_s": null
+        }
+      }
+    },
+    {
+      "cycle": 3,
+      "passed": false,
+      "protocol_ok": false,
+      "stream_tested": false,
+      "errors": [
+        "RuntimeError: BNO085 timed out enabling product ID"
+      ],
+      "stage": "startup",
+      "closed": true,
+      "product_info": null,
+      "enabled_reports": [],
+      "acknowledged_intervals_us": {},
+      "reports_seen": [],
+      "packets_by_channel": {
+        "0": 1,
+        "2": 1,
+        "1": 1
+      },
+      "invalid_runtime_updates": 0,
+      "wake_acknowledgements": 0,
+      "reports": {
+        "gyro": {
+          "tested": false,
+          "count": 0,
+          "rate_hz": null,
+          "max_host_gap_s": null,
+          "last_host_age_s": null
+        },
+        "game_rotation_vector": {
+          "tested": false,
+          "count": 0,
+          "rate_hz": null,
+          "max_host_gap_s": null,
+          "last_host_age_s": null
+        }
+      }
+    }
+  ]
+}
