@@ -1,7 +1,7 @@
 {
   "type": "object",
   "properties": {
-    "action": {"type": "string", "enum": ["run_test", "patch_driver", "needs_hardware_action"]},
+    "action": {"type": "string", "enum": ["accept_result", "run_test", "patch_driver", "needs_hardware_action"]},
     "summary": {"type": "string"},
     "evidence": {"type": "array", "items": {"type": "string"}, "minItems": 1},
     "hypothesis": {"type": "string"},

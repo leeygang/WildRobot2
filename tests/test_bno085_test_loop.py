@@ -1,11 +1,9 @@
 import copy
-import hashlib
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tarfile
 from types import SimpleNamespace
 
 import pytest
@@ -15,8 +13,18 @@ from wr2.agents import bno085_test_loop as loop
 from wr2.sensing.bno085 import SpiSensor
 
 
+REAL_CODING_DECISION = loop.coding_decision
+
+
+def decision(action, value=None, reproducibility=False):
+    return dict(action=action, recipe=value, summary="Source-grounded test review", evidence=["packets.jsonl"],
+                hypothesis="The capture supports this next step", expected_outcome="The next test discriminates it",
+                falsification_condition="The expected observation is absent", reference="WildRobot SPI / SH-2",
+                reproducibility_check=reproducibility)
+
+
 @pytest.fixture
-def session(tmp_path):
+def session(tmp_path, monkeypatch):
     worktree, root = tmp_path / "repo", tmp_path / "session"
     worktree.mkdir()
     root.mkdir()
@@ -24,16 +32,31 @@ def session(tmp_path):
         target = worktree / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(loop.REPO_ROOT / name, target)
+    shutil.copyfile(loop.REPO_ROOT / ".gitignore", worktree / ".gitignore")
     loop.git(worktree, "init", "-q")
     loop.git(worktree, "config", "user.email", "imu-test@example.com")
     loop.git(worktree, "config", "user.name", "IMU test")
     loop.git(worktree, "add", ".")
     loop.git(worktree, "commit", "-qm", "Initial fixture")
-    state = dict(session_id="fixture", worktree=str(worktree), branch="main",
+    loop.git(worktree, "checkout", "-qb", "imu-loop/fixture")
+    loop.checked(["git", "init", "--bare", "-q", str(tmp_path / "origin.git")])
+    loop.git(worktree, "remote", "add", "origin", str(tmp_path / "origin.git"))
+    state = dict(session_id="fixture", worktree=str(worktree), branch="imu-loop/fixture",
                  git_sha=loop.clean_sha(worktree), connection={}, remote_root="/remote/fixture",
                  attempts=[], max_attempts=3, max_seconds=1000., codex_path="codex",
                  codex_timeout_s=10.)
     loop.write_json(root / "acceptance.json", loop.ACCEPTANCE)
+    def review(state, root, attempt, analysis):
+        state.setdefault("agent_reviews", []).append(attempt.name)
+        value = loop.read_json(attempt / "recipe.json")
+        if analysis["passed"] and analysis.get("gpio_mode"):
+            return decision("accept_result")
+        if analysis["failure_code"] == "INTERRUPTED":
+            return decision("run_test", loop.recipe("gpio", value["baudrate"], value["read_skip_bytes"]), True)
+        if value["wake_mode"] == "gpio":
+            return decision("run_test", loop.recipe("cs-only", value["baudrate"], value["read_skip_bytes"]))
+        return decision("needs_hardware_action")
+    monkeypatch.setattr(loop, "coding_decision", review)
     return root, state
 
 
@@ -47,13 +70,13 @@ class FakeRemote:
         self.created, self.stops = 0, []
 
     def preflight(self):
-        return dict(uv="uv", spi=True, access=True, fuser="fuser", machine="aarch64", repository=True)
+        return dict(uv="uv", spi=True, access=True, fuser="fuser", machine="aarch64", repository=True, git=True)
 
-    def prepare(self, source, archive, archive_hash, manifest):
-        assert loop.digest(archive) == archive_hash
-        with tarfile.open(archive) as contents:
-            for name, sha in manifest["source_hashes"].items():
-                assert hashlib.sha256(contents.extractfile(name).read()).hexdigest() == sha
+    def prepare(self, source, branch, manifest):
+        published = loop.checked(["git", "--git-dir", str(self.directory.parent / "origin.git"),
+                                  "rev-parse", "refs/heads/" + branch])
+        assert published == manifest["git_sha"]
+        return published
 
     def launch(self, source, remote_attempt, local_attempt):
         if remote_attempt not in self.jobs:
@@ -70,6 +93,8 @@ class FakeRemote:
                 (capture / name).replace(target / name)
             (target / "probe.log").write_text("Fake Pi job; the actual protocol decoder is exercised")
             summary = loop.read_json(target / "summary.json")
+            summary["driver_sha256"] = manifest["expected_capture"]["driver_sha256"]
+            loop.write_json(target / "summary.json", summary)
             job = dict(status="completed", git_sha=manifest["git_sha"], session_id=manifest["session_id"],
                        attempt_id=manifest["attempt_id"], recipe=value, exit_code=0 if summary["passed"] else 1,
                        artifact_hashes={n: loop.digest(target / n) for n in loop.ARTIFACTS})
@@ -104,6 +129,9 @@ def test_complete_campaign_confirms_same_revision_at_budget_boundary(session, tm
     assert [a["recipe"]["cycles"] for a in state["attempts"]] == [1, 3, 3]
     assert state["qualified_commit"] == state["git_sha"]
     assert (root / "qualified_spi.yaml").exists()
+    assert state["agent_reviews"] == ["0001", "0002", "0003"]
+    assert all(loop.read_json(root / "attempts" / a["id"] / "deployment.json")["method"] == "git"
+               for a in state["attempts"])
 
 
 def test_probe_exit_one_is_collected_and_selects_cs_comparison(session, tmp_path):
@@ -111,8 +139,8 @@ def test_probe_exit_one_is_collected_and_selects_cs_comparison(session, tmp_path
     state["max_attempts"] = 2
     remote = FakeRemote(tmp_path / "pi", {"gpio": "BNO085 did not acknowledge SPI wake",
                                          "cs-only": "BNO085 timed out enabling product ID"})
-    assert loop.run_session(root, state, remote) == 2
-    assert state["status"] == "budget_exhausted"
+    assert loop.run_session(root, state, remote) == 3
+    assert state["status"] == "needs_hardware_action"
     assert [a["recipe"]["wake_mode"] for a in state["attempts"]] == ["gpio", "cs-only"]
     assert loop.read_json(root / "attempts/0001/job.json")["exit_code"] == 1
     assert loop.read_json(root / "attempts/0002/analysis.json")["failure_code"] == "PRODUCT_ID"
@@ -128,6 +156,7 @@ def test_resume_adopts_existing_job_without_duplicate_execution(session, tmp_pat
     resumed = loop.read_json(root / "state.json")
     assert loop.run_session(root, resumed, remote) == 2
     assert remote.created == 1 and resumed["attempts"][0]["status"] == "analyzed"
+    assert resumed["agent_reviews"] == ["0001"]
 
 
 def test_false_artifact_hash_cannot_reach_acceptance(session, tmp_path):
@@ -154,8 +183,12 @@ def test_hardware_action_preserves_complete_failed_captures(session, tmp_path, m
     root, state = session
     remote = FakeRemote(tmp_path / "pi", {"gpio": "BNO085 did not acknowledge SPI wake",
                                          "cs-only": "BNO085 timed out enabling product ID"})
-    monkeypatch.setattr(loop, "coding_decision", lambda *args: dict(
-        action="needs_hardware_action", summary="Measure PS0 at the board and verify MOSI continuity"))
+    original = loop.coding_decision
+    def review(state, root, attempt, analysis):
+        if attempt.name == "0001":
+            return original(state, root, attempt, analysis)
+        return decision("needs_hardware_action")
+    monkeypatch.setattr(loop, "coding_decision", review)
     assert loop.run_session(root, state, remote) == 3
     assert state["status"] == "needs_hardware_action" and remote.created == 2
     assert (root / "attempts/0002/packets.jsonl").exists()
@@ -386,9 +419,9 @@ def test_provisioned_revision_reuses_environment_without_retransfer(tmp_path):
     executable = source / ".venv/bin/python"
     executable.parent.mkdir(parents=True)
     executable.touch()
-    manifest = dict(source_hashes={"driver.py": loop.digest(source / "driver.py")})
+    manifest = dict(git_sha="revision", source_hashes={"driver.py": loop.digest(source / "driver.py")})
     loop.write_json(source / "ready.json", manifest["source_hashes"])
-    LocalRPC().prepare(str(source), tmp_path / "absent-archive", "hash", manifest)
+    assert LocalRPC().prepare(str(source), "imu-loop/fixture", manifest) == "revision"
 
 
 def test_failed_worker_launch_writes_terminal_identity(tmp_path):
@@ -408,6 +441,7 @@ def test_actual_preflight_script_reads_metadata_without_gpio(tmp_path):
     facts = LocalRPC(repository=str(tmp_path)).preflight()
     assert facts["repository"] is True and facts["machine"]
     assert type(facts["spi"]) is bool and type(facts["access"]) is bool
+    assert facts["git"] is False
 
 
 @pytest.mark.parametrize("responds,interrupt,startup,delay", [
@@ -502,11 +536,145 @@ def test_meter_uses_existing_snapshot_in_gpio_mode_and_keeps_campaign_paused(ses
 
 
 def test_provisioning_rejects_bad_source_before_install_or_gpio(tmp_path):
-    content = tmp_path / "README.md"
-    content.write_text("fixture")
-    archive = tmp_path / "snapshot.tar.gz"
-    with tarfile.open(archive, "w:gz") as data:
-        data.add(content, arcname="README.md")
+    (tmp_path / "README.md").write_text("fixture")
     manifest = dict(source_hashes={"README.md": "0" * 64})
     with pytest.raises(loop.LoopError, match="Source hash mismatch"):
-        LocalRPC().prepare(str(tmp_path / "pi"), archive, loop.digest(archive), manifest)
+        LocalRPC().provision(str(tmp_path), manifest)
+
+
+def git_pi(session, tmp_path):
+    _, state = session
+    worktree = Path(state["worktree"])
+    loop.git(worktree, "push", "origin", "HEAD:refs/heads/main")
+    loop.checked(["git", "--git-dir", str(tmp_path / "origin.git"), "symbolic-ref", "HEAD", "refs/heads/main"])
+    repository = tmp_path / "pi-repo"
+    loop.checked(["git", "clone", "-q", str(tmp_path / "origin.git"), str(repository)])
+    return worktree, state, repository, LocalRPC(repository=str(repository))
+
+
+def test_git_push_pull_deploys_exact_revision_and_preserves_active_checkout(session, tmp_path):
+    worktree, state, repository, remote = git_pi(session, tmp_path)
+    before = loop.clean_sha(repository)
+    source = tmp_path / "sources" / before
+    loop.publish_revision(worktree, before, state["branch"], tmp_path / "push.log")
+    assert remote.sync_git(str(source), state["branch"], before) == before
+    driver = worktree / "wr2/sensing/bno085.py"
+    driver.write_text(driver.read_text() + "\n# transport-test revision\n")
+    loop.git(worktree, "add", ".")
+    loop.git(worktree, "commit", "-qm", "Candidate repair")
+    after = loop.clean_sha(worktree)
+    loop.publish_revision(worktree, after, state["branch"], tmp_path / "push-new.log")
+    new_source = tmp_path / "sources" / after
+    assert remote.sync_git(str(new_source), state["branch"], after) == after
+    assert loop.clean_sha(new_source) == after
+    assert loop.clean_sha(repository) == before and loop.clean_sha(source) == before
+    assert (new_source / "wr2/sensing/bno085.py").read_text().endswith("# transport-test revision\n")
+    assert not (repository / "wr2/sensing/bno085.py").read_text().endswith("# transport-test revision\n")
+
+
+def test_dirty_pi_source_blocks_git_deployment(session, tmp_path):
+    worktree, state, _, remote = git_pi(session, tmp_path)
+    loop.publish_revision(worktree, state["git_sha"], state["branch"], tmp_path / "push.log")
+    source = tmp_path / "source"
+    remote.sync_git(str(source), state["branch"], state["git_sha"])
+    driver = source / "wr2/sensing/bno085.py"
+    driver.write_text("operator changes\n")
+    with pytest.raises(loop.LoopError, match="local changes"):
+        remote.sync_git(str(source), state["branch"], state["git_sha"])
+    assert driver.read_text() == "operator changes\n"
+
+
+def test_unexpected_git_branch_revision_blocks_job_creation(session, tmp_path):
+    worktree, state, _, remote = git_pi(session, tmp_path)
+    expected = state["git_sha"]
+    readme = worktree / "README.md"
+    readme.write_text(readme.read_text() + "\nNewer revision\n")
+    loop.git(worktree, "add", ".")
+    loop.git(worktree, "commit", "-qm", "Advance branch")
+    loop.publish_revision(worktree, loop.clean_sha(worktree), state["branch"], tmp_path / "push.log")
+    source = tmp_path / "old-source"
+    with pytest.raises(loop.LoopError, match="differs from the validated"):
+        remote.sync_git(str(source), state["branch"], expected)
+    assert not source.exists()
+
+
+def test_push_failure_stops_before_pi_job(session, tmp_path):
+    root, state = session
+    loop.git(Path(state["worktree"]), "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    remote = FakeRemote(tmp_path / "pi")
+    assert loop.run_session(root, state, remote) == 4
+    assert "Git push failed" in state["error"] and remote.created == 0
+    assert (root / "attempts/0001/git_push.log").exists()
+
+
+def test_publisher_rejects_main_branch(session, tmp_path):
+    _, state = session
+    with pytest.raises(loop.LoopError, match="Only an imu-loop"):
+        loop.publish_revision(Path(state["worktree"]), state["git_sha"], "main", tmp_path / "push.log")
+
+
+def test_agent_repair_is_verified_pushed_deployed_and_retested(session, tmp_path, monkeypatch):
+    root, state = session
+    worktree = Path(state["worktree"])
+    driver = worktree / "wr2/sensing/bno085.py"
+    driver.write_text(driver.read_text().replace("if self.product_info is None:", "if True:"))
+    tests = worktree / "tests"
+    tests.mkdir()
+    for name in ("test_probe_bno085.py", "test_setup_imu.py", "test_analyze_bno085.py", "test_bno085_test_loop.py"):
+        (tests / name).write_text("# Verification fixture\n")
+    loop.git(worktree, "add", ".")
+    loop.git(worktree, "commit", "-qm", "Synthetic product-ID regression")
+    state["git_sha"] = loop.clean_sha(worktree)
+    before = state["git_sha"]
+    state["max_attempts"] = 4
+    remote = FakeRemote(tmp_path / "pi", {"gpio": "Product metadata mismatch"})
+    def review(state, root, attempt, analysis):
+        state.setdefault("agent_reviews", []).append(attempt.name)
+        if attempt.name != "0001":
+            return decision("accept_result")
+        driver.write_text(driver.read_text().replace("if True:", "if self.product_info is None:"))
+        (tests / "test_probe_bno085.py").write_text(
+            "import struct\nfrom wr2.sensing.bno085 import SpiSensor\n"
+            "def test_product_identity_survives_other_component():\n"
+            " s=SpiSensor({})\n"
+            " s.handle_packet(2,0,struct.pack('<BBBBIIHxx',248,4,3,2,10004148,6,13),1.)\n"
+            " s.handle_packet(2,1,struct.pack('<BBBBIIHxx',248,0,1,2,10003606,230,4),2.)\n"
+            " assert s.product_info['software_part']==10004148\n")
+        loop.git(worktree, "add", ".")
+        loop.git(worktree, "commit", "-qm", "Preserve the first software identity")
+        after = loop.clean_sha(worktree)
+        loop.verify_patch(worktree, before, after, attempt / "verification.log")
+        state["git_sha"] = after
+        remote.failures = {}
+        return decision("patch_driver", loop.recipe())
+    monkeypatch.setattr(loop, "coding_decision", review)
+    assert loop.run_session(root, state, remote) == 0
+    assert state["git_sha"] != before and remote.created == 4
+    assert state["published_shas"] == [before, state["git_sha"]]
+    assert state["agent_reviews"] == ["0001", "0002", "0003", "0004"]
+    assert state["attempts"][0]["git_sha"] == before
+    assert all(a["git_sha"] == state["git_sha"] for a in state["attempts"][1:])
+    assert "1 passed" in (root / "attempts/0001/verification.log").read_text()
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_codex_process_review_cannot_accept_a_failed_test(session, tmp_path, passed):
+    root, state = session
+    attempt = root / "attempts/0001"
+    attempt.mkdir(parents=True)
+    value = loop.recipe()
+    loop.write_json(attempt / "recipe.json", value)
+    state["attempts"] = [dict(id="0001", phase="screen", recipe=value, git_sha=state["git_sha"])]
+    executable = tmp_path / "codex-fixture"
+    payload = json.dumps(decision("accept_result"))
+    executable.write_text("#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\n"
+                          "Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(" + repr(payload) + ")\n")
+    executable.chmod(0o755)
+    state["codex_path"] = str(executable)
+    analysis = dict(passed=passed, gpio_mode=True, failure_code=None if passed else "WAKE_TIMEOUT")
+    if passed:
+        assert REAL_CODING_DECISION(state, root, attempt, analysis)["action"] == "accept_result"
+    else:
+        with pytest.raises(loop.LoopError, match="cannot accept"):
+            REAL_CODING_DECISION(state, root, attempt, analysis)
+    assert (attempt / "coding_agent.log").exists()

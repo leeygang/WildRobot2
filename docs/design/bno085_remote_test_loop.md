@@ -33,22 +33,23 @@ single-device workflow.
   Apply those concepts to the existing probe; an additional framework dependency
   is unnecessary for one sensor.
 
-A read-only SSH preflight attempted during design returned exit 255 with
-`Operation not permitted`. Connectivity, Pi environment and permissions remain
-unverified; this is not evidence that the Pi or sensor is faulty.
+The Mac terminal subsequently completed two remote jobs in campaign
+`imu_20261214_014552_d1e64e`, establishing SSH/SPI access and returning captures.
+SSH from the coding-tool environment has returned `Operation not permitted`;
+run live campaigns from the Mac terminal with working SSH access.
 
 ## Responsibilities and control flow
 
 ```mermaid
 flowchart LR
-    M[Mac supervisor] -->|Committed snapshot and recipe over SSH/SCP| P[Pi probe job]
+    M[Mac supervisor] -->|Git push/pull and recipe over SSH| P[Pi probe job]
     P -->|Raw packets, GPIO observations, summary and exit status| A[Mac analyzer]
-    A -->|Acceptance passed| C[Independent confirmation]
+    A --> D[Mac coding agent review]
+    D -->|Accept passed result| C[Independent confirmation]
     C -->|All confirmation passed| Q[Qualified revision and SPI profile]
-    A -->|Another experiment needed| D[Mac coding agent]
     D -->|One evidence-based test or driver patch| V[Validate decision, tests and commit]
     V --> M
-    A -->|Physical observation required| H[Actionable hardware check]
+    D -->|Physical observation required| H[Actionable hardware check]
 ```
 
 The supervisor owns the state machine and executes typed actions. The analyzer
@@ -57,21 +58,25 @@ implements a bounded repair when needed. It cannot declare qualification or
 change acceptance limits. The Pi runs one hardware job at a time and performs
 no autonomous code editing.
 
-Persist transitions through `preflight`, `syncing`, `running`, `collecting`,
-`analyzing`, `improving` and `confirming`. Terminal states are `passed`,
+Persist transitions through `preflight`, `publishing`, `syncing`, `running`,
+`collecting`, `analyzing`, `reviewing` and `confirming`. Terminal states are `passed`,
 `needs_hardware_action`, `infrastructure_error`, `budget_exhausted` and `stopped`.
 
 Each iteration:
 
 1. Validate one recipe and committed source revision; record the hypothesis,
    expected observation and condition that would disprove it.
-2. Upload that revision and recipe, start one Pi job and wait for its completion.
+2. Push the validated campaign commit, pull it into a pinned Pi Git worktree,
+   transfer the recipe, start one bounded Pi job and wait for completion.
 3. Collect its artifacts even when the probe fails. Probe exit **1** is an
    experiment outcome. SSH exit **255**, missing artifacts or an invalid
    manifest are infrastructure failures, not sensor failures.
 4. Recompute measurements on the Mac and classify the first failed phase.
-5. Confirm a candidate that passes; otherwise select one discriminating test
-   or make one source-grounded driver change with a regression test and commit.
+5. Invoke Codex after every completed result, including successful screening
+   and confirmation. Accept a passed GPIO result for the next confirmation
+   stage, or select one test/driver repair with evidence and regression tests.
+   Cache validated reviews so reconnect/resume does not duplicate an agent turn;
+   a new operator observation invalidates the cached review.
 6. Continue until qualification, an actionable physical dependency, an
    infrastructure failure, an operator stop or the experiment budget.
 
@@ -80,13 +85,25 @@ This is an adaptive diagnosis loop, not a grid search over SPI settings.
 ## Source transfer and Pi execution
 
 Create an isolated Mac Git worktree for the campaign. Start from the current
-committed revision, require a clean worktree before each upload and preserve
-every tested revision with a local commit. Package the exact committed source
-with `git archive` and copy it into a revision-specific Pi directory below
-`results/imu_loop/<session>/source/<sha>/`. This supports testing local commits
-without publishing them or modifying the Pi's active robot checkout.
-The archive contains the sensor/supervisor modules and package inputs needed by
-the probe, keeping uploads small. All of those files are hashed in the manifest.
+committed revision, require a clean worktree before each deployment and preserve
+every tested revision with a local commit. The supervisor pushes the exact SHA
+to `origin` on the session's `imu-loop/<session>` branch. It never force-pushes
+or updates `main`; the coding agent creates commits but cannot publish them.
+
+On the Pi, fetch the campaign branch through the existing repository and verify
+its SHA against the Mac. Create a detached worktree at
+`results/imu_loop/<session>/source/<sha>/`, run `git pull --ff-only origin
+refs/heads/imu-loop/<session>` there, and verify the resulting SHA again before
+provisioning or testing. Dirty or unexpected revisions stop deployment. The
+active Pi checkout and prior revision worktrees remain intact. GitHub/`origin`
+write access is required on the Mac and read access on the Pi; unattended Git
+commands use `GIT_TERMINAL_PROMPT=0` and retain a `git_push.log` on failure.
+
+Keep a `deployment.json` per attempt with branch, source path and confirmed SHA.
+All sensor/supervisor package inputs are hashed in the manifest. A completed
+historical archive snapshot may be reused after hash validation; new revisions
+are deployed through Git. No long-lived Pi listener is needed: the existing SSH
+job wrapper already provides bounded execution, completion records and resume.
 
 Provision the isolated Pi environment with the existing locked runtime setup:
 `uv sync --locked --python 3.10 --extra runtime`. Reuse a provisioned revision's
@@ -204,14 +221,18 @@ previous captures predate that correction and failed before sensor reporting.
 
 Use a structured coding-agent decision containing action, evidence locations,
 hypothesis, expected outcome, falsification condition, next recipe and source
-reference. Allow only `run_test`, `patch_driver` or `needs_hardware_action`.
+reference. Allow `accept_result`, `run_test`, `patch_driver` or
+`needs_hardware_action`. `accept_result` is valid only when the independent Mac
+gates pass in GPIO mode; it makes no code changes and advances confirmation.
+Passing tests do not require artificial patches. Failed or CS-only results
+cannot be accepted as qualification.
 Validate recipe arguments against a finite set of supported modes, preambles,
 baudrates and bounded durations; construct SSH commands from validated values.
 
 For a patch, permit only `wr2/sensing/bno085.py` and
 `tests/test_probe_bno085.py`, requiring both a repair and a regression test.
 Freeze the probe, supervisor, analyzer, schema, acceptance file and physical wiring. Validate the diff,
-rerun relevant tests and require one new local commit before uploading it.
+rerun relevant tests and require one new local commit before publishing it.
 Use the existing Mac coding-agent invocation/structured-output pattern.
 
 Identical failed revision/profile recipes are not retried without a new
@@ -244,8 +265,11 @@ Verification:
    interruption cleans up, and lost SSH/partial transfers never duplicate a job.
 4. Add the deterministic GPIO/CS-only comparison and confirmation stages.
    Verify CS-only cannot finish GPIO qualification or reuse old confirmation.
-5. Add one structured coding-agent repair per iteration. Verify allowlist,
-   frozen gates, meaningful tests, commit identity and failed-patch rejection.
+5. Review every result with Codex. Verify pass acceptance, repair allowlist,
+   frozen gates, real regression tests, commit identity and failed-patch rejection.
+   Exercise repair → verification → Git push/pull → new test with a local bare
+   Git remote, including dirty/divergent deployment failures and immutable old
+   worktrees.
 6. Exercise the complete loop on `wrdev.local`; verify screening and independent
    confirmation artifacts before reporting that the driver works on the Pi.
 
@@ -255,8 +279,9 @@ Use SSH-key access with an already verified host key for
 `leeygang@wrdev.local`. Enable Pi SPI and use the board-test guide's existing
 device permissions. Stop other IMU/SPI users before testing; conflicting users
 are reported and remain running. The Mac coding-agent step uses the installed,
-authenticated Codex CLI, as in the walking loop. Check these prerequisites from
-the Mac terminal:
+authenticated Codex CLI, as in the walking loop. The Mac needs push access to
+this repository's `origin`; the Pi needs Git and read access to its `origin`.
+Check these prerequisites from the Mac terminal:
 
 ```bash
 ssh leeygang@wrdev.local true
@@ -298,6 +323,11 @@ Defaults are 20 hardware attempts, 120 active minutes and 15 minutes per coding
 turn. `--max-attempts` and `--max-minutes` set budgets on run or explicitly extend
 them on resume; `--codex-path` and `--codex-timeout-minutes` configure a new run.
 A new revision/profile always starts with GPIO screening. CS-only is diagnostic.
+Every completed campaign test enters `reviewing`, prints the Codex summary and
+saves `decision.json`. Validated repairs create one commit, publish the campaign
+branch, and deploy the confirmed SHA before the next test. Passing GPIO results
+advance the unchanged screening/confirmation gates. A cached validated review
+is reused after a dropped connection, so a repair is not applied twice.
 `meter` is an operator measurement command for a stopped campaign with a deployed
 snapshot. After the board guide's power-off continuity/strap checks, it runs
 transport startup with report enabling skipped, drains startup traffic and holds

@@ -145,6 +145,20 @@ def clean_sha(root):
     return git(root, "rev-parse", "HEAD")
 
 
+def publish_revision(worktree, sha, branch, log_path):
+    """Publish only a validated campaign branch; never force-push or update main."""
+    if not re.fullmatch(r"imu-loop/[A-Za-z0-9][A-Za-z0-9_-]{0,80}", branch):
+        raise LoopError("Only an imu-loop campaign branch may be published")
+    if clean_sha(worktree) != sha or git(worktree, "branch", "--show-current") != branch:
+        raise LoopError("Campaign branch/revision changed before Git push")
+    result = subprocess.run(["git", "push", "origin", f"{sha}:refs/heads/{branch}"], cwd=worktree,
+                            env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
+                            capture_output=True, text=True, timeout=300)
+    Path(log_path).write_text(result.stdout + result.stderr)
+    if result.returncode:
+        raise LoopError("Campaign Git push failed; see " + str(log_path))
+
+
 def recipe(wake_mode="gpio", baudrate=50000, read_skip_bytes=2, duration_s=10, cycles=1):
     result = dict(wake_mode=wake_mode, baudrate=baudrate, read_skip_bytes=read_skip_bytes,
                   duration_s=duration_s, cycles=cycles)
@@ -200,41 +214,82 @@ class Remote:
 
     def preflight(self):
         return json.loads(self.python(
-            "import json,os,platform,shutil,sys; from pathlib import Path; "
+            "import json,os,platform,shutil,subprocess,sys; from pathlib import Path; "
             "uv=shutil.which('uv') or (str(Path.home()/'.local/bin/uv') if (Path.home()/'.local/bin/uv').exists() else None); "
             "print(json.dumps(dict(machine=platform.machine(),uv=uv,"
             "spi=Path('/dev/spidev0.0').exists(),"
             "access=os.access('/dev/spidev0.0',os.R_OK|os.W_OK),fuser=shutil.which('fuser'),"
-            "repository=Path(sys.argv[1]).is_dir())))", self.repository))
+            "repository=Path(sys.argv[1]).is_dir(),git=bool(shutil.which('git')) and "
+            "subprocess.run(['git','-C',sys.argv[1],'rev-parse','--git-dir'],capture_output=True).returncode==0)))",
+            self.repository))
 
-    def prepare(self, source, archive, archive_hash, manifest):
-        self.python("import sys; from pathlib import Path; Path(sys.argv[1]).mkdir(parents=True,exist_ok=True)", source)
+    def sync_git(self, source, branch, sha):
+        return self.python("""
+import os,subprocess,sys
+from pathlib import Path
+repository,source=map(Path,sys.argv[1:3]); branch,expected=sys.argv[3:5]
+env=dict(os.environ,GIT_TERMINAL_PROMPT='0')
+def git(root,*args):
+    result=subprocess.run(['git','-C',str(root),*args],env=env,capture_output=True,text=True,check=True)
+    if result.stderr: print(result.stderr,file=sys.stderr,end='')
+    return result.stdout.strip()
+git(repository,'fetch','origin','refs/heads/'+branch)
+if git(repository,'rev-parse','FETCH_HEAD')!=expected:
+    raise RuntimeError('Published campaign branch differs from the validated Mac revision')
+created=not source.exists()
+if created:
+    source.parent.mkdir(parents=True,exist_ok=True)
+    git(repository,'worktree','add','--detach',str(source),expected)
+elif not (source/'.git').exists():
+    raise RuntimeError('Existing source directory is not a Git worktree; preserve it and start a fresh campaign')
+if git(source,'status','--porcelain','--untracked-files=normal'):
+    raise RuntimeError('Pi source worktree has local changes; deployment stopped')
+if git(source,'rev-parse','HEAD')!=expected:
+    raise RuntimeError('Pi source directory belongs to a different revision')
+if created: git(source,'pull','--ff-only','origin','refs/heads/'+branch)
+if git(source,'rev-parse','HEAD')!=expected:
+    raise RuntimeError('Pi pulled an unexpected revision; no test was started')
+print(expected)
+""", self.repository, source, branch, sha, timeout=600)
+
+    def provision(self, source, manifest):
+        self.python("""
+import hashlib,json,shutil,subprocess,sys
+from pathlib import Path
+source=Path(sys.argv[1]); expected=json.loads(sys.argv[2])
+for name,sha in expected['source_hashes'].items():
+    if hashlib.sha256((source/name).read_bytes()).hexdigest()!=sha:
+        raise RuntimeError('Source hash mismatch: '+name)
+uv=shutil.which('uv') or str(Path.home()/'.local/bin/uv')
+subprocess.run([uv,'sync','--locked','--python','3.10','--extra','runtime'],cwd=source,check=True,stdout=sys.stderr)
+subprocess.run([str(source/'.venv/bin/python'),'-c','import RPi.GPIO,spidev,numpy,yaml'],cwd=source,check=True)
+(source/'.venv/wr2-ready.json').write_text(json.dumps(expected['source_hashes']))
+""", source, json.dumps(manifest), timeout=900)
+
+    def prepare(self, source, branch, manifest):
         ready = self.python("import sys,json,hashlib; from pathlib import Path; root=Path(sys.argv[1]); "
-                            "p=root/'ready.json'; expected=json.loads(sys.argv[2]); "
+                            "p=root/'.venv/wr2-ready.json'; p=p if p.exists() else root/'ready.json'; "
+                            "expected=json.loads(sys.argv[2]); "
                             "print(int(p.exists() and (root/'.venv/bin/python').exists() "
                             "and json.loads(p.read_text())==expected and all((root/n).exists() and "
                             "hashlib.sha256((root/n).read_bytes()).hexdigest()==s for n,s in expected.items())))",
                             source, json.dumps(manifest["source_hashes"]))
         if ready == "1":
-            return
-        self.copy(archive, source + "/source.tar.gz")
-        self.python("""
-import hashlib, json, subprocess, sys
+            # Historical archive snapshots can be reused without modifying them.
+            proof = self.python("""
+import json,subprocess,sys
 from pathlib import Path
-source=Path(sys.argv[1]); archive=source/'source.tar.gz'; expected=json.loads(sys.argv[3])
-if hashlib.sha256(archive.read_bytes()).hexdigest()!=sys.argv[2]: raise RuntimeError('Archive hash mismatch')
-if not (source/'ready.json').exists():
-    subprocess.run(['tar','-xzf',str(archive),'-C',str(source)],check=True)
-    for name,sha in expected['source_hashes'].items():
-        if hashlib.sha256((source/name).read_bytes()).hexdigest()!=sha: raise RuntimeError('Source hash mismatch: '+name)
-    import shutil
-    uv=shutil.which('uv') or str(Path.home()/'.local/bin/uv')
-    subprocess.run([uv,'sync','--locked','--python','3.10','--extra','runtime'],cwd=source,check=True,stdout=sys.stderr)
-    subprocess.run([str(source/'.venv/bin/python'),'-c','import RPi.GPIO,spidev,numpy,yaml'],cwd=source,check=True)
-    (source/'ready.json').write_text(json.dumps(expected['source_hashes']))
-elif json.loads((source/'ready.json').read_text())!=expected['source_hashes']:
-    raise RuntimeError('Provisioned snapshot differs from manifest')
-""", source, archive_hash, json.dumps(manifest), timeout=900)
+source=Path(sys.argv[1]); expected=sys.argv[2]
+if (source/'.git').exists():
+    sha=subprocess.check_output(['git','-C',str(source),'rev-parse','HEAD'],text=True).strip()
+    dirty=subprocess.check_output(['git','-C',str(source),'status','--porcelain','--untracked-files=normal'],text=True)
+    if sha!=expected or dirty: raise RuntimeError('Cached Pi Git worktree differs from its validated revision')
+print(expected)
+""", source, manifest["git_sha"])
+            return proof
+        self.sync_git(source, branch, manifest["git_sha"])
+        self.provision(source, manifest)
+        return manifest["git_sha"]
 
     def launch(self, source, remote_attempt, local_attempt):
         self.python("import sys; from pathlib import Path; Path(sys.argv[1]).mkdir(parents=True,exist_ok=True)", remote_attempt)
@@ -397,7 +452,7 @@ def collect(remote, remote_attempt, local_attempt, job):
 
 def validate_decision(value):
     schema = read_json(SCHEMA)
-    if set(value) != set(schema["required"]) or value["action"] not in ("run_test", "patch_driver", "needs_hardware_action"):
+    if set(value) != set(schema["required"]) or value["action"] not in ("accept_result", "run_test", "patch_driver", "needs_hardware_action"):
         raise LoopError("Invalid coding-agent decision shape")
     for field in ("summary", "hypothesis", "expected_outcome", "falsification_condition", "reference"):
         if not isinstance(value[field], str) or not value[field].strip():
@@ -407,9 +462,9 @@ def validate_decision(value):
         raise LoopError("Decision lacks artifact evidence")
     if type(value["reproducibility_check"]) is not bool:
         raise LoopError("Invalid reproducibility check")
-    if value["action"] == "needs_hardware_action":
+    if value["action"] in ("accept_result", "needs_hardware_action"):
         if value["recipe"] is not None:
-            raise LoopError("Hardware action must not launch a recipe")
+            raise LoopError("Result acceptance/hardware attention must not launch a recipe")
     else:
         validate_recipe(value["recipe"])
         if value["recipe"]["duration_s"] != 10 or value["recipe"]["cycles"] != 1:
@@ -443,12 +498,21 @@ def coding_decision(state, root, attempt, analysis):
     context = dict(analysis=analysis, artifacts=str(attempt), history=state["attempts"],
                    current_recipe=read_json(attempt / "recipe.json"), acceptance=ACCEPTANCE,
                    user_observation=state.get("user_observation"), git_sha=before)
+    last = state["attempts"][-1]
+    phase, suggested = next_test(state, last, analysis)
+    context.update(phase=last["phase"], suggested_next_phase=phase, suggested_next_recipe=suggested)
     prompt = (
-        "Diagnose the BNO085 Pi capture and choose one evidence-based next experiment. Read its raw artifacts "
+        "Review this completed BNO085 Pi test, even if its gates passed. Diagnose failures and choose one "
+        "evidence-based next experiment or repair. If all Mac gates pass in GPIO mode, choose accept_result "
+        "with recipe null so the supervisor advances independent confirmation; do not make unnecessary "
+        "changes or invent new acceptance gates. Never accept a failed or CS-only test as qualification. "
+        "Read its raw artifacts "
         "and the local WildRobot SPI driver at ~/projects/wildrobot/runtime/wr_runtime/hardware/bno085.py; "
         "compare SparkFun beginSPI and ToddlerBot ~/projects/toddlerbot/toddlerbot/sensing/IMU.py (I2C). "
         "Report evidence, hypothesis, expected outcome and falsification. Do not guess wiring from Pi readback. "
-        "Choose needs_hardware_action when a physical observation is needed. "
+        "Choose needs_hardware_action only when progress requires a physical change/measurement. "
+        "Use available remote tests and code repairs before asking the operator to intervene; the "
+        "supervisor will execute your tests, validate/commit repairs and deploy with Git push/pull. "
         "For patch_driver, change ONLY wr2/sensing/bno085.py and tests/test_probe_bno085.py, add a meaningful "
         "regression test, run verification until it passes and create exactly one new local commit. "
         "Keep GPIO25 wiring, measured wake acknowledgement, report freshness and all acceptance gates. "
@@ -471,6 +535,10 @@ def coding_decision(state, root, attempt, analysis):
             raise LoopError("Coding agent failed; see " + str(attempt / "coding_agent.log"))
     decision = read_json(decision_path)
     validate_decision(decision)
+    if analysis["passed"] and analysis.get("gpio_mode") and decision["action"] != "accept_result":
+        raise LoopError("A passed GPIO result must advance confirmation without changes to the gates")
+    if decision["action"] == "accept_result" and not (analysis["passed"] and analysis.get("gpio_mode")):
+        raise LoopError("The agent cannot accept a failed or CS-only test")
     after = clean_sha(worktree)
     if decision["action"] == "patch_driver":
         verify_patch(worktree, before, after, attempt / "verification.log")
@@ -528,7 +596,7 @@ def run_session(root, state, remote=None):
         save("preflight")
         facts = remote.preflight()
         if (not facts["uv"] or not facts["spi"] or not facts["access"] or not facts["fuser"]
-                or not facts["repository"] or facts["machine"] not in ("aarch64", "armv7l")):
+                or not facts["repository"] or not facts["git"] or facts["machine"] not in ("aarch64", "armv7l")):
             raise LoopError("Pi preflight failed: " + json.dumps(facts))
         state["preflight"] = facts
         if clean_sha(Path(state["worktree"])) != state["git_sha"]:
@@ -541,8 +609,33 @@ def run_session(root, state, remote=None):
             if last is None or last["status"] == "analyzed":
                 if last:
                     analysis = read_json(root / "attempts" / last["id"] / "analysis.json")
-                    phase, value = next_test(state, last, analysis)
-                    if phase == "passed" and not state.get("user_observation_pending"):
+                    observation = state.get("observation_version", 0)
+                    if not last.get("review") or last.get("review_observation") != observation:
+                        save("reviewing")
+                        decision = coding_decision(state, root, root / "attempts" / last["id"], analysis)
+                        last.update(review=decision, review_observation=observation)
+                        write_json(root / "attempts" / last["id"] / "decision.json", decision)
+                        state["last_decision"] = decision
+                        print("Codex review: " + decision["summary"], flush=True)
+                        save("analyzing")
+                    decision = last["review"]
+                    if decision["action"] == "needs_hardware_action":
+                        save("needs_hardware_action")
+                        return 3
+                    if decision["action"] == "accept_result":
+                        if not analysis["passed"] or not analysis.get("gpio_mode"):
+                            raise LoopError("Only independently passed GPIO results can advance")
+                        phase, value = next_test(state, last, analysis)
+                        if state.get("user_observation_pending"):
+                            phase, value = "screen", recipe("gpio", last["recipe"]["baudrate"], last["recipe"]["read_skip_bytes"])
+                    else:
+                        phase, value = "screen", decision["recipe"]
+                        repeats = sum(a["git_sha"] == state["git_sha"] and a["recipe"] == value for a in state["attempts"])
+                        if (repeats and not state.get("user_observation_pending")
+                                and (not decision["reproducibility_check"] or repeats >= 2)):
+                            raise LoopError("Decision repeats an unchanged experiment without new evidence")
+                    state["user_observation_pending"] = False
+                    if phase == "passed":
                         identities = set()
                         for previous in state["attempts"]:
                             if (previous.get("passed") and previous["git_sha"] == last["git_sha"]
@@ -560,22 +653,7 @@ def run_session(root, state, remote=None):
                 if len(state["attempts"]) >= state["max_attempts"] or elapsed + time.monotonic() - entered >= state["max_seconds"]:
                     save("budget_exhausted")
                     return 2
-                if last:
-                    if state.get("user_observation_pending"):
-                        phase, value = "screen", recipe("gpio", last["recipe"]["baudrate"], last["recipe"]["read_skip_bytes"])
-                        state["user_observation_pending"] = False
-                    elif phase == "agent":
-                        save("improving")
-                        decision = coding_decision(state, root, root / "attempts" / last["id"], analysis)
-                        state["last_decision"] = decision
-                        if decision["action"] == "needs_hardware_action":
-                            save("needs_hardware_action")
-                            return 3
-                        phase, value = "screen", decision["recipe"]
-                        repeats = sum(a["git_sha"] == state["git_sha"] and a["recipe"] == value for a in state["attempts"])
-                        if repeats and (not decision["reproducibility_check"] or repeats >= 2):
-                            raise LoopError("Decision repeats an unchanged experiment without new evidence")
-                else:
+                if last is None:
                     phase, value = "screen", recipe()
                 identity = f"{len(state['attempts']) + 1:04d}"
                 local = root / "attempts" / identity
@@ -591,11 +669,18 @@ def run_session(root, state, remote=None):
             if last["status"] == "planned":
                 worktree = Path(state["worktree"])
                 if clean_sha(worktree) != last["git_sha"]:
-                    raise LoopError("Source changed before upload")
-                archive = local / "source.tar.gz"
-                git(worktree, "archive", "--format=tar.gz", "--output", str(archive), last["git_sha"], *SOURCE_FILES)
+                    raise LoopError("Source changed before Git deployment")
+                if last["git_sha"] not in state.get("published_shas", []):
+                    save("publishing")
+                    publish_revision(worktree, last["git_sha"], state["branch"], local / "git_push.log")
+                    state.setdefault("published_shas", []).append(last["git_sha"])
+                    save("syncing")
                 source = state["remote_root"] + "/source/" + last["git_sha"]
-                remote.prepare(source, archive, digest(archive), read_json(local / "manifest.json"))
+                deployed = remote.prepare(source, state["branch"], read_json(local / "manifest.json"))
+                if deployed != last["git_sha"]:
+                    raise LoopError("Pi deployment did not confirm the validated revision")
+                write_json(local / "deployment.json", dict(method="git", branch=state["branch"],
+                                                           git_sha=deployed, source=source))
                 last["source"], last["status"] = source, "submitted"
                 save("running")
             # Launch is an idempotent RPC, including after a lost SSH response.
@@ -683,7 +768,9 @@ def main(argv=None):
             Remote(**connection)
             sha = clean_sha(REPO_ROOT)
             if args.dry_run:
-                print(json.dumps(dict(connection=connection, git_sha=sha, recipe=recipe(), acceptance=ACCEPTANCE), indent=2))
+                print(json.dumps(dict(connection=connection, git_sha=sha, recipe=recipe(), acceptance=ACCEPTANCE,
+                                      deployment="git push/pull on imu-loop/<session>",
+                                      agent_review="every completed result"), indent=2))
                 return 0
             session_id = args.session_id or f"imu_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}"
             root = session_root(session_id)
@@ -730,6 +817,7 @@ def main(argv=None):
                 raise LoopError("Resume with --note describing the new physical observation")
             if args.note:
                 state["user_observation"], state["user_observation_pending"] = args.note, True
+                state["observation_version"] = state.get("observation_version", 0) + 1
             if state["status"] in ("stopped", "infrastructure_error") and state["attempts"]:
                 last = state["attempts"][-1]
                 if last["status"] == "analyzed":
