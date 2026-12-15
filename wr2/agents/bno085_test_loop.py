@@ -49,18 +49,28 @@ for signum in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):
 owner=subprocess.run(['fuser','/dev/spidev0.0'],capture_output=True,text=True)
 if owner.returncode!=1:
     raise RuntimeError('SPI0 CE0 is busy or ownership cannot be checked: '+owner.stdout+owner.stderr)
-sensor=SpiSensor(json.loads(sys.argv[1]))
+class MeterTransport(SpiSensor):
+    def set_report_interval(self,report,interval):
+        # A wiring measurement must not depend on sensor feature acknowledgements.
+        pass
+sensor=MeterTransport(json.loads(sys.argv[1]))
 try:
-    print('Preparing the same 10-second GPIO stream and drained idle as the failed capture...',flush=True)
-    sensor.open()
-    deadline=time.monotonic()+10
-    while time.monotonic()<deadline:
-        sensor.poll(); time.sleep(.001)
-    for report in (2,8): sensor.set_report_interval(report,0)
-    deadline=time.monotonic()+2
-    while time.monotonic()<deadline:
-        sensor.poll(); time.sleep(.01)
-    if sensor.ready(): raise RuntimeError('INT is already LOW after idle; wake transition cannot be measured')
+    print('Preparing GPIO voltage measurement without enabling sensor reports...',flush=True)
+    initialized=False
+    try:
+        sensor.open()
+        initialized=True
+        deadline=time.monotonic()+2
+        while time.monotonic()<deadline:
+            sensor.poll(); time.sleep(.01)
+    except (OSError,RuntimeError,ValueError) as error:
+        if sensor.gpio is None or sensor.spi is None: raise
+        initialized=False
+        print('SPI startup/drain unavailable: '+str(error),flush=True)
+    baseline_low=sensor.ready()
+    print('GPIO17 before hold=%s' % ('LOW' if baseline_low else 'HIGH'),flush=True)
+    if not initialized or baseline_low:
+        print('WIRING VOLTAGES ONLY: idle is unverified; an INT LOW reading cannot establish wake recovery.',flush=True)
     print('MEASUREMENT ONLY: PS0/WAKE will stay LOW for 20 seconds. Measure board PS0 and INT relative to board GND.',flush=True)
     sensor.pin('wake_pin',False)
     if sensor.gpio.input(sensor.config['wake_pin'])!=sensor.gpio.LOW:
@@ -71,7 +81,7 @@ try:
         time.sleep(1)
 finally:
     try:
-        if sensor.gpio is not None: sensor.pin('wake_pin',True)
+        if sensor.gpio is not None and sensor.spi is not None: sensor.pin('wake_pin',True)
     finally:
         sensor.close()
 print('PS0/WAKE released; resources closed. This measurement does not qualify the driver.',flush=True)

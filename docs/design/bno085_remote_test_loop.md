@@ -300,9 +300,11 @@ them on resume; `--codex-path` and `--codex-timeout-minutes` configure a new run
 A new revision/profile always starts with GPIO screening. CS-only is diagnostic.
 `meter` is an operator measurement command for a stopped campaign with a deployed
 snapshot. After the board guide's power-off continuity/strap checks, it runs
-ten seconds of streaming, drains idle and holds PS0 LOW for twenty seconds while
-printing GPIO17 levels. Its output streams immediately, and resources close on
-completion or interruption. It neither advances nor qualifies the campaign.
+transport startup with report enabling skipped, drains startup traffic and holds
+PS0 LOW for twenty seconds while printing GPIO levels. A failed SPI startup/drain
+after GPIO setup leaves a voltage-only window with no verified idle baseline.
+Its output streams immediately, and resources close on completion or interruption.
+It neither advances nor qualifies the campaign; normal probe gates are unchanged.
 
 Exit codes: **0** qualified, **2** budget exhausted, **3** physical observation
 needed, **4** infrastructure/validation error, **130** stopped. A probe's own

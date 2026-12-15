@@ -410,8 +410,12 @@ def test_actual_preflight_script_reads_metadata_without_gpio(tmp_path):
     assert type(facts["spi"]) is bool and type(facts["access"]) is bool
 
 
-@pytest.mark.parametrize("responds,interrupt", [(True, False), (False, False), (False, True)])
-def test_meter_holds_wake_low_without_spi_and_always_cleans_up(monkeypatch, responds, interrupt):
+@pytest.mark.parametrize("responds,interrupt,startup", [
+    (True, False, "normal"), (False, False, "normal"), (False, True, "normal"),
+    (False, False, "features"), (False, False, "product"), (False, False, "drain"),
+    (False, False, "baseline"), (False, False, "gpio"),
+])
+def test_meter_holds_wake_low_without_spi_and_always_cleans_up(monkeypatch, responds, interrupt, startup):
     from wr2.sensing import bno085
     clock = SimpleNamespace(now=0.)
     events = []
@@ -419,11 +423,26 @@ def test_meter_holds_wake_low_without_spi_and_always_cleans_up(monkeypatch, resp
         def __init__(self, config):
             self.config, self.low = config, False
             self.gpio = SimpleNamespace(LOW=0, input=lambda pin: 0 if self.low else 1)
+            self.spi = SimpleNamespace()
             clock.sensor = self
-        def open(self): events.append("open")
-        def set_report_interval(self, report, interval): events.append((report, interval))
-        def poll(self): assert not self.low, "SPI must stay idle during the voltage measurement"
-        def ready(self): return self.low and responds
+        def open(self):
+            events.append("open")
+            if startup == "gpio":
+                self.gpio = self.spi = None
+                raise OSError("GPIO setup failed")
+            if startup == "features":
+                self.set_report_interval(8, 20000)
+            if startup == "product":
+                raise RuntimeError("BNO085 timed out enabling product ID")
+        def set_report_interval(self, report, interval):
+            events.append((report, interval))
+            if interval:
+                raise RuntimeError("BNO085 timed out enabling sensor feature 8 interval 20000us")
+        def poll(self):
+            assert not self.low, "SPI must stay idle during the voltage measurement"
+            if startup == "drain":
+                raise ValueError("Invalid BNO085 SHTP header")
+        def ready(self): return startup == "baseline" or self.low and responds
         def pin(self, name, value):
             self.low = not value
             events.append((name, value, clock.now))
@@ -438,6 +457,11 @@ def test_meter_holds_wake_low_without_spi_and_always_cleans_up(monkeypatch, resp
             raise KeyboardInterrupt
         clock.now += seconds
     monkeypatch.setattr(loop.time, "sleep", sleep)
+    if startup == "gpio":
+        with pytest.raises(OSError, match="GPIO setup failed"):
+            exec(loop.METER_SCRIPT, {})
+        assert events == ["open", "closed"]
+        return
     if interrupt:
         with pytest.raises(KeyboardInterrupt):
             exec(loop.METER_SCRIPT, {})
@@ -447,6 +471,7 @@ def test_meter_holds_wake_low_without_spi_and_always_cleans_up(monkeypatch, resp
     assert levels[0][1] is False and levels[1][1] is True
     assert levels[1][2] - levels[0][2] == pytest.approx(0 if interrupt else 20)
     assert events[-1] == "closed"
+    assert not any(isinstance(event, tuple) and isinstance(event[0], int) for event in events)
 
 
 def test_meter_uses_existing_snapshot_in_gpio_mode_and_keeps_campaign_paused(session, monkeypatch):

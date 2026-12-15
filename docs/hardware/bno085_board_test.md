@@ -261,9 +261,13 @@ approximately 3.3V. Use the campaign's existing snapshot for a steady LOW window
 uv run --extra dev --extra sim python -m wr2.agents.bno085_test_loop meter --latest
 ```
 
-Wait for `MEASUREMENT ONLY`. The command reproduces the ten-second stream,
-disables reports, drains idle and holds PS0 LOW for twenty seconds. During that
-window measure board PS0, board INT and Pi physical pin 11 relative to GND:
+Wait for `MEASUREMENT ONLY`. This diagnostic initializes transport without
+enabling sensor reports, drains startup traffic and holds PS0 LOW for twenty
+seconds. It does not require gyro/game-vector feature acknowledgements. If SPI
+startup/draining fails after GPIO setup, or INT is already LOW, the window is
+labelled `WIRING VOLTAGES ONLY`: it can check physical voltage delivery but
+cannot establish idle wake recovery. During the window measure board PS0,
+board INT and Pi physical pin 11 relative to GND:
 
 | Observation | Implication |
 |---|---|
@@ -277,6 +281,14 @@ records no qualification pass and leaves campaign state unchanged. Preserve the
 meter readings as the next physical observation. A fresh `run` from the updated
 committed Mac checkout deploys the metadata correction; the existing campaign's
 worktree remains on its originally tested revision.
+
+RPi.GPIO's `This channel is already in use` warning describes an existing
+alternate pin function or output configuration, not a process identity; see
+[RPi.GPIO `setup_one`](https://github.com/sarnold/RPi.GPIO/blob/master/source/py_gpio.c).
+For example, CE0 may have been configured by the kernel SPI driver. The SPI
+ownership check/shared device lock remains in force, and warnings stay visible.
+A feature-8 timeout is a separate control failure; it remains a qualification
+failure in the normal probe and no longer prevents this voltage measurement.
 
 ## Development verification and sources
 
