@@ -304,6 +304,38 @@ ownership check/shared device lock remains in force, and warnings stay visible.
 A feature-8 timeout is a separate control failure; it remains a qualification
 failure in the normal probe and no longer prevents this voltage measurement.
 
+### Nine feature-ack failures in the Git-deployed campaign
+
+Campaign `imu_20261215_181732_8b8fab` reached product identification in all nine
+attempts but received neither an FC feature acknowledgement nor a sensor stream.
+It tried 50 kHz/1 MHz, GPIO/CS-only and zero/two-byte header tolerance. Revision
+`29e2344` completed all four product IDs before enabling reports; attempts
+0007–0009 still failed. Attempt 0009 was CS-only, so a requested GPIO reproduction
+at 1 MHz/zero preamble corresponds to attempt 0008's profile.
+
+These captures locate the failure at the first FD feature transaction. An idle
+null receive header is allowed by SHTP and does not prove a wiring fault or a
+successful write at the sensor pads. A multimeter can check MOSI continuity
+(Pi pin 19 to ADDR/MOSI), CS continuity (pin 24 to CS), ground and supply/strap
+voltages with the appropriate power-off/live measurement steps. It cannot
+decode a 1 MHz SPI frame.
+
+The agent withdrew a single-transfer experiment because the simulated board
+assumed separate header/payload calls. That is a test-model limitation, not
+physical evidence against the experiment. The model now accumulates MOSI bytes
+while CS is asserted and validates SHTP on release, independently of transfer
+chunking. The next bounded experiment clocks the complete packet in one SPI
+call, following [Adafruit's SPI write implementation](https://github.com/adafruit/Adafruit_CircuitPython_BNO08x/blob/main/adafruit_bno08x/spi.py).
+It releases WAKE after asserting CS and retains the measured wake requirement.
+SHTP does not establish that the former split write was invalid; hardware
+retesting is required, and no acceptance limit is relaxed.
+
+The instrument constraint is now carried into agent reviews. If the bounded
+experiment and continuity/voltage checks still leave the failure ambiguous,
+board-pad waveform capture may be needed to distinguish delivery from receive
+handling. No software fix or absence of further possible fixes can be inferred
+from the nine failed profiles alone.
+
 ## Development verification and sources
 
 ```bash

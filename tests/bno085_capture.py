@@ -33,28 +33,48 @@ def make_capture(directory, config, duration=10., cycles=1, failure=None):
             super().__init__(config, emit)
             self.clock = clock
             self.levels, self.active = {25: 1}, set()
+            self.tx, self.cs_active = bytearray(), False
             self.seq, self.next = 0, .02
             self.gpio = SimpleNamespace(HIGH=1, LOW=0,
-                output=lambda pin, value: self.levels.update({pin: value}),
+                output=self.output,
                 input=lambda pin: (self.levels[25] if pin == 25 else
                                    int(not self.pending and self.levels[25] != 0)))
             self.spi = SimpleNamespace(xfer2=self.transfer)
 
-        def transfer(self, data):
-            if len(data) != 4:
-                payload = bytes(data)
-                if payload[0] == 0xF9:
-                    response = struct.pack("<BBBBIIH", 0xF8, 1, 2, 3, 123, 456, 7)
+        def output(self, pin, value):
+            if pin == self.config["cs_pin"]:
+                if value == 0:
+                    assert not self.cs_active
+                    self.tx.clear()
+                    self.cs_active = True
+                elif self.cs_active:
+                    self.finish_packet()
+                    self.cs_active = False
+            self.levels[pin] = value
+
+        def finish_packet(self):
+            length, channel, _sequence = struct.unpack_from("<HBB", self.tx)
+            assert channel == 2 and length >= 4 and len(self.tx) >= length
+            assert not any(self.tx[length:]), "SHTP overrun must contain zero padding"
+            payload = bytes(self.tx[4:length])
+            if payload[0] == 0xF9:
+                assert payload == b"\xf9\0"
+                response = struct.pack("<BBBBIIH", 0xF8, 1, 2, 3, 123, 456, 7)
+            else:
+                assert payload[0] == 0xFD and len(payload) == 17
+                response = bytearray(payload)
+                response[0] = 0xFC
+                kind, us = payload[1], struct.unpack_from("<I", payload, 5)[0]
+                if us:
+                    self.active.add(kind)
+                    self.next = clock() + .02
                 else:
-                    response = bytearray(payload)
-                    response[0] = 0xFC
-                    kind, us = payload[1], struct.unpack_from("<I", payload, 5)[0]
-                    if us:
-                        self.active.add(kind)
-                        self.next = clock() + .02
-                    else:
-                        self.active.discard(kind)
-                self.pending.append((2, 0, response))
+                    self.active.discard(kind)
+            self.pending.append((2, 0, response))
+
+        def transfer(self, data):
+            assert self.cs_active, "SPI clocks require asserted CS"
+            self.tx.extend(data)
             return [0] * len(data)
 
         def open(self):

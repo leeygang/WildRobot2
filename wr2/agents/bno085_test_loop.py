@@ -497,7 +497,9 @@ def coding_decision(state, root, attempt, analysis):
     decision_path.unlink(missing_ok=True)
     context = dict(analysis=analysis, artifacts=str(attempt), history=state["attempts"],
                    current_recipe=read_json(attempt / "recipe.json"), acceptance=ACCEPTANCE,
-                   user_observation=state.get("user_observation"), git_sha=before)
+                   user_observation=state.get("user_observation"), git_sha=before,
+                   hardware_tools=state.get("hardware_tools") or ["multimeter"],
+                   pending_experiment=state.get("pending_experiment"))
     last = state["attempts"][-1]
     phase, suggested = next_test(state, last, analysis)
     context.update(phase=last["phase"], suggested_next_phase=phase, suggested_next_recipe=suggested)
@@ -511,6 +513,12 @@ def coding_decision(state, root, attempt, analysis):
         "compare SparkFun beginSPI and ToddlerBot ~/projects/toddlerbot/toddlerbot/sensing/IMU.py (I2C). "
         "Report evidence, hypothesis, expected outcome and falsification. Do not guess wiring from Pi readback. "
         "Choose needs_hardware_action only when progress requires a physical change/measurement. "
+        "Respect the available hardware_tools: do not prescribe a logic-analyzer capture as the only next "
+        "action when only a multimeter is available. Give applicable continuity/voltage checks first, and "
+        "state explicitly if an additional instrument is ultimately required. Do not claim no code changes "
+        "remain; say which supported experiments were exhausted and what evidence is still missing. "
+        "If git_sha differs from the last captured revision and pending_experiment describes a validated "
+        "untested change, select one GPIO screening run for that change before further repairs or hardware attention. "
         "Use available remote tests and code repairs before asking the operator to intervene; the "
         "supervisor will execute your tests, validate/commit repairs and deploy with Git push/pull. "
         "For patch_driver, change ONLY wr2/sensing/bno085.py and tests/test_probe_bno085.py, add a meaningful "
@@ -752,6 +760,8 @@ def main(argv=None):
     parser.add_argument("--codex-path", default="codex")
     parser.add_argument("--codex-timeout-minutes", type=float, default=15.)
     parser.add_argument("--note", help="New hardware observation when resuming")
+    parser.add_argument("--hardware-tools", nargs="+", choices=("multimeter", "logic-analyzer", "oscilloscope", "none"),
+                        help="Available bench instruments; updates saved context on run/resume")
     parser.add_argument("--attempt", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
@@ -785,7 +795,8 @@ def main(argv=None):
                          attempts=[], elapsed_s=0., max_attempts=args.max_attempts or 20,
                          max_seconds=(args.max_minutes or 120) * 60,
                          codex_path=shutil.which(args.codex_path) or args.codex_path,
-                         codex_timeout_s=args.codex_timeout_minutes * 60)
+                         codex_timeout_s=args.codex_timeout_minutes * 60,
+                         hardware_tools=args.hardware_tools or ["multimeter"])
             write_json(root / "acceptance.json", ACCEPTANCE)
         else:
             root = session_root(args.session_id, args.latest)
@@ -813,8 +824,11 @@ def main(argv=None):
             if state["status"] == "passed":
                 print("This session is already qualified: " + state["qualified_commit"])
                 return 0
-            if state["status"] == "needs_hardware_action" and not args.note:
+            if state["status"] == "needs_hardware_action" and not args.note and not args.hardware_tools:
                 raise LoopError("Resume with --note describing the new physical observation")
+            if args.hardware_tools:
+                state["hardware_tools"] = args.hardware_tools
+                state["observation_version"] = state.get("observation_version", 0) + 1
             if args.note:
                 state["user_observation"], state["user_observation_pending"] = args.note, True
                 state["observation_version"] = state.get("observation_version", 0) + 1

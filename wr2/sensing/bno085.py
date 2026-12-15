@@ -217,9 +217,10 @@ class SpiSensor:
             self.trace("wake_ack", int_low=True)
         self.pin("cs_pin", False)
         try:
-            raw = bytes(self.spi.xfer2(list(tx[:4])))
+            # Release WAKE after selecting the sensor, then clock the complete
+            # packet continuously as in Adafruit's SPI write implementation.
             self.pin("wake_pin", True)
-            raw += bytes(self.spi.xfer2(list(tx[4:])))
+            raw = bytes(self.spi.xfer2(list(tx)))
             # SPI is full duplex; retain a report received during the write.
             if raw and any(raw):
                 try:

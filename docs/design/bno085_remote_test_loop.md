@@ -226,6 +226,12 @@ reference. Allow `accept_result`, `run_test`, `patch_driver` or
 gates pass in GPIO mode; it makes no code changes and advances confirmation.
 Passing tests do not require artificial patches. Failed or CS-only results
 cannot be accepted as qualification.
+The agent also receives saved bench instruments and any validated, unexecuted
+experiment. The current bench defaults to a multimeter. It must propose applicable
+continuity/voltage checks before requiring an unavailable logic analyzer, and
+describe missing evidence rather than claiming all possible code changes are
+exhausted. `--hardware-tools` updates this context on run/resume and invalidates
+the prior review without asserting that a physical wiring change occurred.
 Validate recipe arguments against a finite set of supported modes, preambles,
 baudrates and bounded durations; construct SSH commands from validated values.
 
@@ -313,6 +319,9 @@ uv run --no-sync python -m wr2.agents.bno085_test_loop resume --latest
 uv run --no-sync python -m wr2.agents.bno085_test_loop resume --latest \
   --note "Verified continuity from physical pin 22 to the board PS0 pad"
 
+# Reconsider a paused decision with the available instrument constraint.
+uv run --no-sync python -m wr2.agents.bno085_test_loop resume --latest --hardware-tools multimeter
+
 # Obtain a steady PS0 LOW window for a multimeter, using the existing snapshot.
 uv run --no-sync python -m wr2.agents.bno085_test_loop meter --latest
 ```
@@ -323,6 +332,8 @@ Defaults are 20 hardware attempts, 120 active minutes and 15 minutes per coding
 turn. `--max-attempts` and `--max-minutes` set budgets on run or explicitly extend
 them on resume; `--codex-path` and `--codex-timeout-minutes` configure a new run.
 A new revision/profile always starts with GPIO screening. CS-only is diagnostic.
+`--hardware-tools` accepts `multimeter`, `logic-analyzer`, `oscilloscope` or
+`none`; the selected instruments persist in campaign state.
 Every completed campaign test enters `reviewing`, prints the Codex summary and
 saves `decision.json`. Validated repairs create one commit, publish the campaign
 branch, and deploy the confirmed SHA before the next test. Passing GPIO results

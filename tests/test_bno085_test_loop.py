@@ -678,3 +678,16 @@ def test_codex_process_review_cannot_accept_a_failed_test(session, tmp_path, pas
         with pytest.raises(loop.LoopError, match="cannot accept"):
             REAL_CODING_DECISION(state, root, attempt, analysis)
     assert (attempt / "coding_agent.log").exists()
+
+
+def test_instrument_update_reanalyzes_hardware_stop_without_claiming_hardware_change(session, monkeypatch):
+    root, state = session
+    state["status"] = "needs_hardware_action"
+    loop.write_json(root / "state.json", state)
+    monkeypatch.setattr(loop, "session_root", lambda *args: root)
+    observed = []
+    monkeypatch.setattr(loop, "run_session", lambda root, value: observed.append(value) or 3)
+    assert loop.main(["resume", "--session-id", "fixture", "--hardware-tools", "multimeter"]) == 3
+    assert observed[0]["hardware_tools"] == ["multimeter"]
+    assert observed[0]["observation_version"] == 1
+    assert "user_observation" not in observed[0]
