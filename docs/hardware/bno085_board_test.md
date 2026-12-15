@@ -211,6 +211,73 @@ still. Product metadata establishes protocol compatibility, not authenticity
 of Taobao silicon. A pass does not establish physical orientation accuracy,
 Pi timing under three servo buses, or walking/thermal qualification.
 
+### First remote campaign: streaming works, idle wake fails
+
+Campaign `imu_20261214_014552_d1e64e`, revision `4bc3fc6`, completed two remote
+jobs and collected their artifacts successfully. The GPIO job reached streaming
+and then failed on the first re-enable request after idle:
+
+| Report | Unique reports | Measured rate | Maximum host gap |
+|---|---:|---:|---:|
+| Gyro | 427 | 42.754 Hz | 33.780 ms |
+| Game rotation vector | 428 | 42.745 Hz | 34.214 ms |
+
+These stream measurements pass the current rate/gap limits. Values were finite;
+raw quaternion norms were 0.999960–1.000040 and game-vector accuracy was 3.
+Gyro accuracy was 0, so this capture does not establish gyro calibration quality.
+The requested feature intervals were acknowledged at 20,000 us; the measured
+host rates above are not an independently measured sensor acquisition frequency.
+
+Both reports disabled successfully. After 2.000057 seconds of drained idle,
+GPIO17 read HIGH. The sixth control request pulled GPIO25 LOW, but GPIO17 did
+not acknowledge within 500 ms; the request never reached SPI. Only five of the
+seven required control requests completed. Earlier INT LOW acknowledgements
+could have been pending traffic, so they cannot prove delivery of the WAKE
+transition to the sensor. The CS-only job failed at product ID startup, leaving
+its stream metrics untested. Both jobs closed their resources.
+
+A separate metadata defect was reproduced and corrected: the device returned
+one 16-byte F8 product record followed by a packet containing three more F8
+records. Those are software components, consistent with
+[CEVA SH-2 `getProdIdRx`](https://github.com/ceva-dsp/sh2/blob/master/sh2.c),
+which normally collects four product IDs. The driver previously overwrote the
+first identity with the next component and ignored the remaining batched IDs.
+It now retains the first response and all component records; the independent
+analyzer compares component identities across resets. This correction does
+not resolve or waive the observed idle wake failure.
+
+ToddlerBot uses Adafruit I2C and the same gyro/game-vector features, with no
+SPI PS0 wake path. WildRobot uses the same SPI mode/reset/startup timing but
+ignores a failed INT wait. WR2 retains the measured wake requirement because
+the CS-only comparison did not establish successful idle control traffic.
+
+For a multimeter, first power off and verify continuity from Pi physical pin
+22 to PS0/WAKE and pin 11 to INT. Check PS0 is not directly tied to 3.3V before
+driving it LOW; a pull-up resistor is distinct from a direct connection.
+Restore power, clip the meter's ground lead to board GND, and check PS1 is
+approximately 3.3V. Use the campaign's existing snapshot for a steady LOW window:
+
+```bash
+uv run --extra dev --extra sim python -m wr2.agents.bno085_test_loop meter --latest
+```
+
+Wait for `MEASUREMENT ONLY`. The command reproduces the ten-second stream,
+disables reports, drains idle and holds PS0 LOW for twenty seconds. During that
+window measure board PS0, board INT and Pi physical pin 11 relative to GND:
+
+| Observation | Implication |
+|---|---|
+| Pi GPIO25 reads LOW but board PS0 stays near 3.3V | Inspect PS0 wire, strap and board routing. |
+| Board PS0 is near 0V but board INT stays near 3.3V | The external WAKE level reaches the pad; investigate board/strap/internal wake behavior. |
+| Board INT is near 0V but Pi pin 11 or GPIO17 reads HIGH | Inspect the INT connection and header mapping. |
+| PS0, board INT and GPIO17 all go LOW | The wake path responds in this measurement; repeat qualification to reproduce the earlier failure. |
+
+The command releases PS0 and closes resources on completion/interruption. It
+records no qualification pass and leaves campaign state unchanged. Preserve the
+meter readings as the next physical observation. A fresh `run` from the updated
+committed Mac checkout deploys the metadata correction; the existing campaign's
+worktree remains on its originally tested revision.
+
 ## Development verification and sources
 
 ```bash

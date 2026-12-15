@@ -6,6 +6,15 @@ from types import SimpleNamespace
 from wr2.tools.probe_bno085 import ProbeSensor, probe
 
 
+# Actual F8 packets from remote attempt 0001: one ID, then three batched IDs.
+PRODUCT_PACKETS = (
+    bytes.fromhex("f8040302b4a69800060000000d000000"),
+    bytes.fromhex("f800010296a49800e600000004000000"
+                  "f800040436a39800e501000003000000"
+                  "f8000402e3a29800240200000a000000"),
+)
+
+
 class Clock:
     now = 0.
 

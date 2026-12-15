@@ -23,7 +23,7 @@ import uuid
 
 import yaml
 
-from wr2.tools.analyze_bno085 import ACCEPTANCE, analyze_capture, read_json
+from wr2.tools.analyze_bno085 import ACCEPTANCE, analyze_capture, firmware_identity, read_json
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -37,6 +37,45 @@ SOURCE_FILES = ("pyproject.toml", "uv.lock", "README.md", "wr2/__init__.py",
                 "wr2/sensing/__init__.py", "wr2/sensing/imu.py", "wr2/sensing/bno085.py",
                 "wr2/tools/__init__.py", "wr2/tools/probe_bno085.py", "wr2/tools/analyze_bno085.py",
                 "wr2/agents/__init__.py", "wr2/agents/bno085_test_loop.py", "wr2/agents/bno085_decision.schema.json")
+
+# Run against the campaign's existing snapshot; no new Pi deployment is needed.
+METER_SCRIPT = """
+import json,signal,subprocess,sys,time
+from wr2.sensing.bno085 import SpiSensor
+def interrupted(*args):
+    raise KeyboardInterrupt
+for signum in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):
+    signal.signal(signum,interrupted)
+owner=subprocess.run(['fuser','/dev/spidev0.0'],capture_output=True,text=True)
+if owner.returncode!=1:
+    raise RuntimeError('SPI0 CE0 is busy or ownership cannot be checked: '+owner.stdout+owner.stderr)
+sensor=SpiSensor(json.loads(sys.argv[1]))
+try:
+    print('Preparing the same 10-second GPIO stream and drained idle as the failed capture...',flush=True)
+    sensor.open()
+    deadline=time.monotonic()+10
+    while time.monotonic()<deadline:
+        sensor.poll(); time.sleep(.001)
+    for report in (2,8): sensor.set_report_interval(report,0)
+    deadline=time.monotonic()+2
+    while time.monotonic()<deadline:
+        sensor.poll(); time.sleep(.01)
+    if sensor.ready(): raise RuntimeError('INT is already LOW after idle; wake transition cannot be measured')
+    print('MEASUREMENT ONLY: PS0/WAKE will stay LOW for 20 seconds. Measure board PS0 and INT relative to board GND.',flush=True)
+    sensor.pin('wake_pin',False)
+    if sensor.gpio.input(sensor.config['wake_pin'])!=sensor.gpio.LOW:
+        raise RuntimeError('GPIO25 did not read back LOW')
+    for second in range(20):
+        wake_low=sensor.gpio.input(sensor.config['wake_pin'])==sensor.gpio.LOW
+        print('hold_s=%d GPIO25=%s GPIO17=%s' % (second,'LOW' if wake_low else 'HIGH','LOW' if sensor.ready() else 'HIGH'),flush=True)
+        time.sleep(1)
+finally:
+    try:
+        if sensor.gpio is not None: sensor.pin('wake_pin',True)
+    finally:
+        sensor.close()
+print('PS0/WAKE released; resources closed. This measurement does not qualify the driver.',flush=True)
+"""
 
 
 class LoopError(RuntimeError):
@@ -209,6 +248,14 @@ raise RuntimeError('Pi job did not write a completion record before deadline')
 
     def stop(self, remote_attempt):
         self.python("import sys; from pathlib import Path; (Path(sys.argv[1])/'stop.request').touch()", remote_attempt)
+
+    def meter(self, source, config):
+        arguments = [source + "/.venv/bin/python", "-c", METER_SCRIPT, json.dumps(config)]
+        command = "cd " + shlex.quote(source) + " && " + shlex.join(arguments)
+        # Stream the holding window immediately so the operator can use the meter.
+        result = subprocess.run(["ssh", *self.options, "-p", str(self.port), self.target, command], timeout=60)
+        if result.returncode:
+            raise LoopError("Wake measurement failed; inspect the preceding Pi output")
 
 
 def job_deadline(value):
@@ -468,8 +515,8 @@ def run_session(root, state, remote=None):
                                     and previous["recipe"]["wake_mode"] == "gpio"
                                     and spi_profile(previous["recipe"]) == spi_profile(last["recipe"])):
                                 measured = read_json(root / "attempts" / previous["id"] / "analysis.json")
-                                identities.update(tuple(sorted((k, v) for k, v in c["product_info"].items()
-                                                               if k != "reset_cause")) for c in measured["cycles"])
+                                identities.update(firmware_identity(c.get("product_ids", [c["product_info"]]))
+                                                  for c in measured["cycles"])
                         if len(identities) != 1:
                             raise LoopError("Firmware identity changed during qualification")
                         state["qualified_commit"] = last["git_sha"]
@@ -572,7 +619,7 @@ def session_root(session_id=None, latest=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("run", "status", "resume", "stop", "_remote-job"))
+    parser.add_argument("command", choices=("run", "status", "resume", "stop", "meter", "_remote-job"))
     parser.add_argument("--host", default="wrdev.local")
     parser.add_argument("--user", default="leeygang")
     parser.add_argument("--port", type=int, default=22)
@@ -627,6 +674,15 @@ def main(argv=None):
                       f"{state['session_id']}: {state['status']}; attempts={len(state['attempts'])}; "
                       f"commit={state['git_sha'][:12]}\n{state.get('error', '')}\n{state.get('last_decision', {}).get('summary', '')}")
                 return 0
+            if args.command == "meter":
+                if state["status"] not in ("needs_hardware_action", "infrastructure_error", "stopped", "budget_exhausted"):
+                    raise LoopError("Stop the campaign before measuring GPIO signals")
+                if not state["attempts"] or not state["attempts"][-1].get("source"):
+                    raise LoopError("No deployed Pi snapshot is available for measurement")
+                last = state["attempts"][-1]
+                profile = spi_profile(recipe("gpio", last["recipe"]["baudrate"], last["recipe"]["read_skip_bytes"]))
+                Remote(**state["connection"]).meter(last["source"], profile)
+                return 0
             if args.command == "stop":
                 (root / "stop.request").touch()
                 if state["attempts"] and state["attempts"][-1]["status"] != "analyzed":
@@ -661,6 +717,9 @@ def main(argv=None):
             except BlockingIOError:
                 raise LoopError("This session already has an active Mac supervisor") from None
             return run_session(root, state)
+    except KeyboardInterrupt:
+        print("Stopped", file=sys.stderr)
+        return 130
     except (LoopError, ValueError, FileNotFoundError, subprocess.TimeoutExpired) as exc:
         print(str(exc), file=sys.stderr)
         return 4

@@ -159,7 +159,10 @@ latency or Mac/Pi clock synchronization. Modulo-256 loss counts are estimates.
 Freeze the current probe acceptance at campaign start:
 
 - A complete product response and exact feature-interval acknowledgements for
-  gyro and game rotation; consistent firmware identity across resets.
+  gyro and game rotation; consistent software-component identities across resets.
+  SH-2 may return several 16-byte F8 records, including a batched packet. The
+  first response remains the compatibility `product_info`; all component IDs
+  participate in firmware consistency checks.
 - Requested 50 Hz, each measured unique-report stream at least 40 Hz, maximum
   host gap at most 100 ms, finite values and raw quaternion norm 0.9–1.1.
 - Valid production-driver samples with independently fresh gyro/quaternion
@@ -284,6 +287,9 @@ uv run --no-sync python -m wr2.agents.bno085_test_loop resume --latest
 # Resume a physical dependency with the actual new observation.
 uv run --no-sync python -m wr2.agents.bno085_test_loop resume --latest \
   --note "Verified continuity from physical pin 22 to the board PS0 pad"
+
+# Obtain a steady PS0 LOW window for a multimeter, using the existing snapshot.
+uv run --no-sync python -m wr2.agents.bno085_test_loop meter --latest
 ```
 
 Use `--session-id ID` to select a particular campaign. Connection overrides are
@@ -292,6 +298,11 @@ Defaults are 20 hardware attempts, 120 active minutes and 15 minutes per coding
 turn. `--max-attempts` and `--max-minutes` set budgets on run or explicitly extend
 them on resume; `--codex-path` and `--codex-timeout-minutes` configure a new run.
 A new revision/profile always starts with GPIO screening. CS-only is diagnostic.
+`meter` is an operator measurement command for a stopped campaign with a deployed
+snapshot. After the board guide's power-off continuity/strap checks, it runs
+ten seconds of streaming, drains idle and holds PS0 LOW for twenty seconds while
+printing GPIO17 levels. Its output streams immediately, and resources close on
+completion or interruption. It neither advances nor qualifies the campaign.
 
 Exit codes: **0** qualified, **2** budget exhausted, **3** physical observation
 needed, **4** infrastructure/validation error, **130** stopped. A probe's own

@@ -410,6 +410,58 @@ def test_actual_preflight_script_reads_metadata_without_gpio(tmp_path):
     assert type(facts["spi"]) is bool and type(facts["access"]) is bool
 
 
+@pytest.mark.parametrize("responds,interrupt", [(True, False), (False, False), (False, True)])
+def test_meter_holds_wake_low_without_spi_and_always_cleans_up(monkeypatch, responds, interrupt):
+    from wr2.sensing import bno085
+    clock = SimpleNamespace(now=0.)
+    events = []
+    class Sensor:
+        def __init__(self, config):
+            self.config, self.low = config, False
+            self.gpio = SimpleNamespace(LOW=0, input=lambda pin: 0 if self.low else 1)
+            clock.sensor = self
+        def open(self): events.append("open")
+        def set_report_interval(self, report, interval): events.append((report, interval))
+        def poll(self): assert not self.low, "SPI must stay idle during the voltage measurement"
+        def ready(self): return self.low and responds
+        def pin(self, name, value):
+            self.low = not value
+            events.append((name, value, clock.now))
+        def close(self): events.append("closed")
+    monkeypatch.setattr(bno085, "SpiSensor", Sensor)
+    monkeypatch.setattr(loop.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr=""))
+    monkeypatch.setattr(loop.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(sys, "argv", ["meter", json.dumps(loop.SPI)])
+    monkeypatch.setattr(loop.time, "monotonic", lambda: clock.now)
+    def sleep(seconds):
+        if interrupt and clock.sensor.low:
+            raise KeyboardInterrupt
+        clock.now += seconds
+    monkeypatch.setattr(loop.time, "sleep", sleep)
+    if interrupt:
+        with pytest.raises(KeyboardInterrupt):
+            exec(loop.METER_SCRIPT, {})
+    else:
+        exec(loop.METER_SCRIPT, {})
+    levels = [event for event in events if isinstance(event, tuple) and event[0] == "wake_pin"]
+    assert levels[0][1] is False and levels[1][1] is True
+    assert levels[1][2] - levels[0][2] == pytest.approx(0 if interrupt else 20)
+    assert events[-1] == "closed"
+
+
+def test_meter_uses_existing_snapshot_in_gpio_mode_and_keeps_campaign_paused(session, monkeypatch):
+    root, state = session
+    state["status"] = "needs_hardware_action"
+    state["attempts"] = [dict(source="/remote/source/sha", recipe=loop.recipe("cs-only"))]
+    loop.write_json(root / "state.json", state)
+    calls = []
+    monkeypatch.setattr(loop, "session_root", lambda *a: root)
+    monkeypatch.setattr(loop.Remote, "meter", lambda self, source, config: calls.append((source, config)))
+    assert loop.main(["meter", "--session-id", "fixture"]) == 0
+    assert calls == [("/remote/source/sha", loop.SPI)]
+    assert loop.read_json(root / "state.json") == state
+
+
 def test_provisioning_rejects_bad_source_before_install_or_gpio(tmp_path):
     content = tmp_path / "README.md"
     content.write_text("fixture")

@@ -3,9 +3,9 @@ from pathlib import Path
 
 import pytest
 
-from bno085_capture import make_capture
+from bno085_capture import PRODUCT_PACKETS, make_capture
 from wr2.agents.bno085_test_loop import SPI
-from wr2.tools.analyze_bno085 import analyze_capture
+from wr2.tools.analyze_bno085 import _decode, analyze_capture
 
 
 @pytest.fixture
@@ -27,6 +27,30 @@ def test_real_probe_stationary_sequences_pass_independent_decode(capture):
     for metrics in result["cycles"][0]["reports"].values():
         assert metrics["count"] >= 490
         assert metrics["rate_hz"] == pytest.approx(50, rel=.01)
+
+
+def test_independent_decoder_keeps_all_captured_product_components():
+    events = [dict(event="packet", channel=2, host_received_s=index + 1., payload_hex=p.hex())
+              for index, p in enumerate(PRODUCT_PACKETS)]
+    _, products, _ = _decode(events)
+    assert [p[1]["software_part"] for p in products] == [10004148, 10003606, 10003254, 10003171]
+
+
+def test_secondary_firmware_changes_fail_reset_confirmation(tmp_path):
+    path = tmp_path / "firmware"
+    make_capture(path, SPI, cycles=2)
+    def change(rows):
+        for e in rows:
+            if e["event"] == "packet" and e["channel"] == 2 and e["payload_hex"].startswith("f8"):
+                payload = bytes.fromhex(e["payload_hex"]).ljust(16, b"\0")
+                secondary = bytearray(PRODUCT_PACKETS[1][:16])
+                secondary[12] = e["cycle"]
+                e["payload_hex"] = (payload + secondary).hex()
+        return rows
+    change_events(path, change)
+    result = analyze_capture(path)
+    assert not result["passed"] and result["failure_code"] == "FIRMWARE_IDENTITY"
+    assert all(c["passed"] for c in result["cycles"])
 
 
 @pytest.mark.parametrize("mode,code", [("gpio", "WAKE_TIMEOUT"), ("cs-only", "PRODUCT_ID")])

@@ -10,6 +10,8 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
+from bno085_capture import PRODUCT_PACKETS
+
 from wr2.sensing.bno085 import SpiSensor, packet_prefix, validate_spi_config
 from wr2.tools import probe_bno085
 
@@ -50,6 +52,25 @@ def test_product_response_requires_fields_and_records_firmware():
     assert sensor.product_info == dict(reset_cause=1, software_major=2,
                                        software_minor=3, software_part=123,
                                        software_build=456, software_patch=7)
+
+
+def test_captured_product_components_preserve_the_first_identity():
+    sensor = SpiSensor(config())
+    sensor.handle_packet(2, 1, PRODUCT_PACKETS[0], 1.)
+    first = sensor.product_info.copy()
+    sensor.handle_packet(2, 2, PRODUCT_PACKETS[1], 2.)
+    assert sensor.product_info == first
+    assert first["software_part"] == 10004148
+    assert [p["software_part"] for p in sensor.product_ids] == [10004148, 10003606, 10003254, 10003171]
+    sensor.handle_packet(2, 3, PRODUCT_PACKETS[1], 3.)
+    assert len(sensor.product_ids) == 4
+
+
+def test_truncated_product_batch_cannot_initialize_metadata():
+    sensor = SpiSensor(config())
+    with pytest.raises(ValueError, match="product ID"):
+        sensor.handle_packet(2, 0, PRODUCT_PACKETS[0] + PRODUCT_PACKETS[1][:-1], 1.)
+    assert sensor.product_info is None and not sensor.product_ready and not sensor.product_ids
 
 
 def test_header_continuation_flag_uses_payload_length():

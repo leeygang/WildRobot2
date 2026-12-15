@@ -83,6 +83,7 @@ class SpiSensor:
         self.report_sequence = {}
         self.product_ready = False
         self.product_info = None
+        self.product_ids = []
         self.device_lock = None
 
     def lock_device(self):
@@ -239,15 +240,23 @@ class SpiSensor:
             return
         if channel == 2:
             if payload[0] == 0xF8:
-                if len(payload) < 14:
+                # SH-2 returns multiple software IDs, including batched 16-byte
+                # records (CEVA getProdIdRx). Keep the first response stable.
+                if len(payload) != 14 and (len(payload) < 16 or len(payload) % 16):
                     raise ValueError("Truncated BNO085 product ID response")
-                self.product_info = dict(
-                    reset_cause=payload[1], software_major=payload[2],
-                    software_minor=payload[3],
-                    software_part=struct.unpack_from("<I", payload, 4)[0],
-                    software_build=struct.unpack_from("<I", payload, 8)[0],
-                    software_patch=struct.unpack_from("<H", payload, 12)[0],
-                )
+                records = []
+                for offset in range(0, len(payload), 16):
+                    if payload[offset] != 0xF8:
+                        raise ValueError("Invalid BNO085 product ID response")
+                    fields = struct.unpack_from("<BBBBIIH", payload, offset)
+                    records.append(dict(zip(
+                        ("reset_cause", "software_major", "software_minor", "software_part",
+                         "software_build", "software_patch"), fields[1:])))
+                if self.product_info is None:
+                    self.product_info = records[0]
+                for record in records:
+                    if record not in self.product_ids:
+                        self.product_ids.append(record)
                 self.product_ready = True
             elif payload[0] == 0xFC and len(payload) >= 17:
                 self.features.add(payload[1])

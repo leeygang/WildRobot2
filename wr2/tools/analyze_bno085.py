@@ -23,6 +23,12 @@ def read_json(path):
     return json.loads(Path(path).read_text(), parse_constant=invalid)
 
 
+def firmware_identity(products):
+    """Software components may arrive in separate/batched packets; reset causes vary."""
+    return tuple(sorted({tuple(sorted((k, v) for k, v in product.items() if k != "reset_cause"))
+                         for product in products}))
+
+
 def _stamp(event, field="host_received_s"):
     value = event[field]
     if type(value) not in (int, float) or not np.isfinite(value):
@@ -50,12 +56,15 @@ def _decode(events):
             continue
         if channel == 2:
             if payload[0] == 0xF8:
-                if len(payload) < 14:
+                if len(payload) != 14 and (len(payload) < 16 or len(payload) % 16):
                     raise ValueError("Truncated product response")
-                fields = struct.unpack_from("<BBBBIIH", payload)
-                products.append((stamp, dict(zip(
-                    ("reset_cause", "software_major", "software_minor", "software_part",
-                     "software_build", "software_patch"), fields[1:]))))
+                for offset in range(0, len(payload), 16):
+                    if payload[offset] != 0xF8:
+                        raise ValueError("Invalid batched product response")
+                    fields = struct.unpack_from("<BBBBIIH", payload, offset)
+                    products.append((stamp, dict(zip(
+                        ("reset_cause", "software_major", "software_minor", "software_part",
+                         "software_build", "software_patch"), fields[1:]))))
             if payload[0] == 0xFC:
                 if len(payload) < 17:
                     raise ValueError("Truncated feature response")
@@ -274,17 +283,18 @@ def analyze_capture(directory, expected=None):
         results.append(dict(cycle=cycle["cycle"], passed=not errors, stage=cycle["stage"],
                             errors=errors, failure_code=failure_code(errors), reports=metrics,
                             product_info=products[0][1] if products else None,
+                            product_ids=[p[1] for p in products],
                             packets_by_channel=cycle["packets_by_channel"]))
     complete = len(results) == summary["requested_cycles"] and not summary["interrupted"]
-    identities = [tuple((k, v) for k, v in c["product_info"].items() if k != "reset_cause")
-                  for c in results if c["product_info"]]
+    identities = [firmware_identity(c["product_ids"]) for c in results if c["product_ids"]]
     passed = complete and bool(results) and all(c["passed"] for c in results)
-    if len(set(identities)) > 1:
+    identity_mismatch = len(set(identities)) > 1
+    if identity_mismatch:
         passed = False
     return dict(passed=passed, gpio_mode=gpio, complete=complete, spi=summary["spi"],
                 driver_sha256=summary["driver_sha256"], cycles=results,
                 failure_code=next((c["failure_code"] for c in results if c["errors"]),
-                                  None if passed else "INCOMPLETE"))
+                                  "FIRMWARE_IDENTITY" if identity_mismatch else None if passed else "INCOMPLETE"))
 
 
 def main(argv=None):
