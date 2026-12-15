@@ -135,7 +135,9 @@ class SpiSensor:
                 time.sleep(0.002)
             self.handle_packet(*self.read_packet(), time.monotonic())
         self.send(2, bytes([0xF9, 0]))
-        self.wait_for(lambda: self.product_ready, "product ID")
+        # Match CEVA sh2_getProdIds: finish all four BNO085 software IDs
+        # before starting feature configuration, even if the first ID is valid.
+        self.wait_for(lambda: len(self.product_ids) >= 4, "product ID")
         for report in (0x08, 0x02):
             self.set_report_interval(report, round(1_000_000 / c["sampling_hz"]))
 

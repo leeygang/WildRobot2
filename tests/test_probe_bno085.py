@@ -276,6 +276,61 @@ def test_full_duplex_write_retains_a_partial_incoming_report(monkeypatch):
     np.testing.assert_array_equal(sensor.readings[8][0], [0, 0, 0, 1])
 
 
+@pytest.mark.parametrize("complete", [True, False])
+def test_startup_waits_for_all_product_ids_before_feature_write(monkeypatch, complete):
+    gpio = SimpleNamespace(BCM=11, IN=0, OUT=1, HIGH=1, LOW=0, PUD_UP=22,
+                           setmode=Mock(), setup=Mock(), cleanup=Mock(), output=Mock())
+    rpi = ModuleType("RPi")
+    rpi.GPIO = gpio
+    monkeypatch.setitem(sys.modules, "RPi", rpi)
+    monkeypatch.setitem(sys.modules, "RPi.GPIO", gpio)
+    spi = SimpleNamespace(open=Mock(), close=Mock())
+    monkeypatch.setitem(sys.modules, "spidev", SimpleNamespace(SpiDev=lambda: spi))
+    sensor = SpiSensor(config(25))
+    clock = Clock()
+    monkeypatch.setattr("wr2.sensing.bno085.time.monotonic", clock)
+    monkeypatch.setattr("wr2.sensing.bno085.time.sleep", clock.sleep)
+    packets = [(0, 0, b"advertisement"), (2, 0, b"\xf1"), (1, 0, b"\x01")]
+    remaining = [(2, 2, PRODUCT_PACKETS[1])] if complete else []
+    requests = []
+
+    def ready():
+        # Reproduce the first ID arriving before the remaining three IDs.
+        if requests and remaining and clock() >= .024:
+            packets.extend(remaining)
+            remaining.clear()
+        return bool(packets)
+
+    def send(channel, payload):
+        requests.append(bytes(payload))
+        if payload[0] == 0xF9:
+            assert packets == [(1, 0, b"\x01")]
+            packets.append((2, 1, PRODUCT_PACKETS[0]))
+        else:
+            assert len(sensor.product_ids) == 4, "Feature write overlapped product ID query"
+            assert not remaining and clock() >= .024
+            response = bytearray(payload)
+            response[0] = 0xFC
+            sensor.handle_packet(2, 3, response, clock())
+
+    monkeypatch.setattr(sensor, "ready", ready)
+    monkeypatch.setattr(sensor, "read_packet", lambda: packets.pop(0))
+    monkeypatch.setattr(sensor, "send", send)
+    try:
+        if complete:
+            sensor.open()
+            assert [request[:2] for request in requests] == [b"\xf9\0", b"\xfd\x08", b"\xfd\x02"]
+            assert sensor.feature_intervals == {8: 20000, 2: 20000}
+        else:
+            with pytest.raises(RuntimeError, match="enabling product ID"):
+                sensor.open()
+            assert requests == [b"\xf9\0"]
+            assert not sensor.features and sensor.product_info["software_part"] == 10004148
+    finally:
+        sensor.close()
+    spi.close.assert_called_once()
+
+
 def test_fixed_open_queries_after_two_packets_and_never_claims_gpio25(monkeypatch):
     gpio = SimpleNamespace(BCM=11, IN=0, OUT=1, HIGH=1, LOW=0, PUD_UP=22,
                            setmode=Mock(), setup=Mock(), cleanup=Mock(), output=Mock())
@@ -297,7 +352,8 @@ def test_fixed_open_queries_after_two_packets_and_never_claims_gpio25(monkeypatc
             # WildRobot/SparkFun query immediately after two startup packets.
             assert startup == [(1, 0, b"\x01")]
             assert clock() < .1
-            sensor.handle_packet(2, 0, struct.pack("<BBBBIIH", 0xF8, 1, 2, 3, 123, 456, 7), clock())
+            for sequence, response in enumerate(PRODUCT_PACKETS, 1):
+                sensor.handle_packet(2, sequence, response, clock())
         else:
             response = bytearray(payload)
             response[0] = 0xFC
@@ -464,7 +520,8 @@ def test_gpio25_is_high_before_reset_is_released(monkeypatch):
     monkeypatch.setattr(sensor, "poll", lambda: None)
     def send(channel, payload):
         if payload[0] == 0xF9:
-            sensor.handle_packet(2, 0, struct.pack("<BBBBIIH", 0xF8, 1, 2, 3, 123, 456, 7), clock())
+            for sequence, response in enumerate(PRODUCT_PACKETS, 1):
+                sensor.handle_packet(2, sequence, response, clock())
         else:
             response = bytearray(payload)
             response[0] = 0xFC
