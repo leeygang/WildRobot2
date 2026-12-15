@@ -305,6 +305,10 @@ PS0 LOW for twenty seconds while printing GPIO levels. A failed SPI startup/drai
 after GPIO setup leaves a voltage-only window with no verified idle baseline.
 Its output streams immediately, and resources close on completion or interruption.
 It neither advances nor qualifies the campaign; normal probe gates are unchanged.
+It also emits `wake_timing` with the first observed INT LOW, last observed HIGH,
+maximum pre-response polling gap and baseline validity. INT is polled every
+0.5 ms before the first LOW; one-second display lines alone cannot establish
+whether the driver's 500 ms acknowledgement window was met.
 
 Exit codes: **0** qualified, **2** budget exhausted, **3** physical observation
 needed, **4** infrastructure/validation error, **130** stopped. A probe's own

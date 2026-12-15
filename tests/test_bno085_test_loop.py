@@ -410,12 +410,13 @@ def test_actual_preflight_script_reads_metadata_without_gpio(tmp_path):
     assert type(facts["spi"]) is bool and type(facts["access"]) is bool
 
 
-@pytest.mark.parametrize("responds,interrupt,startup", [
-    (True, False, "normal"), (False, False, "normal"), (False, True, "normal"),
-    (False, False, "features"), (False, False, "product"), (False, False, "drain"),
-    (False, False, "baseline"), (False, False, "gpio"),
+@pytest.mark.parametrize("responds,interrupt,startup,delay", [
+    (True, False, "normal", 0), (False, False, "normal", 0), (False, True, "normal", 0),
+    (False, False, "features", 0), (False, False, "product", 0), (False, False, "drain", 0),
+    (False, False, "baseline", 0), (False, False, "gpio", 0),
+    (True, False, "normal", .2), (True, False, "normal", .8),
 ])
-def test_meter_holds_wake_low_without_spi_and_always_cleans_up(monkeypatch, responds, interrupt, startup):
+def test_meter_holds_wake_low_without_spi_and_always_cleans_up(monkeypatch, capsys, responds, interrupt, startup, delay):
     from wr2.sensing import bno085
     clock = SimpleNamespace(now=0.)
     events = []
@@ -442,9 +443,12 @@ def test_meter_holds_wake_low_without_spi_and_always_cleans_up(monkeypatch, resp
             assert not self.low, "SPI must stay idle during the voltage measurement"
             if startup == "drain":
                 raise ValueError("Invalid BNO085 SHTP header")
-        def ready(self): return startup == "baseline" or self.low and responds
+        def ready(self):
+            return startup == "baseline" or self.low and responds and clock.now - self.started >= delay
         def pin(self, name, value):
             self.low = not value
+            if not value:
+                self.started = clock.now
             events.append((name, value, clock.now))
         def close(self): events.append("closed")
     monkeypatch.setattr(bno085, "SpiSensor", Sensor)
@@ -472,6 +476,16 @@ def test_meter_holds_wake_low_without_spi_and_always_cleans_up(monkeypatch, resp
     assert levels[1][2] - levels[0][2] == pytest.approx(0 if interrupt else 20)
     assert events[-1] == "closed"
     assert not any(isinstance(event, tuple) and isinstance(event[0], int) for event in events)
+    if not interrupt:
+        measured = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith('{')][0]
+        if responds:
+            assert measured["first_int_low_ms"] == pytest.approx(delay * 1000, abs=.51)
+            assert measured["max_poll_gap_ms"] <= .501
+            if delay == 0:
+                assert measured["last_int_high_ms"] is None
+        elif startup != "baseline":
+            assert measured["first_int_low_ms"] is None
+        assert measured["idle_verified"] == (startup not in ("product", "drain", "baseline"))
 
 
 def test_meter_uses_existing_snapshot_in_gpio_mode_and_keeps_campaign_paused(session, monkeypatch):

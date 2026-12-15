@@ -72,13 +72,37 @@ try:
     if not initialized or baseline_low:
         print('WIRING VOLTAGES ONLY: idle is unverified; an INT LOW reading cannot establish wake recovery.',flush=True)
     print('MEASUREMENT ONLY: PS0/WAKE will stay LOW for 20 seconds. Measure board PS0 and INT relative to board GND.',flush=True)
+    started=time.monotonic()
     sensor.pin('wake_pin',False)
     if sensor.gpio.input(sensor.config['wake_pin'])!=sensor.gpio.LOW:
         raise RuntimeError('GPIO25 did not read back LOW')
-    for second in range(20):
-        wake_low=sensor.gpio.input(sensor.config['wake_pin'])==sensor.gpio.LOW
-        print('hold_s=%d GPIO25=%s GPIO17=%s' % (second,'LOW' if wake_low else 'HIGH','LOW' if sensor.ready() else 'HIGH'),flush=True)
-        time.sleep(1)
+    first_low=None
+    last_high=None
+    previous=started
+    max_poll_gap=0.
+    next_display=started
+    deadline=started+20
+    def timing():
+        return dict(event='wake_timing',first_int_low_ms=first_low,last_int_high_ms=last_high,
+                    max_poll_gap_ms=max_poll_gap,idle_verified=initialized and not baseline_low)
+    while time.monotonic()<deadline:
+        int_low=sensor.ready()
+        now=time.monotonic()
+        if first_low is None:
+            max_poll_gap=max(max_poll_gap,(now-previous)*1000)
+            if int_low:
+                first_low=(now-started)*1000
+                print(json.dumps(timing()),flush=True)
+            else:
+                last_high=(now-started)*1000
+        previous=now
+        if now>=next_display:
+            wake_low=sensor.gpio.input(sensor.config['wake_pin'])==sensor.gpio.LOW
+            print('hold_s=%d GPIO25=%s GPIO17=%s' % (int(now-started),'LOW' if wake_low else 'HIGH','LOW' if int_low else 'HIGH'),flush=True)
+            next_display=now+1
+        delay=.0005 if first_low is None else max(0,next_display-time.monotonic())
+        time.sleep(max(0,min(delay,deadline-time.monotonic())))
+    if first_low is None: print(json.dumps(timing()),flush=True)
 finally:
     try:
         if sensor.gpio is not None and sensor.spi is not None: sensor.pin('wake_pin',True)

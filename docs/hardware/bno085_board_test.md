@@ -282,6 +282,20 @@ meter readings as the next physical observation. A fresh `run` from the updated
 committed Mac checkout deploys the metadata correction; the existing campaign's
 worktree remains on its originally tested revision.
 
+The meter samples INT every 0.5 ms until the first LOW and emits a `wake_timing`
+JSON record with `first_int_low_ms`, `last_int_high_ms`, `max_poll_gap_ms` and
+`idle_verified`. These are Pi host observation times relative to the GPIO LOW
+write; scheduler delays are reflected in the observed polling gap. The normal
+driver still waits 500 ms after its 2 ms wake settling interval.
+`last_int_high_ms` is null when no HIGH sample was observed after driving LOW.
+
+A console trace that reads HIGH at `hold_s=0` and LOW at `hold_s=1` establishes
+only a roughly zero-to-one-second observation window. It cannot distinguish a
+prompt response from one beyond the driver's timeout. A valid baseline and
+the timing record are needed before considering a timeout change. This meter
+mode starts without sensor reports, so passing it also does not establish wake
+recovery after disabling an active gyro/game-vector stream.
+
 RPi.GPIO's `This channel is already in use` warning describes an existing
 alternate pin function or output configuration, not a process identity; see
 [RPi.GPIO `setup_one`](https://github.com/sarnold/RPi.GPIO/blob/master/source/py_gpio.c).
