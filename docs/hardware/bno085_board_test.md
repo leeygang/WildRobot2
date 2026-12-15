@@ -336,6 +336,46 @@ board-pad waveform capture may be needed to distinguish delivery from receive
 handling. No software fix or absence of further possible fixes can be inferred
 from the nine failed profiles alone.
 
+### Continuous-write experiment: attempts 0010–0013
+
+All four artifact bundles and their source hashes independently match revision
+`53f9354`. The experiment completed the product query before feature setup and
+sent each control packet in one continuous SPI transfer:
+
+| Attempt | Mode | Baudrate | Failure |
+|---|---|---:|---|
+| 0010 | GPIO | 1 MHz | Feature-8 acknowledgement timeout |
+| 0011 | GPIO | 50 kHz | Feature-8 acknowledgement timeout |
+| 0012 | CS-only | 50 kHz | Product-ID timeout |
+| 0013 | CS-only | 1 MHz | Feature-8 acknowledgement timeout |
+
+The three feature failures received all four product IDs first, then recorded
+a completed `FD 08` request for a 20,000-us interval. No FC acknowledgement or
+sensor report followed. GPIO attempts recorded INT-low wake observations.
+Every job closed its resources. Streaming was never tested: report rates and
+gaps remain null, not measured zeroes.
+
+This falsifies the tested hypothesis that continuous writing alone resolves
+the feature failure. It does not prove a wiring fault, sensor defect, or correct
+physical delivery of the 21-byte feature frame. Null MISO headers are permitted
+by SHTP. The CS-only readiness difference also limits that comparison; it does
+not explain the GPIO failures, which already wait for INT.
+
+The pause for physical measurements is appropriate. With power removed, check
+the connection endpoints in the wiring table, prioritizing MOSI (Pi pin 19 to
+ADDR/MOSI), CS (24 to CS), WAKE (22 to PS0), INT (11 to INT) and common ground.
+Connected wire endpoints should have near-zero resistance. Check for direct
+unintended shorts and a remaining PS0-to-3.3V strap. With power restored, measure
+board supply and PS1 near 3.3V, then use `meter --latest` to record board PS0,
+board INT and Pi pin 11 during the LOW window. Its no-report wake condition is
+distinct from the failed feature transaction.
+
+Correct static measurements would rule out those tested static explanations,
+but a multimeter cannot establish SPI frame delivery or FC response timing at
+1 MHz. If the failure persists after those checks, board-pad waveform capture
+with an additional suitable instrument may be necessary. Keep all captures and
+acceptance gates; no further parameter sweep is justified by these results.
+
 ## Development verification and sources
 
 ```bash
