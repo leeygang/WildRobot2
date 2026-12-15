@@ -37,9 +37,30 @@ def test_fixed_ps0_send_does_not_drive_or_wait_for_wake(monkeypatch):
     sensor.gpio.input.assert_not_called()
     assert [call.args for call in sensor.gpio.output.call_args_list] == [(8, 0), (8, 1)]
     assert [call.args[0] for call in sensor.spi.xfer2.call_args_list] == [
-        [6, 0, 2, 0], [0xF9, 0],
+        [6, 0, 2, 0, 0xF9, 0],
     ]
     assert sensor.sequence[2] == 1
+
+
+def test_feature_write_is_one_complete_transaction_after_wake(monkeypatch):
+    sensor = SpiSensor(config(25))
+    levels = {8: 1, 25: 1}
+    sensor.gpio = SimpleNamespace(HIGH=1, LOW=0,
+        output=lambda pin, value: levels.update({pin: value}),
+        input=lambda pin: levels[25])
+    payload = bytearray(17)
+    payload[:2] = bytes([0xFD, 8])
+    struct.pack_into("<I", payload, 5, 20000)
+    calls = []
+    def transfer(data):
+        assert levels[8] == 0 and levels[25] == 1
+        calls.append(bytes(data))
+        return [0] * len(data)
+    sensor.spi = SimpleNamespace(xfer2=transfer)
+    monkeypatch.setattr("wr2.sensing.bno085.time.sleep", lambda seconds: None)
+    sensor.send(2, payload)
+    assert calls == [struct.pack("<HBB", 21, 2, 0) + payload]
+    assert levels == {8: 1, 25: 1}
 
 
 def test_product_response_requires_fields_and_records_firmware():
@@ -268,7 +289,7 @@ def test_full_duplex_write_retains_a_partial_incoming_report(monkeypatch):
     sensor.gpio = SimpleNamespace(HIGH=1, LOW=0, output=Mock(), input=Mock(return_value=1))
     payload = report(8, 7)
     sensor.spi = SimpleNamespace(xfer2=Mock(side_effect=[
-        list(struct.pack("<HBB", 16, 3, 0)), list(payload[:2]), list(payload[2:]),
+        list(struct.pack("<HBB", 16, 3, 0) + payload[:2]), list(payload[2:]),
     ]))
     sensor.send(2, b"\xf9\0")
     sensor.poll()
@@ -451,7 +472,7 @@ def test_gpio25_send_pulses_wake_and_observes_gpio17_ack(monkeypatch):
         return pins[25]  # The simulated board asserts INT when WAKE goes low.
     sensor.gpio = SimpleNamespace(HIGH=1, LOW=0,
                                   output=Mock(side_effect=output), input=Mock(side_effect=read))
-    sensor.spi = SimpleNamespace(xfer2=Mock(side_effect=[[5, 0, 1, 0], [1, 0]]))
+    sensor.spi = SimpleNamespace(xfer2=Mock(side_effect=[[5, 0, 1, 0, 1, 0]]))
     monkeypatch.setattr("wr2.sensing.bno085.time.sleep", lambda duration: None)
     sensor.send(2, b"\xf9\0")
     assert [call.args for call in sensor.gpio.output.call_args_list] == [
