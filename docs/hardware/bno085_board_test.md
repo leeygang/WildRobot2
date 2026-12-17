@@ -403,6 +403,34 @@ requires a gyro subscription for fusion. If gyro also fails, it points to a
 general feature transaction problem; if gyro succeeds and game vector fails,
 the capture will discriminate the fusion request from general control delivery.
 
+### Gyro-first result: attempt 0014
+
+The artifact and source hashes independently match `7e33629`. All four product
+IDs arrived, followed by the correct FD 02 request for a 20,000-us gyro interval.
+GPIO wake was acknowledged and the write completed, but no FC acknowledgement
+or sensor report followed. Setup failed at gyro report 2, before game-vector
+configuration. Cleanup succeeded and streaming rates/gaps remain untested.
+
+This rejects initialization order as the sole explanation at the tested GPIO,
+1 MHz, zero-preamble profile. Together with the preceding game-vector failures,
+it points to the feature transaction or its response rather than a fusion-only
+dependency. It does not identify sensor rejection versus on-wire delivery or
+receive-path failure. ToddlerBot's gyro-first ordering is now followed, while
+its I2C transport cannot establish correctness of the WR2 SPI path.
+
+The agent correctly requests the still-missing board-pad measurements. Its
+statement about the 0.607-ms polling gap needs a qualification: that gap prevents
+an exact falling-edge timestamp, but a first LOW observed by 0.634 ms clearly
+falls inside the 500-ms wait in the tested no-report state. No timeout extension
+is supported, and the already verified continuity/PS1 checks need not be repeated.
+
+Next measure the board's actual 3.3V supply, plus board PS0, board INT and Pi
+physical pin 11 during `meter --latest`'s LOW window, all relative to board GND.
+PS1 at 3.3V does not substitute for a supply measurement. If the supply is stable
+near 3.3V and the three signal points match near 0V, the tested static electrical
+explanations lose support; a dynamic SPI capture then becomes the next useful
+evidence. A multimeter cannot verify the complete 21-byte feature frame.
+
 ## Development verification and sources
 
 ```bash
