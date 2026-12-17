@@ -138,7 +138,8 @@ class SpiSensor:
         # Match CEVA sh2_getProdIds: finish all four BNO085 software IDs
         # before starting feature configuration, even if the first ID is valid.
         self.wait_for(lambda: len(self.product_ids) >= 4, "product ID")
-        for report in (0x08, 0x02):
+        # Match ToddlerBot: establish gyro reporting before requesting fusion.
+        for report in (0x02, 0x08):
             self.set_report_interval(report, round(1_000_000 / c["sampling_hz"]))
 
     def set_report_interval(self, report, interval_us):

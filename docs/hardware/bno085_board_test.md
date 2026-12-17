@@ -376,6 +376,33 @@ but a multimeter cannot establish SPI frame delivery or FC response timing at
 with an additional suitable instrument may be necessary. Keep all captures and
 acceptance gates; no further parameter sweep is justified by these results.
 
+### Continuity, PS1 and no-report wake measurement
+
+The user verified continuity on the priority signal paths and measured PS1 at
+3.3V after power-on. The no-report meter diagnostic recorded a HIGH INT baseline
+and `idle_verified: true`, then:
+
+- Last observed INT HIGH: **0.027611 ms** after the LOW command.
+- First observed INT LOW: **0.634142 ms**, approximately 634 microseconds.
+- Maximum pre-response polling gap: **0.606531 ms**.
+
+These host observations bracket the transition within the polling interval and
+show a response under 1 ms in the tested no-report state. They give no basis for
+extending the driver's 500 ms wait. They also argue against a permanently stuck
+HIGH GPIO17. They do not prove the physical 21-byte SPI feature frame or recovery
+after disabling an active gyro/game-vector stream; board-pad PS0/INT voltages
+were not supplied in this result.
+
+One ToddlerBot-aligned software comparison remains: the thirteen campaign
+attempts stopped at the first game-vector feature (FD 08), so gyro configuration
+was never tried after those failures. ToddlerBot `toddlerbot/sensing/IMU.py`
+enables gyro before game rotation. WR2 now uses that order (FD 02 then FD 08),
+retaining the same 20,000-us intervals and all acknowledgement/stream gates.
+This is a bounded test of initialization order, not a claim that the sensor
+requires a gyro subscription for fusion. If gyro also fails, it points to a
+general feature transaction problem; if gyro succeeds and game vector fails,
+the capture will discriminate the fusion request from general control delivery.
+
 ## Development verification and sources
 
 ```bash

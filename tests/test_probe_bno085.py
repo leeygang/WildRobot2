@@ -297,8 +297,8 @@ def test_full_duplex_write_retains_a_partial_incoming_report(monkeypatch):
     np.testing.assert_array_equal(sensor.readings[8][0], [0, 0, 0, 1])
 
 
-@pytest.mark.parametrize("complete", [True, False])
-def test_startup_waits_for_all_product_ids_before_feature_write(monkeypatch, complete):
+@pytest.mark.parametrize("complete,gyro_ack", [(True, True), (True, False), (False, False)])
+def test_startup_waits_for_all_product_ids_before_feature_write(monkeypatch, complete, gyro_ack):
     gpio = SimpleNamespace(BCM=11, IN=0, OUT=1, HIGH=1, LOW=0, PUD_UP=22,
                            setmode=Mock(), setup=Mock(), cleanup=Mock(), output=Mock())
     rpi = ModuleType("RPi")
@@ -330,6 +330,10 @@ def test_startup_waits_for_all_product_ids_before_feature_write(monkeypatch, com
         else:
             assert len(sensor.product_ids) == 4, "Feature write overlapped product ID query"
             assert not remaining and clock() >= .024
+            if payload[1] == 8:
+                assert sensor.feature_intervals.get(2) == 20000, "Fusion requested before gyro acknowledgement"
+            if not gyro_ack:
+                return
             response = bytearray(payload)
             response[0] = 0xFC
             sensor.handle_packet(2, 3, response, clock())
@@ -338,10 +342,14 @@ def test_startup_waits_for_all_product_ids_before_feature_write(monkeypatch, com
     monkeypatch.setattr(sensor, "read_packet", lambda: packets.pop(0))
     monkeypatch.setattr(sensor, "send", send)
     try:
-        if complete:
+        if complete and gyro_ack:
             sensor.open()
-            assert [request[:2] for request in requests] == [b"\xf9\0", b"\xfd\x08", b"\xfd\x02"]
+            assert [request[:2] for request in requests] == [b"\xf9\0", b"\xfd\x02", b"\xfd\x08"]
             assert sensor.feature_intervals == {8: 20000, 2: 20000}
+        elif complete:
+            with pytest.raises(RuntimeError, match="sensor feature 2"):
+                sensor.open()
+            assert [request[:2] for request in requests] == [b"\xf9\0", b"\xfd\x02"]
         else:
             with pytest.raises(RuntimeError, match="enabling product ID"):
                 sensor.open()
