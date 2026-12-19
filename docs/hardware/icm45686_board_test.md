@@ -186,6 +186,20 @@ use controlled still captures for those measurements. Keep `timing.qualified`
 false until the production fusion worker and full read-only policy loop pass
 on the installed robot, then separately qualify supported target delivery.
 
+### 2026-12-19: bounded-capture soak passes
+
+`icm45686_20261219_195224_a43e04`, revision `6db9ea2`, passes all three
+60s cycles. Independent raw analysis and artifact/source hashes confirm
+36,327 reports, ~201.825Hz in every cycle, and maximum gaps of 7.929, 9.378
+and 6.176ms. Identity/configuration, IRQ, idle/resume and cleanup all pass.
+No diagnostic interval ≥10ms is recorded. The preceding run's 59.058ms maximum
+gap was dominated by generation-2 GC; preallocated numeric capture removes
+that observed pause in this test. See the
+[comparison and qualification scope](icm45686_timing_diagnostics.md#verified-bounded-capture-result).
+The next checks are an ordinary soak without timing instrumentation,
+[measured calibration and production fusion](icm45686_runtime.md), then the
+full read-only runtime under all servo buses and ONNX inference.
+
 ## Implementation references and development checks
 
 TDK's official `inv_imu_driver.c`, `inv_imu_defs.h`, `inv_imu_regmap_le.h` and

@@ -77,6 +77,31 @@ soak and production-worker/full-runtime qualification.
 The existing 50ms gate is retained for a comparable retest. It is a provisional
 WR2 criterion, not a ToddlerBot rule or a measured walking-stability limit.
 
+## Verified bounded-capture result
+
+`icm45686_20261219_195224_a43e04`, revision `6db9ea2`, passes all three
+60-second cycles with timing diagnostics enabled. Artifact/source hashes match
+the recorded revision, and independent raw decoding confirms every gate:
+
+| Cycle | Samples | Host rate | Maximum report gap | Recorded ≥10ms timing events |
+|---|---:|---:|---:|---:|
+| 1 | 12109 | 201.825Hz | 7.929ms | 0 |
+| 2 | 12109 | 201.825Hz | **9.378ms** | 0 |
+| 3 | 12109 | 201.825Hz | 6.176ms | 0 |
+
+All 36,327 reports are preserved. Identity, configuration readback, IRQ,
+idle/resume and cleanup checks pass. Gravity magnitude is 1.00623–1.00633g.
+Whole-cycle gyro STD is 0.00070–0.00195rad/s; these values describe this bench
+capture, not walking noise. No traced GC/read/poll/sample interval reaches
+10ms. This does not mean that no smaller collections occurred.
+
+The largest gap fell from 59.058ms in the preceding diagnostic run to 9.378ms.
+This verifies removal of the observed collection bottleneck for this 180s raw
+probe while retaining 200Hz acquisition and the unchanged gates. It does not
+qualify the fused orientation worker, all-bus/ONNX runtime, or walking.
+Repeat without instrumentation, then perform measured gyro/accelerometer and
+mount calibration followed by production-worker and full read-only checks.
+
 ## Diagnostic retest
 
 Use the existing [SPI wiring](icm45686_board_test.md#wiring-for-the-supplied-module-labels),
@@ -107,8 +132,8 @@ Hooks are removed on normal completion and failures. All JSON/disk writes
 remain outside acquisition. The trace adds small clock/callback overhead;
 follow any timing fix with an ordinary uninstrumented soak.
 
-The next result should confirm whether bounded capture removes the measured
-collection pauses. Follow a successful raw soak with
+The instrumented repeat above passes. Confirm the ordinary capture by removing
+`--diagnose-timing`, then follow the successful raw soak with
 [calibration and production-worker verification](icm45686_runtime.md).
 
 ToddlerBot's local `toddlerbot/sensing/IMU.py` uses a separate 200Hz acquisition
