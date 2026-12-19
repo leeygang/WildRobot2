@@ -25,6 +25,58 @@ stationary noise measurement. Cycle 2 contains concentrated disturbances
 around 20–25s and 40–45s. These samples must not set gyro bias or training noise.
 Use an untouched rigid surface for the next raw test and calibration.
 
+## Confirmed collection bottleneck and bounded capture
+
+The rigid-surface diagnostic run `icm45686_20261219_193037_3ee526`, revision
+`5e441ed`, verifies the cause of its two large gaps. Artifact and source hashes
+match, and independent decoding reproduces the results:
+
+| Cycle | Largest report gap | Generation-2 GC wall time | GC thread CPU time | Gap covered by GC |
+|---|---:|---:|---:|---:|
+| 1 | **59.058ms** | 57.434ms | 57.446ms | **97.25%** |
+| 2 | 6.380ms | No ≥10ms collection recorded | — | — |
+| 3 | 39.346ms | 37.870ms | 37.723ms | **96.25%** |
+
+The first pause is between reports 10942/10943, 54.214–54.273s into capture.
+The third-cycle pause is between reports 4565/4566, 22.618–22.658s into capture.
+GC runs inside the timed status-register read. The read and sample-call traces
+contain this same collection interval; they are not independent SPI delays.
+CPU time nearly equals wall time. These traces establish collection as the
+dominant cause in this run; the earlier uninstrumented pauses remain unattributed.
+
+The previous capture retained two dictionaries and two vector lists per sample.
+Full collection scans that growing live object graph even when it reclaims
+only a few unreachable objects. Moving JSON writes after acquisition left this
+allocation problem in place.
+
+ToddlerBot's IMU thread retains only `latest_state`. Its policy runner retains
+session observations and NumPy arrays at the policy rate, then processes logs
+afterward. It neither disables GC nor enforces a 50ms IMU limit. WR2's production
+worker already follows the bounded latest-reading design. The raw qualification
+probe must additionally preserve every sample, so it now uses preallocated
+NumPy structured storage rather than retaining Python dictionaries during
+acquisition. This is a diagnostic-storage change supported by the measured
+collection bottleneck; it changes neither robot-size normalization nor policy timing.
+
+Each report copies its raw bytes, original decoded values, receive timestamp,
+status and IRQ into an 80-byte numeric record. The buffer is allocated and its
+pages touched before opening SPI; a 60s capture reserves about 1.92MB, providing
+capacity at twice the configured 200Hz rate. Exceeding capacity fails the test
+and preserves captured data. After sensor close, the probe constructs JSON
+records, computes the existing metrics and writes the same artifacts. Previous
+cycle records are released before the next capture. GC remains enabled.
+
+A local replay of the regression sensor grew by 43,143 tracked objects between
+approximately reports 100 and 11000 with the previous implementation, versus
+zero with preallocated capture. The regression test fails against the previous
+code and passes with the change; it also verifies bounded live state across
+two cycles and preservation of all reports. This is software evidence, not a
+measurement of Pi latency. Repeat the diagnostic 3×60s soak, then an ordinary
+soak and production-worker/full-runtime qualification.
+
+The existing 50ms gate is retained for a comparable retest. It is a provisional
+WR2 criterion, not a ToddlerBot rule or a measured walking-stability limit.
+
 ## Diagnostic retest
 
 Use the existing [SPI wiring](icm45686_board_test.md#wiring-for-the-supplied-module-labels),
@@ -55,9 +107,8 @@ Hooks are removed on normal completion and failures. All JSON/disk writes
 remain outside acquisition. The trace adds small clock/callback overhead;
 follow any timing fix with an ordinary uninstrumented soak.
 
-The next result should determine a concrete change rather than removing the
-50ms gate, disabling garbage collection, changing SPI speed or adding FIFO
-without evidence. Follow a successful raw soak with
+The next result should confirm whether bounded capture removes the measured
+collection pauses. Follow a successful raw soak with
 [calibration and production-worker verification](icm45686_runtime.md).
 
 ToddlerBot's local `toddlerbot/sensing/IMU.py` uses a separate 200Hz acquisition
@@ -66,3 +117,4 @@ diagnostic flag changes neither production-worker scheduling nor training.
 References: [Python GC callbacks](https://docs.python.org/3/library/gc.html#gc.callbacks),
 [thread CPU time](https://docs.python.org/3/library/time.html#time.thread_time),
 and [ToddlerBot paper](https://arxiv.org/abs/2502.00893).
+Numeric-buffer reference: [NumPy structured arrays](https://github.com/numpy/numpy/blob/main/doc/source/user/basics.rec.rst).

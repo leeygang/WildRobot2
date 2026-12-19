@@ -38,6 +38,7 @@ from wr2.sensing.icm45686 import (
     GYRO_RANGE_DPS,
     Icm45686,
     ODR_HZ,
+    RawImuReading,
     validate_config,
 )
 
@@ -57,6 +58,17 @@ SOURCE_FILES = (
     "wr2/tools/analyze_bno085.py",
     "pyproject.toml",
     "uv.lock",
+)
+CAPTURE_DTYPE = np.dtype(
+    [
+        ("time", "f8"),
+        ("raw", "u1", (14,)),
+        ("status", "u1"),
+        ("irq", "i1"),
+        ("accel", "f8", (3,)),
+        ("gyro", "f8", (3,)),
+        ("temperature", "f8"),
+    ]
 )
 
 
@@ -258,6 +270,14 @@ def probe(
         for index in range(cycles):
             sensor = factory(config)
             events = []
+            rows = []  # Release the previous cycle's decoded records before acquisition.
+            # Numeric storage keeps the live Python object graph bounded while
+            # retaining every raw report. Touch its pages before opening SPI.
+            capture = np.empty(
+                int(np.ceil(duration * ODR_HZ * 2)) + 1, dtype=CAPTURE_DTYPE
+            )
+            capture.fill(0)
+            count = 0
             cycle = dict(
                 cycle=index + 1,
                 stage="startup",
@@ -265,7 +285,6 @@ def probe(
                 errors=[],
                 stream_tested=False,
             )
-            rows = []
 
             def emit(event):
                 # Keep SD-card writes and JSON encoding out of the acquisition path.
@@ -290,18 +309,27 @@ def probe(
                     while clock() - start < duration:
                         reading = sample()
                         if reading is not None:
-                            row = record(reading)
-                            rows.append(row)
-                            emit(dict(event="sample", **row))
+                            if count == len(capture):
+                                raise RuntimeError(
+                                    "ICM capture exceeded bounded storage at twice the configured rate"
+                                )
+                            capture[count] = (
+                                reading.received_s,
+                                np.frombuffer(reading.raw, dtype=np.uint8),
+                                reading.status,
+                                -1
+                                if reading.irq_high is None
+                                else int(reading.irq_high),
+                                reading.acceleration,
+                                reading.angular_velocity,
+                                reading.temperature_c,
+                            )
+                            count += 1
                         sleep(0.0005)
                 end = clock()
                 cycle["end_s"] = end
                 emit(dict(event="capture_finished", host_received_s=end))
-                measured, failures = metrics(
-                    rows, start, end, sensor.endianness, config["int_pin"] is not None
-                )
-                cycle.update(metrics=measured, stage="idle_resume")
-                cycle["errors"].extend(failures)
+                cycle.update(stage="idle_resume")
                 sensor.power(False)
                 sleep(0.05)
                 sensor.read(
@@ -352,15 +380,31 @@ def probe(
                 except Exception as error:
                     cycle["closed"] = False
                     cycle["errors"].append("Cleanup failed: " + str(error))
-            if cycle["stream_tested"] and "end_s" not in cycle:
-                cycle["end_s"] = clock()
-                emit(
-                    dict(
-                        event="capture_finished",
-                        host_received_s=cycle["end_s"],
-                        complete=False,
+            if cycle["stream_tested"]:
+                if "end_s" not in cycle:
+                    cycle["end_s"] = clock()
+                    emit(
+                        dict(
+                            event="capture_finished",
+                            host_received_s=cycle["end_s"],
+                            complete=False,
+                        )
                     )
-                )
+                # Allocate dictionaries/vector lists only after SPI is closed.
+                rows = [
+                    record(
+                        RawImuReading(
+                            entry["accel"],
+                            entry["gyro"],
+                            float(entry["temperature"]),
+                            float(entry["time"]),
+                            entry["raw"].tobytes(),
+                            int(entry["status"]),
+                            None if entry["irq"] < 0 else bool(entry["irq"]),
+                        )
+                    )
+                    for entry in capture[:count]
+                ]
                 cycle["metrics"], failures = metrics(
                     rows,
                     cycle["start_s"],
@@ -369,6 +413,14 @@ def probe(
                     config["int_pin"] is not None,
                 )
                 cycle["errors"].extend(failures)
+                events.extend(
+                    dict(event="sample", cycle=index + 1, **row) for row in rows
+                )
+                events.sort(
+                    key=lambda event: event.get(
+                        "host_received_s", event.get("end_s", 0.0)
+                    )
+                )
             if not cycle["stream_tested"]:
                 cycle["metrics"] = dict(
                     tested=False,

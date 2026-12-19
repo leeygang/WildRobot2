@@ -5,6 +5,7 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
+import numpy as np
 
 from wr2.agents import bno085_test_loop as transport
 from wr2.sensing import icm45686 as driver
@@ -153,6 +154,94 @@ def test_probe_serializes_only_after_sensor_release(hardware, tmp_path, monkeypa
 
     monkeypatch.setattr(tool.json, "dumps", checked_dumps)
     assert capture(tmp_path / "buffered", hardware, cycles=2)["passed"]
+
+
+def test_live_capture_python_object_graph_stays_bounded_and_all_reports_survive(
+    tmp_path,
+):
+    clock = SimpleNamespace(now=0.0)
+    observations, sensors = [], []
+
+    class Sensor:
+        identity_reads = [driver.DEVICE_ID] * 9
+        registers = {"0x1b": 0x28, "0x1c": 0x18, "0x18": 3, "0x16": 4, "0x10": 15}
+        endianness = "little"
+
+        def __init__(self, config):
+            self.enabled, self.closed, self.next, self.count = (
+                True,
+                False,
+                clock.now + 0.005,
+                0,
+            )
+            self.accel, self.gyro = np.array([0.0, 0.0, driver.GRAVITY]), np.zeros(3)
+            self.raw = struct.pack("<7h", 0, 0, 4096, 0, 0, 0, 0)
+            sensors.append(self)
+
+        def open(self):
+            pass
+
+        def sample(self):
+            if not self.enabled or clock.now < self.next:
+                return None
+            self.next += 0.005
+            self.count += 1
+            if self.count in (100, 11000):
+                observations.append(len(tool.gc.get_objects()))
+            return driver.RawImuReading(
+                self.accel, self.gyro, 25.0, clock.now, self.raw, 4, True
+            )
+
+        def power(self, enabled):
+            self.enabled = enabled
+            self.next = clock.now + 0.005
+
+        def read(self, register, count=1):
+            return b"\x00"
+
+        def irq(self):
+            return False
+
+        def close(self):
+            self.closed = True
+
+    path = tmp_path / "bounded"
+    result = tool.probe(
+        driver.DEFAULT_SPI,
+        path,
+        duration=60.0,
+        cycles=2,
+        factory=Sensor,
+        clock=lambda: clock.now,
+        sleep=lambda dt: setattr(clock, "now", clock.now + dt),
+    )
+    assert result["passed"] and sensors[0].closed
+    assert len(observations) == 4
+    assert (
+        observations[1] - observations[0] < 200
+        and observations[3] - observations[2] < 200
+    )
+    assert observations[2] - observations[0] < 500
+    rows = [
+        json.loads(line) for line in (path / "samples.jsonl").read_text().splitlines()
+    ]
+    samples = [row for row in rows if row["event"] == "sample"]
+    assert len(samples) == sum(c["metrics"]["count"] for c in result["cycles"]) >= 23998
+    assert all(row["raw_hex"] == sensors[0].raw.hex() for row in samples)
+    assert tool.analyze(path)["passed"]
+
+
+def test_bounded_capture_overflow_preserves_failure_and_partial_data(
+    hardware, tmp_path
+):
+    _, boards, options = hardware
+    options["stuck"] = True
+    path = tmp_path / "overflow"
+    result = capture(path, hardware)
+    assert not result["passed"] and boards[0].closed
+    assert any("bounded storage" in error for error in result["cycles"][0]["errors"])
+    assert result["cycles"][0]["metrics"]["count"] > 0
+    assert not tool.analyze(path)["passed"]
 
 
 def test_timing_trace_locates_slow_read_without_relaxing_capture_gates(

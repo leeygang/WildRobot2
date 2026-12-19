@@ -61,6 +61,13 @@ when a specific diagnostic is needed. The supplied profile remains mode 3 at
 1MHz. Connection overrides are `--user`, `--port` and `--remote-repo`; default
 repository is `/home/leeygang/projects/WildRobot2`.
 
+The [GC investigation and bounded-buffer change](icm45686_timing_diagnostics.md#confirmed-collection-bottleneck-and-bounded-capture)
+preserve all raw reports in preallocated numeric storage. Dictionary conversion
+and JSON writes happen after the sensor closes. To verify the timing change,
+run the same profile with `--duration 60 --cycles 3 --diagnose-timing`, then
+repeat without timing instrumentation. The 50ms gate remains a provisional
+WR2 diagnostic criterion, not a ToddlerBot requirement.
+
 The Mac provisions the snapshot's locked Python 3.10 `runtime` environment. Pi
 jobs have a deadline and owned process group; SIGINT allows cleanup before
 forced termination. Lost SSH/download responses reuse the same job reservation.
