@@ -16,6 +16,8 @@ and save the physical mounting map after the
 [Taobao board/driver test](docs/hardware/bno085_board_test.md) passes.
 Use the [Mac-controlled IMU test loop](docs/design/bno085_remote_test_loop.md#run-from-the-mac)
 to run, analyze and repair the driver against `wrdev.local` over SSH.
+Use the [ICM-45686 SPI board test](docs/hardware/icm45686_board_test.md)
+to verify its supplied wiring and raw six-axis driver remotely from the Mac.
 
 ## Architecture
 

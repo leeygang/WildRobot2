@@ -1,0 +1,128 @@
+# ICM-45686 SPI wiring and remote driver test
+
+This test runs on the Mac and controls an ICM-45686 on Raspberry Pi 4
+`leeygang@wrdev.local`. It uses a small SPI register driver and the existing
+WR2 SSH/Git job transport. The Pi's active checkout is preserved: the Mac
+publishes a campaign branch, the Pi pulls a SHA-pinned worktree, and raw samples,
+configuration, logs and results return to the Mac for validation.
+
+## Wiring for the supplied module labels
+
+Power off before changing wiring. Use a module rated for 3.3V supply/logic and
+connect only the ICM-45686 to these CE0/INT1 signals; remove the previous BNO085
+connections from the shared signal pins.
+
+| Module label | Pi function / BCM | Physical pin |
+|---|---|---:|
+| VCC | 3.3V | 1 |
+| GND | Ground | 6 |
+| ADO/MISO | MISO / GPIO9 | 21 |
+| SDA/MOSI | MOSI / GPIO10 | 19 |
+| SCL/SCLK | SCLK / GPIO11 | 23 |
+| CS | CE0 / GPIO8 | 24 |
+| INT1 | GPIO17 | 11 |
+| INT2 | Unconnected | — |
+
+ADO/MISO is the SPI output, not an address strap in this wiring. Default transport
+is `/dev/spidev0.0`, **mode 3, 1MHz**. Kernel-managed CS holds each complete
+transaction; the driver does not manually drive GPIO8. No BNO085 PS0/PS1/WAKE or
+GPIO27 reset connection is used. Reset is performed through the ICM register.
+
+INT1 is configured active-high, push-pull and latched until its status is read.
+The default test verifies it. If INT1 is physically omitted, pass `--no-int`;
+the result explicitly marks IRQ testing as omitted and tests SPI/data only.
+
+## Run from the Mac
+
+Enable Pi SPI and verify SSH-key access/device permissions using the established
+WR2 setup. Stop other SPI/IMU users before running. The test checks active SPI
+users and shares the existing SPI0/CE0 device lock with the BNO085 driver.
+The Mac needs write access to Git `origin`, and the Pi needs read access.
+
+Use a clean, committed Mac checkout:
+
+```bash
+# Preview without SSH, Git publication or hardware changes.
+uv run --extra dev python -m wr2.tools.probe_icm45686 run --dry-run
+
+# Hold the module stationary for three reset/capture/restart cycles.
+uv run --extra dev python -m wr2.tools.probe_icm45686 run --host wrdev.local
+
+# Inspect the newest ICM test from another terminal.
+uv run --no-sync python -m wr2.tools.probe_icm45686 status --latest
+
+# Resume a partially submitted job/download after connectivity recovery.
+uv run --no-sync python -m wr2.tools.probe_icm45686 resume --latest
+```
+
+Default capture duration is ten seconds per cycle. Use `--duration` (1–60
+seconds), `--cycles` (1–3), `--output PATH`, `--baudrate` or `--spi-mode {0,3}`
+when a specific diagnostic is needed. The supplied profile remains mode 3 at
+1MHz. Connection overrides are `--user`, `--port` and `--remote-repo`; default
+repository is `/home/leeygang/projects/WildRobot2`.
+
+The Mac provisions the snapshot's locked Python 3.10 `runtime` environment. Pi
+jobs have a deadline and owned process group; SIGINT allows cleanup before
+forced termination. Lost SSH/download responses reuse the same job reservation.
+Exit codes are 0 for passing configured checks, 1 for a hardware-test failure,
+4 for infrastructure/validation failure, and 130 for interruption. Interrupted
+or incomplete jobs cannot pass.
+
+## Checks and interpretation
+
+- Eight repeated `WHO_AM_I` reads and one after reset must equal **0xE9**.
+  A mismatch stops before configuration writes. Zero/FF or unstable identity
+  points to the transport/power/CS/MISO path; it does not identify a single wire.
+- Software reset must report RESET_DONE and clear its reset bit.
+- Read back ±8g acceleration, ±2000 degrees/s gyro, **200Hz** low-noise sampling,
+  and INT1 routing/polarity/latch configuration. A failed readback distinguishes
+  control/configuration problems from missing sensor reports.
+- Determine actual UI data endianness from indirect `SREG_CTRL`; decode the
+  fourteen-byte accel/gyro/temperature burst accordingly. The chip defaults to
+  little endian despite high/low-style register names.
+- Count **data-ready reports**, including identical stationary values. Require
+  measured host receipt rate **160–240Hz** and no gap over **50ms**. A stuck
+  status flag cannot qualify simply by inflating sample counts.
+- Verify finite/scaled data, no invalid/saturated six-axis values, temperature
+  within −40 to 85°C, stable stationary acceleration near **0.8–1.2g** (norm SD
+  ≤0.1g), and stationary gyro mean magnitude ≤0.1rad/s. Motion during this capture
+  can legitimately fail the stillness checks.
+- With INT1 wired, GPIO17 must be HIGH for at least 80% of accepted data-ready
+  reports. It must return LOW after data is cleared and both sensors are powered
+  down. This detects missing/stuck IRQ wiring without accepting a constant HIGH.
+- Verify two seconds without new data while powered down, fresh data after
+  re-enabling, and closure of SPI/GPIO resources on every cycle.
+
+Results live under `results/imu/icm45686/<run>/` on the Mac: `state.json`,
+`manifest.json`, `recipe.json`, `job.json`, `probe.log`, `samples.jsonl`,
+`summary.json` and independently checked `analysis.json`. Source hashes and
+job identities are verified before analysis. The Mac recomputes values/rates
+from raw register bytes; a claimed Pi pass is insufficient.
+
+Times are **Pi host monotonic receipt**, not independently measured acquisition
+latency. This is a functional wiring/register-driver/stationary acquisition test,
+not factory self-test, multi-axis calibration or proof of gyro motion response.
+ICM-45686 provides six-axis data without a fused quaternion; it is not yet wired
+into WR2's BNO085 runtime orientation interface or walking-policy deployment.
+
+## Implementation references and development checks
+
+TDK's official `inv_imu_driver.c`, `inv_imu_defs.h`, `inv_imu_regmap_le.h` and
+`inv_imu_transport.c` are the register/timing/endianness source of truth.
+PX4 corroborates identity, scaling, reset and IRQ register definitions. The
+Python implementation uses those semantics directly, without a BNO085 protocol
+adapter. ToddlerBot `toddlerbot/sensing/IMU.py` uses BNO08X I2C and internally
+requests 200Hz; the test retains that acquisition rate while making the ICM's
+raw six-axis interface explicit. No robot-size-dependent changes are needed.
+
+- [TDK official ICM-45686 driver](https://github.com/tdk-invn-oss/motion.mcu.icm45686.driver/tree/main/icm45686/imu)
+- [PX4 ICM45686 driver](https://github.com/PX4/PX4-Autopilot/tree/main/src/drivers/imu/invensense/icm45686)
+- [Zephyr ICM45686 integration](https://github.com/zephyrproject-rtos/zephyr/tree/main/drivers/sensor/tdk/icm45686)
+
+```bash
+uv run --extra dev pytest tests/test_icm45686.py tests/test_bno085_test_loop.py
+```
+
+Tests emulate the register/DRDY protocol without Pi hardware, exercise both byte
+orders, wrong identity, readback failures, stationary freshness, IRQ omission,
+stalled/stuck data and resume failures, and validate the Mac/remote result path.

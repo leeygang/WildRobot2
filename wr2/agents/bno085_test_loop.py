@@ -291,7 +291,9 @@ print(expected)
         self.provision(source, manifest)
         return manifest["git_sha"]
 
-    def launch(self, source, remote_attempt, local_attempt):
+    def launch(self, source, remote_attempt, local_attempt, module="wr2.agents.bno085_test_loop"):
+        if module not in ("wr2.agents.bno085_test_loop", "wr2.tools.probe_icm45686"):
+            raise LoopError("Unsupported remote job module")
         self.python("import sys; from pathlib import Path; Path(sys.argv[1]).mkdir(parents=True,exist_ok=True)", remote_attempt)
         # Recipes/manifests are immutable once an attempt is reserved.
         existing = self.python("import sys; from pathlib import Path; print(int((Path(sys.argv[1])/'launch.lock').exists()))",
@@ -302,7 +304,7 @@ print(expected)
         self.python("""
 import json,os,subprocess,sys
 from pathlib import Path
-source,attempt=map(Path,sys.argv[1:])
+source,attempt=map(Path,sys.argv[1:3]); module=sys.argv[3]
 try: fd=os.open(attempt/'launch.lock',os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
 except FileExistsError: sys.exit(0)
 os.close(fd)
@@ -312,13 +314,13 @@ job.update(status='starting',recipe=json.loads((attempt/'recipe.json').read_text
 (attempt/'job.json').write_text(json.dumps(job))
 with (attempt/'wrapper.log').open('ab') as log:
     try:
-        subprocess.Popen([str(source/'.venv/bin/python'),'-m','wr2.agents.bno085_test_loop',
+        subprocess.Popen([str(source/'.venv/bin/python'),'-m',module,
                           '_remote-job','--attempt',str(attempt)],cwd=source,stdin=subprocess.DEVNULL,
                          stdout=log,stderr=log,start_new_session=True)
     except Exception as exc:
         job.update(status='infrastructure_error',error=str(exc),artifact_hashes={})
         temporary=attempt/'job.json.tmp'; temporary.write_text(json.dumps(job)); temporary.replace(attempt/'job.json')
-""", source, remote_attempt)
+""", source, remote_attempt, module)
 
     def wait(self, remote_attempt, timeout):
         return json.loads(self.python("""
