@@ -161,6 +161,24 @@ removing synchronous JSON/disk writes from active acquisition. Repeat the same
 the production worker also faults on a gap above 50ms. A successful raw soak
 must be followed by the [production fusion check](icm45686_runtime.md).
 
+### 2026-12-19: buffered 60-second repeat
+
+`icm45686_20261219_185401_b18154`, captured at revision `ae54dc7`, was
+independently reanalyzed from its raw artifacts after serialization moved
+outside acquisition. It still fails the unchanged 50ms gate:
+
+| Cycle | Samples | Host rate | Maximum host gap | Result |
+|---|---:|---:|---:|---|
+| 1 | 12099 | 201.663 Hz | **55.848 ms** | Failed |
+| 2 | 12109 | 201.829 Hz | 6.645 ms | Passed |
+| 3 | 12102 | 201.711 Hz | 40.880 ms | Passed |
+
+The shorter pause does not establish its cause or qualify installed runtime
+timing. This repeat is not used to infer stationary sensor noise or calibration;
+use controlled still captures for those measurements. Keep `timing.qualified`
+false until the production fusion worker and full read-only policy loop pass
+on the installed robot, then separately qualify supported target delivery.
+
 ## Implementation references and development checks
 
 TDK's official `inv_imu_driver.c`, `inv_imu_defs.h`, `inv_imu_regmap_le.h` and

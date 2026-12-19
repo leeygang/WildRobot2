@@ -688,8 +688,14 @@ def test_three_bus_runner_starts_and_unloads_all_bus_owners(contract):
 
 
 def test_runner_read_only_and_fault_cleanup(contract):
-    policy = WalkPolicy(contract, Actor(), action_delay_steps=1)
+    actor = Actor()
+    policy = WalkPolicy(contract, actor, action_delay_steps=1)
     backend, log = MockBackend(contract), Log()
+    arm = backend.arm
+    backend.arm = lambda: pytest.fail("Read-only trial enabled torque")
+    backend.write_joint_targets = lambda target: pytest.fail(
+        "Read-only trial submitted a target"
+    )
     run_trial(
         policy,
         backend,
@@ -699,8 +705,14 @@ def test_runner_read_only_and_fault_cleanup(contract):
         read_only=True,
         realtime=False,
     )
-    assert not backend.armed and policy.step_index == 0
+    assert not backend.armed and policy.step_index == actor.index == 3
+    ticks = [record for record in log.records if record["event"] == "tick"]
+    assert len(ticks) == 3
+    assert all(
+        record["actor_input"].shape == (contract.observation_size,) for record in ticks
+    )
     assert log.records[-1]["event"] == "disabled"
+    backend.arm = arm
     with pytest.raises(ValueError, match="trained range"):
         run_trial(
             policy,

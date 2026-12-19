@@ -176,7 +176,10 @@ class Icm45686Worker:
             try:
                 self.sensor.close()
             except Exception as error:
-                self.error = str(error)
+                cleanup_error = "cleanup failed: " + str(error)
+                self.error = (
+                    self.error + "; " + cleanup_error if self.error else cleanup_error
+                )
 
     def read(self):
         if self.error:

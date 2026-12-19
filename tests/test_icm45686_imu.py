@@ -116,15 +116,24 @@ def test_fusion_startup_gravity_dynamic_rejection_and_invalid_samples(fusion):
         estimator.update(raw(1603 / 200, [np.nan, 0, GRAVITY]))
 
 
-def test_worker_faults_on_acquisition_gap_and_releases_sensor(fusion):
+@pytest.mark.parametrize("close_failure", [False, True])
+def test_worker_faults_on_acquisition_gap_and_releases_sensor(fusion, close_failure):
     rows = iter([raw(0), raw(0.368)])
     sensor = SimpleNamespace(open=lambda: None, sample=lambda: next(rows), closed=False)
-    sensor.close = lambda: setattr(sensor, "closed", True)
+
+    def close():
+        sensor.closed = True
+        if close_failure:
+            raise OSError("SPI close failed")
+
+    sensor.close = close
     worker = Icm45686Worker(sensor, [1, 0, 0, 0], calibrated())
     worker.run()
     assert sensor.closed
     with pytest.raises(RuntimeError, match="gap"):
         worker.read()
+    if close_failure:
+        assert "cleanup failed: SPI close failed" in worker.error
 
 
 @pytest.mark.parametrize(
@@ -173,6 +182,7 @@ def test_calibration_migration_preserves_motors_and_requires_measurements(tmp_pa
     saved = tool.load_config(path)
     assert saved["motors"] == config["motors"] and saved["boards"] == config["boards"]
     assert saved["spi"] == DEFAULT_SPI and not saved["timing"]["qualified"]
+    assert saved["timing"]["max_imu_age_s"] == 0.05
     assert (
         saved["imu"]["axis_map"] is None
         and not IcmCalibration.load(saved["imu"]).calibrated
@@ -244,9 +254,11 @@ def test_rejected_calibration_closes_sensor_and_does_not_write_config(
     assert sensor.closed and path.read_text() == original
 
 
-@pytest.mark.parametrize("failure", [False, True])
+@pytest.mark.parametrize(
+    "fault", [None, "stalled", "quaternion_stale", "invalid_quaternion", "invalid_gyro"]
+)
 def test_production_verify_preserves_failure_artifacts_and_closes_worker(
-    tmp_path, monkeypatch, failure
+    tmp_path, monkeypatch, fault
 ):
     from wr2.sensing.imu import ImuReading
     import json
@@ -278,18 +290,45 @@ def test_production_verify_preserves_failure_artifacts_and_closes_worker(
     )
 
     def read():
-        if failure and clock.now >= 0.04:
+        bad = clock.now >= 0.04
+        if fault == "stalled" and bad:
             raise RuntimeError("ICM stream stalled")
         worker.diagnostics["sample_count"] += 4
-        return ImuReading(np.array([1, 0, 0, 0]), np.zeros(3), clock.now, clock.now)
+        quat = np.array([2 if fault == "invalid_quaternion" and bad else 1, 0, 0, 0])
+        gyro = (
+            np.array([np.nan, 0, 0]) if fault == "invalid_gyro" and bad else np.zeros(3)
+        )
+        quat_time = (
+            clock.now - 0.06 if fault == "quaternion_stale" and bad else clock.now
+        )
+        return ImuReading(quat, gyro, quat_time, clock.now)
 
     worker.read = read
     worker.close = lambda: setattr(worker, "closed", True)
     monkeypatch.setattr(tool, "make_imu_worker", lambda *_: worker)
     output = tmp_path / "verify"
     report = tool.verify(path, 0.12, output)
-    assert report["passed"] is not failure and worker.closed
-    assert json.loads((output / "summary.json").read_text())["passed"] is not failure
+    assert report["passed"] is (fault is None) and worker.closed
+    assert json.loads((output / "summary.json").read_text())["passed"] is (
+        fault is None
+    )
     assert json.loads((output / "samples.json").read_text())
-    if failure:
+    if fault == "stalled":
         assert "ICM stream stalled" in report["errors"]
+    elif fault is not None:
+        assert report["errors"]
+
+
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt, EOFError])
+def test_calibration_cli_reports_interruption_exit_code(monkeypatch, interruption):
+    import sys
+
+    monkeypatch.setattr(sys, "argv", ["calibrate_icm45686", "gyro"])
+
+    def interrupt(*args):
+        raise interruption()
+
+    monkeypatch.setattr(tool, "calibrate", interrupt)
+    with pytest.raises(SystemExit) as error:
+        tool.main()
+    assert error.value.code == 130

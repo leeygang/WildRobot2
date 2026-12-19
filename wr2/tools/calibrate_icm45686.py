@@ -16,6 +16,7 @@ import yaml
 
 from wr2.sensing.icm45686 import DEFAULT_SPI, GRAVITY, Icm45686
 from wr2.sensing.icm45686_imu import (
+    MAX_SAMPLE_GAP_S,
     IcmCalibration,
     make_imu_worker,
     validate_imu_config,
@@ -34,7 +35,10 @@ def capture(sensor, seconds, clock=time.monotonic, sleep=time.sleep):
     while clock() - start < seconds:
         reading = sensor.sample()
         if reading is not None:
-            if rows and not 0 < reading.received_s - rows[-1].received_s <= 0.05:
+            if (
+                rows
+                and not 0 < reading.received_s - rows[-1].received_s <= MAX_SAMPLE_GAP_S
+            ):
                 raise RuntimeError(
                     "Calibration data-ready gap exceeds 50ms or time did not advance"
                 )
@@ -42,7 +46,7 @@ def capture(sensor, seconds, clock=time.monotonic, sleep=time.sleep):
         sleep(0.0005)
     if len(rows) < 160 * seconds:
         raise RuntimeError("Calibration requires at least 160 fresh samples/s")
-    if clock() - rows[-1].received_s > 0.05:
+    if clock() - rows[-1].received_s > MAX_SAMPLE_GAP_S:
         raise RuntimeError("Calibration stream stalled at the end of capture")
     return rows
 
@@ -115,7 +119,9 @@ def initialize(path):
     )
     imu.pop("axis_map_measurements", None)
     config["spi"] = dict(DEFAULT_SPI)
-    config.setdefault("timing", {})["qualified"] = False
+    timing = config.setdefault("timing", {})
+    timing["qualified"] = False
+    timing["max_imu_age_s"] = MAX_SAMPLE_GAP_S
     save_config(path, config)
 
 
@@ -230,10 +236,29 @@ def verify(path, duration=60.0, output=None):
         tick = begin
         while time.monotonic() - begin < duration:
             reading, now = worker.read(), time.monotonic()
-            if reading is None or not 0 <= now - reading.gyro_time_s <= 0.05:
+            if reading is None:
+                raise RuntimeError("Production IMU reading is missing")
+            ages = now - np.asarray([reading.quaternion_time_s, reading.gyro_time_s])
+            if (
+                not np.isfinite(ages).all()
+                or np.any(ages < 0)
+                or np.any(ages > MAX_SAMPLE_GAP_S)
+            ):
                 raise RuntimeError(
                     "Production IMU reading missing or stale beyond 50ms"
                 )
+            quaternion = np.asarray(reading.quaternion)
+            gyro = np.asarray(reading.angular_velocity)
+            if (
+                quaternion.shape != (4,)
+                or not np.isfinite(quaternion).all()
+                or not np.isclose(np.linalg.norm(quaternion), 1, atol=1e-3, rtol=0)
+            ):
+                raise RuntimeError(
+                    "Production IMU quaternion is invalid or not normalized"
+                )
+            if gyro.shape != (3,) or not np.isfinite(gyro).all():
+                raise RuntimeError("Production IMU gyro is invalid")
             if last is not None and reading.gyro_time_s <= last:
                 raise RuntimeError("50Hz consumer did not receive a fresh IMU report")
             last = reading.gyro_time_s
@@ -241,8 +266,8 @@ def verify(path, duration=60.0, output=None):
                 dict(
                     host_s=now,
                     sample_s=last,
-                    quaternion_wxyz=reading.quaternion.tolist(),
-                    gyro_torso_rad_s=reading.angular_velocity.tolist(),
+                    quaternion_wxyz=quaternion.tolist(),
+                    gyro_torso_rad_s=gyro.tolist(),
                     diagnostics=dict(worker.diagnostics),
                 )
             )
@@ -263,7 +288,9 @@ def verify(path, duration=60.0, output=None):
     from wr2.policies.walk import torso_euler
 
     measured = {}
-    if rows:
+    if not rows:
+        errors.append("No initialized IMU observations were captured")
+    else:
         euler = np.unwrap(
             np.asarray([torso_euler(r["quaternion_wxyz"]) for r in rows]), axis=0
         )
@@ -332,7 +359,9 @@ def main():
                 raise SystemExit(1)
         else:
             calibrate(args.config, args.operation)
-    except (ValueError, RuntimeError, KeyboardInterrupt) as error:
+    except (KeyboardInterrupt, EOFError):
+        parser.exit(130, "ICM-45686 calibration interrupted\n")
+    except (ValueError, RuntimeError) as error:
         parser.exit(1, f"ICM-45686: {error}\n")
 
 

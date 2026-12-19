@@ -173,6 +173,8 @@ def run_trial(
                 raise RuntimeError("Initial torso tilt exceeds the configured limit")
             backend.arm()
             state = "prepare"
+        else:
+            policy.reset()
         start_position = initial.joint_position_rad.copy()
         previous_target = start_position.copy()
         for index in range(max_steps + (0 if read_only else prepare_steps)):
@@ -225,6 +227,7 @@ def run_trial(
                     )
                 backend.write_joint_targets(target)
             else:
+                _, values = policy.step(observation, command_now)
                 after_inference = clock()
             after_write = clock()
             logger.emit(
@@ -286,7 +289,7 @@ def main():
     parser.add_argument(
         "--read-only",
         action="store_true",
-        help="Collect feedback without torque changes or target writes",
+        help="Collect feedback and run inference without torque changes or target writes",
     )
     parser.add_argument(
         "--command",

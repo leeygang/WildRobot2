@@ -156,8 +156,11 @@ uv run --no-sync python -m wr2.policies.run_policy \
 The template's timing limits are provisional measurement limits. Inspect the
 per-joint and separate IMU ages under all three buses operating together, then
 characterize command delivery under supported motion. Set operational limits
-from those measurements and mark `timing.qualified` when reviewed. Read-only
-sessions never enable, disable or move servos, including on exit. Fresh valid
+from those measurements and mark `timing.qualified` when reviewed.
+Read-only sessions build the actor observation, run ONNX inference and log predicted
+actions on every tick, so this check includes policy and logging work. These
+actions are not sent to hardware; it is a timing test, not a balance evaluation.
+They never enable, disable or move servos, including on exit. Fresh valid
 encoder, gyro/quaternion and health samples are required before startup succeeds.
 
 For policy trials, support the robot and keep the physical power-stop accessible.
