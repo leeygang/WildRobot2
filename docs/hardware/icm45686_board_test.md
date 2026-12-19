@@ -105,6 +105,38 @@ not factory self-test, multi-axis calibration or proof of gyro motion response.
 ICM-45686 provides six-axis data without a fused quaternion; it is not yet wired
 into WR2's BNO085 runtime orientation interface or walking-policy deployment.
 
+## Verified Raspberry Pi 4 result
+
+Run `icm45686_20261219_181749_2ae502`, revision `0642ee8`, passed all three
+ten-second reset/capture/idle/restart cycles using SPI0/CE0, mode 3, 1MHz and
+INT1 GPIO17. Artifact hashes, source hashes and the raw-sample analysis were
+independently verified on the Mac. There were **6,056 captured samples**:
+
+| Cycle | Samples | Host report rate | Maximum host gap | INT1 HIGH at data ready |
+|---|---:|---:|---:|---:|
+| 1 | 2,020 | 201.905Hz | 5.919ms | 97.23% |
+| 2 | 2,018 | 201.825Hz | 6.219ms | 97.62% |
+| 3 | 2,018 | 201.828Hz | 8.226ms | 96.93% |
+
+All 27 identity reads were 0xE9. Reset/configuration checks succeeded, including
+200Hz, ±8g/±2000dps, little-endian data and the configured INT1 route/latch.
+INT1 returned LOW during stopped acquisition in every cycle; fresh valid data
+resumed, and every sensor instance closed its SPI/GPIO resources. The IRQ HIGH
+fraction is a GPIO/status timing-coherence measurement, not a packet-loss rate.
+
+Mean gravity norm was 1.00810–1.00814g with approximately 0.00069–0.00071g
+standard deviation. The stable nonzero X/Y components indicate board tilt and
+do not alone indicate incorrect wiring. Stationary gyro mean-vector magnitude
+was approximately 0.00281–0.00285rad/s (0.161–0.163deg/s); temperature was
+22.375–23.125°C. These observations pass the defined stationary checks and
+describe this short bench run, not a complete calibration or thermal model.
+
+This verifies the tested SPI wiring, INT1 behavior and raw register driver on
+the Pi. The approximately 202Hz acquisition is consistent with the 200Hz target
+used in ToddlerBot's sensing path. Motion/axis validation, a longer soak, bias
+calibration and orientation estimation remain separate steps before replacing
+the BNO085 quaternion interface or qualifying walking-policy deployment.
+
 ## Implementation references and development checks
 
 TDK's official `inv_imu_driver.c`, `inv_imu_defs.h`, `inv_imu_regmap_le.h` and
