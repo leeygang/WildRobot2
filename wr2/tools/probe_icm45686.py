@@ -179,6 +179,7 @@ def probe(
     with (output / "samples.jsonl").open("x") as stream:
         for index in range(cycles):
             sensor = factory(config)
+            events = []
             cycle = dict(
                 cycle=index + 1,
                 stage="startup",
@@ -189,9 +190,8 @@ def probe(
             rows = []
 
             def emit(event):
-                stream.write(
-                    json.dumps(dict(event, cycle=index + 1), allow_nan=False) + "\n"
-                )
+                # Keep SD-card writes and JSON encoding out of the acquisition path.
+                events.append(dict(event, cycle=index + 1))
 
             try:
                 sensor.open()
@@ -301,6 +301,8 @@ def probe(
             cycle["passed"] = not cycle["errors"]
             summary["cycles"].append(cycle)
             emit(dict(event="cycle_summary", **cycle))
+            for event in events:
+                stream.write(json.dumps(event, allow_nan=False) + "\n")
             stream.flush()
             print(json.dumps(cycle, allow_nan=False), flush=True)
             if summary.get("interrupted"):

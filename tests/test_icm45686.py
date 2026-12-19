@@ -142,6 +142,18 @@ def capture(path, hardware, config=None, cycles=1):
     )
 
 
+def test_probe_serializes_only_after_sensor_release(hardware, tmp_path, monkeypatch):
+    _, boards, _ = hardware
+    dumps = tool.json.dumps
+
+    def checked_dumps(*args, **kwargs):
+        assert boards and all(board.closed for board in boards)
+        return dumps(*args, **kwargs)
+
+    monkeypatch.setattr(tool.json, "dumps", checked_dumps)
+    assert capture(tmp_path / "buffered", hardware, cycles=2)["passed"]
+
+
 @pytest.mark.parametrize("endian", ["little", "big"])
 def test_driver_and_probe_restart_stationary_reports_and_irq(
     hardware, tmp_path, endian

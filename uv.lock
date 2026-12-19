@@ -1233,6 +1233,39 @@ wheels = [
 ]
 
 [[package]]
+name = "imufusion"
+version = "1.2.11"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/f2/1b/d5a72fb95d0526db19f8d4d1c1896a7360a0fb2ea1f680439a7dbb9ede21/imufusion-1.2.11.tar.gz", hash = "sha256:5f7df8fb03fe07cd2267930a1d0bcad605d251fcbd2562dcecc1d4dc1828c015", size = 21738, upload-time = "2025-12-11T10:18:55.331Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1f/5d/251b30c66c4ab2366438e3873f6c749850d57abd6f9d9532d37ab334ec86/imufusion-1.2.11-cp310-cp310-macosx_10_9_x86_64.whl", hash = "sha256:bb1d4e978f5b933883fe6b027b2f966e2d5b3822fe8df89d9c67ece9bf7a2bb6", size = 18282, upload-time = "2025-12-11T10:18:25.261Z" },
+    { url = "https://files.pythonhosted.org/packages/f5/29/101d587d5b39b43acdbb8de42c18284e44fda50c149c6297cb46315b1a40/imufusion-1.2.11-cp310-cp310-macosx_11_0_arm64.whl", hash = "sha256:95aa6f1fb6a58b59ea85a143f0214c6c3a104adc3f98182579c5b2b49769a632", size = 17873, upload-time = "2025-12-11T10:18:26.147Z" },
+    { url = "https://files.pythonhosted.org/packages/46/ac/82931266ab7abd8feefac20172b2c9628345933f5917e900e6baec90c889/imufusion-1.2.11-cp310-cp310-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:5501217c11d81bede039c0eeb4de1a32389bc9531668d0af158dd4ecfde448ee", size = 59628, upload-time = "2025-12-11T10:18:27.214Z" },
+    { url = "https://files.pythonhosted.org/packages/10/74/b92c09fe8db480d2bfc7d15f818326e6f50c2d60b5fe8732e4d316ca743d/imufusion-1.2.11-cp310-cp310-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:220b95b2d8fdcc47c8c2fca0f77c343df29c08fc3cbf763e98b4f61ac66d4f5d", size = 57607, upload-time = "2025-12-11T10:18:28.323Z" },
+    { url = "https://files.pythonhosted.org/packages/ce/f4/e8b4f110d401bded7f05291e085b36fb926f999b64e4887a1b610c41e951/imufusion-1.2.11-cp310-cp310-win_amd64.whl", hash = "sha256:87660f2a2498059edaf4cba4860c623576d54674f879be3d01d94ea43a2911e7", size = 20378, upload-time = "2025-12-11T10:18:29.059Z" },
+    { url = "https://files.pythonhosted.org/packages/4f/d4/9a6013e1279e0492fc501436fc65b9f517d3211ca6f510381317ca8741f5/imufusion-1.2.11-cp311-cp311-macosx_10_9_x86_64.whl", hash = "sha256:6c482294e2d2c9bf07701e9b67a91e1d9ba4566b26dcc592ff00c9c3a1e6a305", size = 18281, upload-time = "2025-12-11T10:18:29.775Z" },
+    { url = "https://files.pythonhosted.org/packages/42/a2/795c9f68133f3c9b85c7e6a0da409547c28e51011d4e642c95d52f9a0108/imufusion-1.2.11-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:1a936df429e8358439b678876b51e24afc5d814882ac0d4807a1d29fd46e8ac0", size = 17874, upload-time = "2025-12-11T10:18:30.698Z" },
+    { url = "https://files.pythonhosted.org/packages/c3/ba/9afc0908a71ed249f8dd4bcded2f912d566611198440f6e5dd1210b44f47/imufusion-1.2.11-cp311-cp311-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:993b47a055de7cf6398fc29f51b5b5d55529d8847b116e3b470d30ecdf4a3129", size = 59816, upload-time = "2025-12-11T10:18:32.052Z" },
+    { url = "https://files.pythonhosted.org/packages/89/4a/00a3bb902937bc26ebb9f7dc726f33be5e47c87562f458f6efc71c4caf3d/imufusion-1.2.11-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:392bbba38190211ccfeffd230f19d0e0810e1c35db7359be190b6002ef8060c7", size = 57756, upload-time = "2025-12-11T10:18:32.997Z" },
+    { url = "https://files.pythonhosted.org/packages/d7/d8/0b53fb0404601c5fe71d755bdcbdac1bc3c78f754146df2cf6c2b929cf06/imufusion-1.2.11-cp311-cp311-win_amd64.whl", hash = "sha256:04f66e76bad1187868fa1eb504cb62a0f935769f891881f5f79c29d01ed14c4a", size = 20374, upload-time = "2025-12-11T10:18:34.1Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/c9/d3497dd5b64a06e0b59b80e3eaf71d91f91ce46fc979f7e2e00122ae5e53/imufusion-1.2.11-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:c917a99f522956ce8bc2c2223177569af7bba577e183fa5cbf460c342dceae1d", size = 18436, upload-time = "2025-12-11T10:18:34.831Z" },
+    { url = "https://files.pythonhosted.org/packages/a8/96/f273db98ced0372d1120045a1c76a4246f0d3c082a35ed710bff95bdefa2/imufusion-1.2.11-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:8c6aac7ccd2928ae9b9a1ea3f482ad91d7baed852a48fab2c3992f0173830a5c", size = 17913, upload-time = "2025-12-11T10:18:35.618Z" },
+    { url = "https://files.pythonhosted.org/packages/60/45/899f9749cd662bbdfce820f649e7d6e41a83f14ca3cde4f4b606b43ff05c/imufusion-1.2.11-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:c521d6fb7fa3a499aaf45cfa004282fbf7f6271322c6a77a36e86ebf9104eb34", size = 60256, upload-time = "2025-12-11T10:18:36.619Z" },
+    { url = "https://files.pythonhosted.org/packages/3d/11/f9a7c5837237363a5aecf4bcdffae3dc73f8a2b3b7b59295cbc079a07296/imufusion-1.2.11-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:72468b910ab37e08fd8e014859c1b86926b94ff627920a018d867bcff92d1aec", size = 58079, upload-time = "2025-12-11T10:18:37.415Z" },
+    { url = "https://files.pythonhosted.org/packages/f9/1a/689d2ab366c4b389fb4fae2d656c5b68110b61a3a93a2fdf3bd1ff8c08b6/imufusion-1.2.11-cp312-cp312-win_amd64.whl", hash = "sha256:c2dfc4760030b6f39f0c5e1dfe23ab8272001f5a7ae30a288652a45f48fbab5b", size = 20452, upload-time = "2025-12-11T10:18:38.439Z" },
+    { url = "https://files.pythonhosted.org/packages/6e/71/2c7a0b7f407fa1848ac0d0f57d1aad4211cf2211b8071933d8612739209f/imufusion-1.2.11-cp313-cp313-macosx_10_13_x86_64.whl", hash = "sha256:a05606a5de22c9e9ef7de6bbd01de646b85700ef0ba4902e4a47b158fa84810e", size = 18442, upload-time = "2025-12-11T10:18:39.402Z" },
+    { url = "https://files.pythonhosted.org/packages/27/0b/a8f99646e903c6c6a48d4c570d7441b1286dd8a1a493da96ac706509826f/imufusion-1.2.11-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:8705aa9f5d7415be4689804f8be95f8664206c54ddf507e11679af4f2df71a78", size = 17918, upload-time = "2025-12-11T10:18:40.107Z" },
+    { url = "https://files.pythonhosted.org/packages/38/f1/f7caee7d0642b2900bc1d835e07721956612a31f6f83e8fd09e1ca0190a5/imufusion-1.2.11-cp313-cp313-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:f85408a2696ff9050e941c815cb47b845fe73c2e6c6a6d52070aa3c667773866", size = 60318, upload-time = "2025-12-11T10:18:40.83Z" },
+    { url = "https://files.pythonhosted.org/packages/45/24/8bbf4c69f7f3b3bd1f04a6f837b170dc6e88fa9fbe25fa7c8853a304d945/imufusion-1.2.11-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:25c06ec5ac508f68054b2b2266f91a4650fb99e4156a9d37a2a8226e881df9b9", size = 58129, upload-time = "2025-12-11T10:18:41.62Z" },
+    { url = "https://files.pythonhosted.org/packages/87/58/1e1ce291d94e4e53f811aa36932782c0ab9e4c77b35e58e3734efbfacf2e/imufusion-1.2.11-cp313-cp313-win_amd64.whl", hash = "sha256:dd7139a71d8c86a80c2b87649c9381dd47f858f21fbd05131aa08d876e67719d", size = 20457, upload-time = "2025-12-11T10:18:42.364Z" },
+    { url = "https://files.pythonhosted.org/packages/44/4e/0a489b57397c192149c3ed21151d96c927b283c2ce74a2f246665fd3852a/imufusion-1.2.11-cp314-cp314-macosx_10_15_x86_64.whl", hash = "sha256:99da22e923dd1a8c137b68cf58a20e8478bfa3390278fad2023ab7426c4ade1b", size = 18504, upload-time = "2025-12-11T10:18:43.08Z" },
+    { url = "https://files.pythonhosted.org/packages/41/bc/29520f8be510e8dfa624efe05fe94e7b2e6ae462e014fbeb19e2a876cf08/imufusion-1.2.11-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:82b3fc49a1ab6a1cab27dbfe32262eb41270940aab0b16bf82622625710a0ac6", size = 17927, upload-time = "2025-12-11T10:18:43.828Z" },
+    { url = "https://files.pythonhosted.org/packages/fd/5c/33581b2209064032631292bd3e3497f8fcb4d5195ff49b1460d22c1c12cb/imufusion-1.2.11-cp314-cp314-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:6224427d76c8d4aad48d603cb4108facd1113c9f7403dcda38874f0d0329a33a", size = 60314, upload-time = "2025-12-11T10:18:44.525Z" },
+    { url = "https://files.pythonhosted.org/packages/82/02/6ffc24f7a9195f30a49fd97b6e0eafacd5e6809d1d0276e282496fb60fed/imufusion-1.2.11-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:5d8a36842a359691edd5a21ea0ed9d11ed8e1235527b7f91e9fcb52ea2f7479a", size = 58185, upload-time = "2025-12-11T10:18:45.256Z" },
+    { url = "https://files.pythonhosted.org/packages/3d/f3/5ec0bb96f37bab09b628bd402ec7a213613a8c502dd117e8acefb8e25d00/imufusion-1.2.11-cp314-cp314-win_amd64.whl", hash = "sha256:c0eb4e2aeb0722bd001897169cd2b373cffcb88ee9e04819ad889637ee45f9f5", size = 21226, upload-time = "2025-12-11T10:18:46.062Z" },
+]
+
+[[package]]
 name = "iniconfig"
 version = "2.3.0"
 source = { registry = "https://pypi.org/simple" }
@@ -4823,6 +4856,7 @@ hardware = [
     { name = "pyserial" },
 ]
 runtime = [
+    { name = "imufusion" },
     { name = "onnxruntime", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "onnxruntime", version = "1.32.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "pyserial" },
@@ -4871,6 +4905,7 @@ requires-dist = [
     { name = "colorama", marker = "extra == 'zmp-viewer'" },
     { name = "control", marker = "extra == 'zmp-viewer'", specifier = ">=0.10,<0.11" },
     { name = "gin-config", marker = "extra == 'training'" },
+    { name = "imufusion", marker = "extra == 'runtime'", specifier = "==1.2.11" },
     { name = "jax", marker = "sys_platform == 'darwin' and extra == 'training'", specifier = ">=0.6,<0.7" },
     { name = "jax", extras = ["cuda12"], marker = "sys_platform != 'darwin' and extra == 'training'", specifier = ">=0.6,<0.7" },
     { name = "joblib", marker = "extra == 'zmp-viewer'" },

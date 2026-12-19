@@ -62,7 +62,9 @@ def replies(values):
 @pytest.fixture
 def calibration(tmp_path):
     config = yaml.safe_load(TEMPLATE.read_text())
-    config["imu"] = {"axis_map": ["+X", "+Y", "+Z"], "note": "keep"}
+    config["imu"] = {"sensor": "bno085", "axis_map": ["+X", "+Y", "+Z"], "note": "keep"}
+    config["spi"] = {"cs_pin": 8, "int_pin": 17, "reset_pin": 27, "wake_pin": 25,
+                     "baudrate": 50000, "read_skip_bytes": 2, "sampling_hz": 50}
     path = tmp_path / "motors.yml"
     path.write_text(yaml.safe_dump(config))
     clock = Clock()
@@ -253,7 +255,9 @@ def test_invalid_axis_maps_are_rejected(mapping):
 @pytest.mark.parametrize("mapping", [None, ["+X", "+Y", "+Z"], ["+Z", "-X", "-Y"]])
 def test_runtime_uses_physical_mount_with_model_fallback(mapping):
     nominal = [0.5, -0.5, 0.5, -0.5]
-    config = {"spi": {}, "imu": {"axis_map": mapping}}
+    config = {"spi": {"cs_pin": 8, "int_pin": 17, "reset_pin": 27, "wake_pin": 25,
+                      "baudrate": 50000, "read_skip_bytes": 2, "sampling_hz": 50},
+              "imu": {"sensor": "bno085", "axis_map": mapping}}
     contract = SimpleNamespace(
         actuator_names=(), control_period_s=0.02, sensor_to_torso_quat_wxyz=nominal
     )

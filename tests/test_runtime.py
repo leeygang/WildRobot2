@@ -410,6 +410,47 @@ def make_hardware(contract, direction=1):
     )
 
 
+def test_icm_hardware_build_and_arming_require_measured_calibration(contract, tmp_path):
+    import yaml
+    from wr2.sensing.icm45686 import DEFAULT_SPI
+    from wr2.sensing.icm45686_imu import Icm45686Worker
+
+    config = make_hardware(contract).config
+    config["spi"] = dict(DEFAULT_SPI)
+    config["imu"] = {"sensor": "icm45686", "axis_map": None}
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    build = HardwareBuild.load(path, contract)
+    backend = RealWorld(contract, build, workers={})
+    assert isinstance(backend.imu, Icm45686Worker)
+    with pytest.raises(ValueError, match="calibration"):
+        backend.arm()
+    config["imu"]["calibration"] = {"gyro_bias_rad_s": [0, 0, 0], "accel_bias_m_s2": [0, 0, 0], "accel_scale": [1, 1, 1]}
+    with pytest.raises(ValueError, match="robot axes"):
+        backend.arm()
+    config["imu"]["axis_map"] = ["+Z", "-X", "-Y"]
+    unqualified = HardwareBuild(config, build.boards, False)
+    with pytest.raises(ValueError, match="timing"):
+        RealWorld(contract, unqualified, workers={}).arm()
+    config["imu"]["calibration"]["accel_scale"] = [np.nan, 1, 1]
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="accel_scale"):
+        HardwareBuild.load(path, contract)
+
+
+def test_icm_runtime_rejects_old_feedback_even_with_permissive_build_limit(contract):
+    from wr2.sensing.icm45686 import DEFAULT_SPI
+
+    build = make_hardware(contract)
+    build.config["spi"] = dict(DEFAULT_SPI)
+    build.config["imu"] = {"sensor": "icm45686"}
+    now = time.monotonic()
+    reading = ImuReading(np.array([1, 0, 0, 0]), np.zeros(3), now - .075, now - .075)
+    backend = RealWorld(contract, build, workers={}, imu=SimpleNamespace(read=lambda: reading))
+    with pytest.raises(RuntimeError, match="Stale IMU"):
+        backend.read()
+
+
 def test_hardware_build_rejects_missing_and_duplicate_mapping(contract, tmp_path):
     import yaml
 

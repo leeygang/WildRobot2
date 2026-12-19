@@ -102,8 +102,9 @@ from raw register bytes; a claimed Pi pass is insufficient.
 Times are **Pi host monotonic receipt**, not independently measured acquisition
 latency. This is a functional wiring/register-driver/stationary acquisition test,
 not factory self-test, multi-axis calibration or proof of gyro motion response.
-ICM-45686 provides six-axis data without a fused quaternion; it is not yet wired
-into WR2's BNO085 runtime orientation interface or walking-policy deployment.
+ICM-45686 provides six-axis data without a fused quaternion; the raw test does
+not qualify walking-policy deployment. Follow [runtime calibration](icm45686_runtime.md)
+to test its software orientation estimator and mounting map.
 
 ## Verified Raspberry Pi 4 result
 
@@ -135,7 +136,30 @@ This verifies the tested SPI wiring, INT1 behavior and raw register driver on
 the Pi. The approximately 202Hz acquisition is consistent with the 200Hz target
 used in ToddlerBot's sensing path. Motion/axis validation, a longer soak, bias
 calibration and orientation estimation remain separate steps before replacing
-the BNO085 quaternion interface or qualifying walking-policy deployment.
+the software orientation estimator or qualifying walking-policy deployment.
+
+### 2026-12-19: 60-second soak, timing failure
+
+`icm45686_20261219_183110_2a2587` failed one of three cycles. Raw artifacts confirm:
+
+| Cycle | Samples | Host rate | Maximum host gap | Result |
+|---|---:|---:|---:|---|
+| 1 | 12037 | 200.616 Hz | **368.365 ms** | Failed 50ms gate |
+| 2 | 12110 | 201.831 Hz | 6.199 ms | Passed |
+| 3 | 12110 | 201.832 Hz | 6.980 ms | Passed |
+
+The first cycle's gap is between reports 5230 and 5231 (one-based), from
+25.912 to 26.280 seconds into capture.
+Data-ready status and decoded vectors surrounding the gap are ordinary; the
+sample deficit versus the other cycles is 73. This establishes a host receipt
+pause, but does not identify whether scheduling, disk I/O or SPI caused it.
+Gravity remains 1.00815–1.00820g and gyro noise about 0.001rad/s.
+
+The probe now buffers events and serializes them only after sensor shutdown,
+removing synchronous JSON/disk writes from active acquisition. Repeat the same
+3×60-second test to determine whether the pause persists. The 50ms gate remains;
+the production worker also faults on a gap above 50ms. A successful raw soak
+must be followed by the [production fusion check](icm45686_runtime.md).
 
 ## Implementation references and development checks
 

@@ -11,6 +11,16 @@ import numpy.typing as npt
 FloatArray = npt.NDArray[np.float32]
 
 
+@dataclass(frozen=True)
+class ImuReading:
+    """Canonical torso-to-world orientation and torso-frame angular velocity."""
+
+    quaternion: np.ndarray
+    angular_velocity: np.ndarray
+    quaternion_time_s: float
+    gyro_time_s: float
+
+
 def normalize_quaternion_wxyz(quaternion: npt.ArrayLike) -> FloatArray:
     """Normalize a wxyz quaternion and select the non-negative-w hemisphere."""
     quat = np.asarray(quaternion, dtype=np.float64)
@@ -136,7 +146,7 @@ def canonicalize_sensor_sample(
     """Convert a mounted sensor sample into the canonical torso frame.
 
     Quaternion convention: ``q_AB`` rotates vectors from frame B into frame A.
-    The hardware adapter must first convert the BNO085 output to q_WS
+    The hardware adapter must first convert sensor orientation to q_WS
     (sensor-to-world). Given the fixed mount q_TS (sensor-to-torso), this
     function computes q_WT = q_WS * inverse(q_TS).
     """

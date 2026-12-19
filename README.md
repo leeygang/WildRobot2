@@ -6,18 +6,19 @@ WildRobot hardware generation.
 The repository contains the canonical WR2 MuJoCo model, a versioned
 action/observation contract, and the first flat-ground MJX walking environment
 with ToddlerBot-aligned RSL-RL and Brax PPO backends. The Raspberry Pi runtime
-provides CPU ONNX inference, three USB HTD-45H bus workers and SPI BNO085 feedback.
+provides CPU ONNX inference, three USB HTD-45H bus workers and calibrated SPI
+ICM-45686 feedback with six-axis orientation fusion.
 Physical calibration and timing qualification precede supported policy trials;
 see [runtime setup, export and validation](docs/design/runtime.md).
 Use [servo setup](docs/hardware/servo_setup.md) to discover a USB board, program
 isolated servo IDs, and move or calibrate selected HTD-45H servos.
-Use [IMU setup](docs/hardware/setup_imu.md) to measure BNO085 robot axes over SPI
-and save the physical mounting map after the
-[Taobao board/driver test](docs/hardware/bno085_board_test.md) passes.
-Use the [Mac-controlled IMU test loop](docs/design/bno085_remote_test_loop.md#run-from-the-mac)
-to run, analyze and repair the driver against `wrdev.local` over SSH.
 Use the [ICM-45686 SPI board test](docs/hardware/icm45686_board_test.md)
 to verify its supplied wiring and raw six-axis driver remotely from the Mac.
+Then follow [ICM calibration and runtime integration](docs/hardware/icm45686_runtime.md)
+for gyro/accelerometer calibration, robot axes and production-worker checks.
+That guide also explains the effect on walking-agent training. The
+[BNO085 test loop](docs/design/bno085_remote_test_loop.md#run-from-the-mac)
+and [BNO085 axis setup](docs/hardware/setup_imu.md) remain available for legacy builds.
 
 ## Architecture
 

@@ -3,7 +3,7 @@
 The runtime follows ToddlerBot's robot/backend/policy/runner separation and
 WildRobot's independent USB bus workers. It runs a deterministic ONNX actor on
 the Raspberry Pi CPU at the trained 50 Hz period. The Pi installs NumPy, YAML,
-ONNX Runtime, pyserial, spidev and RPi.GPIO; training, MuJoCo and ZMP planning
+ONNX Runtime, x-io Fusion, pyserial, spidev and RPi.GPIO; training, MuJoCo and ZMP planning
 are unnecessary on the device. Raspberry Pi 4/Ubuntu GPIO/SPI access follows
 the existing WildRobot spidev/RPi.GPIO implementation.
 
@@ -109,16 +109,22 @@ actual intervals between successful replies. The command duration is 20 ms,
 matching WR2's low-load qualification protocol. Command submission, completion
 and queue latency are recorded separately.
 
-The SPI worker retains WildRobot's mode-3, manual-CS and two-byte header handling.
-Use `spi.wake_pin: 25` for the current PS0/WAKE-to-GPIO25 wiring, with PS1 high.
-Use null only for the alternative fixed PS0/PS1-to-3.3V wiring. Run the
-[board/driver probe](../hardware/bno085_board_test.md) before axis setup or trials.
-Game rotation vectors and gyro have separate receive timestamps.
-Stationary reports remain fresh; repeated report sequences do not renew ages.
-The adapter converts xyzw sensor quaternions to canonical wxyz and applies the
-physical mount transform, using the model mount when no measured axis map is
-saved. Initial heading is zeroed without removing roll/pitch.
-No magnetometer or synthetic gyro-only orientation fallback is used.
+The default IMU is the ICM-45686 on SPI0/CE0, mode 3 at 1MHz, with kernel chip
+select and optional INT1 GPIO17. Its worker acquires acceleration/gyro at 200Hz,
+applies measured bias/scale and the physical mounting map, and runs x-io Fusion
+in the torso frame. It publishes wxyz torso-to-world orientation and rad/s torso
+gyro after Fusion's three-second initialization. The policy consumes the latest
+sample at 50Hz. Actual receive intervals drive the estimator; a gap above 50ms
+faults the worker. Samples are never refreshed by reading cached state. Initial
+heading is zeroed without removing roll/pitch. Six-axis yaw is relative and
+drifts; no magnetometer is used. Measured gyro/accelerometer calibration and
+robot axes are required before arming. See
+[ICM calibration and verification](../hardware/icm45686_runtime.md).
+
+Existing BNO085 configurations remain supported using `imu.sensor: bno085`
+(also inferred for the old SPI configuration). They retain the original
+manual-CS, wake/reset and packet handling with separate game-quaternion/gyro
+timestamps. ICM and BNO boards share one exclusive SPI0/CE0 device lock.
 
 For board-port mapping, isolated ID programming, and movement or zero-unit
 calibration of selected servos, use [the servo setup tool](../hardware/servo_setup.md):
@@ -127,7 +133,9 @@ calibration of selected servos, use [the servo setup tool](../hardware/servo_set
 uv run --no-sync python -m wr2.tools.servo_setup
 ```
 
-For BNO085 robot-axis calibration over the configured SPI connection, use
+For ICM gyro/accelerometer calibration and robot axes, follow the
+[ICM guide](../hardware/icm45686_runtime.md). `setup_imu` dispatches ICM axis
+measurement to that tool; legacy BNO builds retain their original interactive
 [IMU setup](../hardware/setup_imu.md):
 
 ```bash

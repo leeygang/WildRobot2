@@ -827,7 +827,8 @@ def test_copied_motors_example_can_bootstrap_setup(tmp_path):
     config = yaml.safe_load(path.read_text())
     assert config["boards"]["left_leg"]["port"] == "/dev/ttyACM0"
     assert len(config["motors"]) == 21
-    assert config["spi"]["sampling_hz"] == 50
+    assert config["imu"]["sensor"] == "icm45686"
+    assert config["spi"]["mode"] == 3 and config["spi"]["baudrate"] == 1000000
     assert not config["timing"]["qualified"]
     assert not bus.writes and not bus.closed
 

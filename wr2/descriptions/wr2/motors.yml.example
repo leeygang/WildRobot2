@@ -43,20 +43,22 @@ motors:
   head_pitch: {id: null, zero_unit: null}
 
 imu:
-  # Run wr2.tools.setup_imu to measure the physical sensor-to-torso axes.
-  # null uses the exported model's mounting quaternion.
+  sensor: icm45686
+  # Run wr2.tools.calibrate_icm45686 for bias/scales and robot axes.
+  # null uses the model mount for read-only checks; measured axes are required to arm.
   axis_map: null
+  calibration:
+    schema_version: 1
+    gyro_bias_rad_s: null
+    accel_bias_m_s2: null
+    accel_scale: null
 
 spi:
-  cs_pin: 8
+  bus: 0
+  device: 0
+  mode: 3
+  baudrate: 1000000
   int_pin: 17
-  reset_pin: 27
-  # Current Taobao/GY-BNO08X wiring: PS0/WAKE -> GPIO25; PS1 -> 3.3V.
-  # Set null only for the alternative wiring with PS0 fixed directly to 3.3V.
-  wake_pin: 25
-  baudrate: 50000
-  read_skip_bytes: 2
-  sampling_hz: 50
 
 # Provisional limits permit read-only characterization after mapping the
 # servos. Replace with installed measurements and set qualified after reviewing
@@ -65,7 +67,7 @@ timing:
   qualified: false
   command_timeout_s: 0.10
   max_position_age_s: {left_leg: 0.10, right_leg: 0.10, upper_body: 0.25}
-  max_imu_age_s: 0.10
+  max_imu_age_s: 0.05
   health_poll_interval_s: 1.0
   max_health_age_s: 5.0
   max_cycle_overrun_s: 0.005

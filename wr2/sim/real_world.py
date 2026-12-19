@@ -1,4 +1,4 @@
-"""Raspberry Pi backend with three independent USB buses and SPI BNO085."""
+"""Raspberry Pi backend with three USB buses and calibrated SPI IMU feedback."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,7 +9,13 @@ import yaml
 
 from wr2.actuation.htd45h import Htd45hBus, SerialTransport, SerialTransportConfig
 from wr2.actuation.servo_worker import ServoCalibration, ServoWorker
-from wr2.sensing.bno085 import Bno085Worker, SpiSensor, validate_spi_config
+from wr2.sensing.icm45686_imu import (
+    MAX_SAMPLE_GAP_S,
+    IcmCalibration,
+    make_imu_worker,
+    sensor_kind,
+    validate_imu_config,
+)
 from wr2.sensing.imu import hardware_imu_mount, quaternion_multiply_wxyz
 from wr2.sim.interface import RobotObservation, _vector
 
@@ -119,7 +125,7 @@ class HardwareBuild:
             or not 0 < timing["max_tilt_rad"] < np.pi / 2
         ):
             raise ValueError("Invalid command watchdog or tilt threshold")
-        validate_spi_config(config["spi"])
+        validate_imu_config(config)
         hardware_imu_mount(config, contract.sensor_to_torso_quat_wxyz)
         return cls(config, mapped, timing.get("qualified") is True)
 
@@ -152,8 +158,8 @@ class RealWorld:
         self.imu = (
             imu
             if imu is not None
-            else Bno085Worker(
-                SpiSensor(build.config["spi"]),
+            else make_imu_worker(
+                build.config,
                 hardware_imu_mount(build.config, contract.sensor_to_torso_quat_wxyz),
             )
         )
@@ -208,11 +214,14 @@ class RealWorld:
             }
         reading = self.imu.read()
         if reading is None:
-            raise RuntimeError("Waiting for direct BNO085 game-vector and gyro reports")
+            raise RuntimeError("Waiting for initialized IMU orientation and gyro reports")
         now = time.monotonic()
         imu_age = now - np.asarray([reading.quaternion_time_s, reading.gyro_time_s])
-        if np.any(imu_age < 0) or np.any(imu_age > timing["max_imu_age_s"]):
-            raise RuntimeError(f"Stale BNO085 feedback: {imu_age.tolist()}")
+        max_imu_age = timing["max_imu_age_s"]
+        if sensor_kind(self.build.config) == "icm45686":
+            max_imu_age = min(max_imu_age, MAX_SAMPLE_GAP_S)
+        if not np.isfinite(imu_age).all() or np.any(imu_age < 0) or np.any(imu_age > max_imu_age):
+            raise RuntimeError(f"Stale IMU feedback: {imu_age.tolist()}")
         quat = reading.quaternion
         if self.zero_yaw is None:
             from wr2.policies.walk import torso_euler
@@ -221,6 +230,7 @@ class RealWorld:
         zero = np.asarray([np.cos(self.zero_yaw / 2), 0, 0, -np.sin(self.zero_yaw / 2)])
         quat = quaternion_multiply_wxyz(zero, quat)
         diagnostics["imu_age_s"] = imu_age
+        diagnostics["imu"] = dict(getattr(self.imu, "diagnostics", {}))
         self.last_diagnostics = diagnostics
         observation = RobotObservation(
             now,
@@ -249,6 +259,12 @@ class RealWorld:
         raise RuntimeError(f"Hardware startup failed: {last_error}")
 
     def arm(self):
+        if sensor_kind(self.build.config) == "icm45686":
+            imu = self.build.config.get("imu", {})
+            if imu.get("axis_map") is None or not IcmCalibration.load(imu).calibrated:
+                raise ValueError(
+                    "Measure ICM gyro/accelerometer calibration and robot axes before arming"
+                )
         if not self.build.timing_qualified:
             raise ValueError(
                 "Installed feedback and command timing must be qualified before arming"

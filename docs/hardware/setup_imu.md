@@ -1,5 +1,9 @@
 # Set up the BNO085 robot axes
 
+This page describes legacy BNO085 builds. The default hardware template now
+uses the ICM-45686; follow [ICM calibration and runtime integration](icm45686_runtime.md).
+`setup_imu` selects the ICM axis tool when `imu.sensor: icm45686` is configured.
+
 Run on the Raspberry Pi using the existing SPI BNO085 connection. Stop the
 policy runtime before opening SPI/GPIO. Support the torso and rotate it manually.
 

@@ -47,6 +47,8 @@ hardware = [
     "pyserial",
 ]
 runtime = [
+    # Six-axis fusion with variable sample intervals; includes Pi CPython 3.10 wheels.
+    "imufusion==1.2.11",
     # ONNX Runtime 1.24+ no longer ships CPython 3.10 wheels.
     "onnxruntime>=1.18,<1.24; python_version < '3.11'",
     "onnxruntime>=1.18,<2; python_version >= '3.11'",

@@ -1,4 +1,4 @@
-"""Calibrate BNO085 robot axes using WildRobot's directed gyro captures.
+"""Calibrate robot axes using WildRobot's directed gyro captures.
 
 References: WildRobot runtime/scripts/calibrate.py::_measure_axis_once and
 _solve_axis_map_from_measurements; ToddlerBot toddlerbot/sensing/IMU.py.
@@ -135,6 +135,12 @@ def setup(
     config = yaml.safe_load(path.read_text())
     if not isinstance(config, dict) or config.get("schema_version") != 1:
         raise ValueError("Unsupported hardware configuration schema")
+    from wr2.sensing.icm45686_imu import sensor_kind
+
+    if sensor_kind(config) == "icm45686":
+        from wr2.tools.calibrate_icm45686 import calibrate
+
+        return calibrate(path, "axes", input_fn=input_fn, sleep=sleep_fn)
     validate_spi_config(config["spi"])
     imu = config.get("imu", {})
     if not isinstance(imu, dict):

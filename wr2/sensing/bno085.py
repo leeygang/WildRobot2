@@ -6,7 +6,6 @@ Only received sensor reports advance freshness, including stationary reports.
 """
 
 from collections import deque
-from dataclasses import dataclass
 import fcntl
 import os
 import struct
@@ -16,7 +15,7 @@ import time
 
 import numpy as np
 
-from wr2.sensing.imu import canonicalize_sensor_sample
+from wr2.sensing.imu import ImuReading, canonicalize_sensor_sample
 
 
 MAX_SHTP_PACKET_LENGTH = 0x7FFF
@@ -48,14 +47,6 @@ def validate_spi_config(config):
         2,
     ):
         raise ValueError("Invalid SPI header tolerance")
-
-
-@dataclass(frozen=True)
-class ImuReading:
-    quaternion: np.ndarray
-    angular_velocity: np.ndarray
-    quaternion_time_s: float
-    gyro_time_s: float
 
 
 def packet_prefix(raw, skip_bytes):
