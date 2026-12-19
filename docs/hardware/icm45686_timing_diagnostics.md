@@ -99,8 +99,23 @@ The largest gap fell from 59.058ms in the preceding diagnostic run to 9.378ms.
 This verifies removal of the observed collection bottleneck for this 180s raw
 probe while retaining 200Hz acquisition and the unchanged gates. It does not
 qualify the fused orientation worker, all-bus/ONNX runtime, or walking.
-Repeat without instrumentation, then perform measured gyro/accelerometer and
-mount calibration followed by production-worker and full read-only checks.
+The ordinary confirmation below completes the raw timing checks. Perform measured
+gyro/accelerometer and mount calibration, then production-worker and full read-only checks.
+
+### Uninstrumented confirmation
+
+`icm45686_20261219_195928_e27bfa`, also revision `6db9ea2`, passes three more
+60s cycles with `diagnose_timing: false`. Artifact/source hashes and independent
+raw analysis confirm 12,109 reports in each cycle (~201.824Hz), with maximum
+gaps of **8.538, 7.340 and 5.897ms**. Identity, register readback, IRQ,
+idle/resume and cleanup all pass. Gravity magnitude remains 1.00613–1.00621g;
+whole-cycle gyro STD is 0.00069–0.00099rad/s. No calibration values are inferred
+or installed from this result.
+
+Together the two confirmations cover 72,654 reports and six measured minutes.
+The raw-probe timing investigation is complete for this setup. Continue with
+gyro bias, six-position accelerometer calibration, physical robot axes, the
+production fused-orientation worker and full read-only runtime qualification.
 
 ## Diagnostic retest
 
@@ -132,8 +147,7 @@ Hooks are removed on normal completion and failures. All JSON/disk writes
 remain outside acquisition. The trace adds small clock/callback overhead;
 follow any timing fix with an ordinary uninstrumented soak.
 
-The instrumented repeat above passes. Confirm the ordinary capture by removing
-`--diagnose-timing`, then follow the successful raw soak with
+Both instrumented and ordinary confirmations above pass. Follow them with
 [calibration and production-worker verification](icm45686_runtime.md).
 
 ToddlerBot's local `toddlerbot/sensing/IMU.py` uses a separate 200Hz acquisition

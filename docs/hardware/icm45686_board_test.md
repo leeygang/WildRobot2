@@ -200,6 +200,14 @@ The next checks are an ordinary soak without timing instrumentation,
 [measured calibration and production fusion](icm45686_runtime.md), then the
 full read-only runtime under all servo buses and ONNX inference.
 
+`icm45686_20261219_195928_e27bfa` confirms the same revision without timing
+instrumentation: all three 60s cycles pass at ~201.824Hz, each preserves
+12,109 reports, and maximum gaps are 8.538, 7.340 and 5.897ms. Artifact/source
+hashes and independent decoding confirm the pass. Together the instrumented
+and ordinary confirmations preserve 72,654 reports over six measured minutes.
+Raw SPI/timing checks are complete for this setup; proceed to measured IMU
+calibration and production-worker qualification.
+
 ## Implementation references and development checks
 
 TDK's official `inv_imu_driver.c`, `inv_imu_defs.h`, `inv_imu_regmap_le.h` and
