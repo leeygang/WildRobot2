@@ -130,7 +130,7 @@ def hardware(tmp_path, monkeypatch):
     return clock, boards, options
 
 
-def capture(path, hardware, config=None, cycles=1):
+def capture(path, hardware, config=None, cycles=1, diagnose_timing=False):
     clock, _, _ = hardware
     return tool.probe(
         config or driver.DEFAULT_SPI,
@@ -139,6 +139,7 @@ def capture(path, hardware, config=None, cycles=1):
         cycles=cycles,
         clock=lambda: clock.now,
         sleep=lambda seconds: setattr(clock, "now", clock.now + seconds),
+        diagnose_timing=diagnose_timing,
     )
 
 
@@ -152,6 +153,97 @@ def test_probe_serializes_only_after_sensor_release(hardware, tmp_path, monkeypa
 
     monkeypatch.setattr(tool.json, "dumps", checked_dumps)
     assert capture(tmp_path / "buffered", hardware, cycles=2)["passed"]
+
+
+def test_timing_trace_locates_slow_read_without_relaxing_capture_gates(
+    hardware, tmp_path
+):
+    clock, _, _ = hardware
+
+    def factory(config):
+        sensor = driver.Icm45686(config)
+        original = sensor.read
+        delayed = False
+
+        def read(register, count=1):
+            nonlocal delayed
+            if register == driver.INT1_STATUS0 and clock.now > 0.24 and not delayed:
+                delayed = True
+                clock.now += 0.06
+            return original(register, count)
+
+        sensor.read = read
+        return sensor
+
+    callbacks = list(tool.gc.callbacks)
+    path = tmp_path / "slow-spi"
+    result = tool.probe(
+        driver.DEFAULT_SPI,
+        path,
+        duration=0.1,
+        cycles=1,
+        factory=factory,
+        clock=lambda: clock.now,
+        sleep=lambda dt: setattr(clock, "now", clock.now + dt),
+        diagnose_timing=True,
+    )
+    assert not result["passed"]
+    analyzed = tool.analyze(path)
+    assert not analyzed["passed"]
+    assert "Data-ready host gap exceeds 50ms" in analyzed["cycles"][0]["errors"]
+    events = analyzed["cycles"][0]["timing_events"]
+    assert any(
+        e["kind"] == "register_read"
+        and e["register"] == driver.INT1_STATUS0
+        and e["wall_s"] >= 0.06
+        for e in events
+    )
+    assert any(e["kind"] == "sample_call" for e in events)
+    assert tool.gc.callbacks == callbacks
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_trace_gc_and_between_poll_pauses_restore_resources_on_failure(fail):
+    clock = SimpleNamespace(now=0.0)
+
+    def read(register, count=1):
+        return b"\x00"
+
+    calls = 0
+
+    def sample():
+        nonlocal calls
+        if not calls:
+            callback = tool.gc.callbacks[-1]
+            info = dict(generation=2, collected=42, uncollectable=0)
+            callback("start", info)
+            clock.now += 0.06
+            callback("stop", info)
+        calls += 1
+        if fail:
+            raise RuntimeError("sample failed")
+
+    sensor = SimpleNamespace(read=read, sample=sample)
+    callbacks, events = list(tool.gc.callbacks), []
+    try:
+        with tool.trace_acquisition(
+            sensor, lambda: clock.now, events.append, True
+        ) as poll:
+            poll()
+            clock.now += 0.07
+            poll()
+    except RuntimeError:
+        assert fail
+    assert sensor.read is read and tool.gc.callbacks == callbacks
+    assert any(
+        e["kind"] == "gc" and e["generation"] == 2 and e["collected"] == 42
+        for e in events
+    )
+    if not fail:
+        assert any(
+            e["kind"] == "between_polls" and e["wall_s"] == pytest.approx(0.07)
+            for e in events
+        )
 
 
 @pytest.mark.parametrize("endian", ["little", "big"])
@@ -290,8 +382,9 @@ def test_icm_lock_excludes_other_spi0_users(hardware):
         b.close()
 
 
+@pytest.mark.parametrize("diagnose_timing", [False, True])
 def test_remote_roundtrip_and_resume_use_icm_worker_and_validated_artifacts(
-    hardware, tmp_path, monkeypatch
+    hardware, tmp_path, monkeypatch, diagnose_timing
 ):
     worktree = tmp_path / "repo"
     worktree.mkdir()
@@ -311,6 +404,8 @@ def test_remote_roundtrip_and_resume_use_icm_worker_and_validated_artifacts(
     output = tmp_path / "local"
     output.mkdir()
     recipe = dict(config=driver.DEFAULT_SPI, duration_s=0.1, cycles=1)
+    if diagnose_timing:
+        recipe["diagnose_timing"] = True
     sha = transport.clean_sha(worktree)
     manifest = dict(
         session_id="icm-fixture",
@@ -324,6 +419,7 @@ def test_remote_roundtrip_and_resume_use_icm_worker_and_validated_artifacts(
             driver_sha256=transport.digest(worktree / "wr2/sensing/icm45686.py"),
             duration_s=0.1,
             requested_cycles=1,
+            diagnose_timing=diagnose_timing,
         ),
     )
     transport.write_json(output / "recipe.json", recipe)
@@ -357,7 +453,7 @@ def test_remote_roundtrip_and_resume_use_icm_worker_and_validated_artifacts(
             if Remote.created:
                 return
             self.capture = tmp_path / "pi"
-            capture(self.capture, hardware)
+            capture(self.capture, hardware, diagnose_timing=diagnose_timing)
             for name in ("manifest.json", "recipe.json"):
                 shutil.copyfile(output / name, self.capture / name)
             (self.capture / "probe.log").write_text("ICM worker fixture")

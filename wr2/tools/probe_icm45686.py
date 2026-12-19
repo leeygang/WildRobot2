@@ -5,7 +5,9 @@ the board stationary; no motors, sensor fusion or robot mounting calibration.
 """
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import gc
 import json
 import os
 from pathlib import Path
@@ -152,6 +154,80 @@ def record(reading):
     )
 
 
+@contextmanager
+def trace_acquisition(sensor, clock, emit, enabled):
+    """Trace pauses >=10ms in the probe without changing sensor configuration.
+
+    Wall time includes scheduling and kernel waits; thread CPU time does not.
+    A slow register read alone cannot distinguish those two causes.
+    """
+    if not enabled:
+        yield sensor.sample
+        return
+    original_read = sensor.read
+    previous = None
+    collections = {}
+
+    def interval(kind, begin, end, **details):
+        wall = end[0] - begin[0]
+        if wall >= 0.01:
+            emit(
+                dict(
+                    event="timing",
+                    kind=kind,
+                    begin_s=begin[0],
+                    end_s=end[0],
+                    wall_s=wall,
+                    thread_cpu_s=end[1] - begin[1],
+                    **details,
+                )
+            )
+
+    def stamp():
+        return clock(), time.thread_time()
+
+    def read(register, count=1):
+        begin = stamp()
+        try:
+            return original_read(register, count)
+        finally:
+            interval("register_read", begin, stamp(), register=register, bytes=count)
+
+    def collection(phase, info):
+        generation = info["generation"]
+        if phase == "start":
+            collections[generation] = stamp()
+        elif generation in collections:
+            interval(
+                "gc",
+                collections.pop(generation),
+                stamp(),
+                generation=generation,
+                collected=info["collected"],
+                uncollectable=info["uncollectable"],
+            )
+
+    def sample():
+        nonlocal previous
+        begin = stamp()
+        if previous is not None:
+            interval("between_polls", previous, begin)
+        try:
+            return sensor.sample()
+        finally:
+            end = stamp()
+            interval("sample_call", begin, end)
+            previous = end
+
+    sensor.read = read
+    gc.callbacks.append(collection)
+    try:
+        yield sample
+    finally:
+        gc.callbacks.remove(collection)
+        sensor.read = original_read
+
+
 def probe(
     config,
     output,
@@ -160,6 +236,7 @@ def probe(
     factory=Icm45686,
     clock=time.monotonic,
     sleep=time.sleep,
+    diagnose_timing=False,
 ):
     validate_config(config)
     output = Path(output)
@@ -175,6 +252,7 @@ def probe(
         passed=False,
         driver_sha256=digest(Path(__file__).parents[1] / "sensing/icm45686.py"),
         timestamp_basis="Pi host monotonic receipt, not sensor acquisition latency",
+        diagnose_timing=diagnose_timing,
     )
     with (output / "samples.jsonl").open("x") as stream:
         for index in range(cycles):
@@ -208,13 +286,14 @@ def probe(
                 start = clock()
                 cycle.update(stage="stream", stream_tested=True, start_s=start)
                 emit(dict(event="capture_started", host_received_s=start))
-                while clock() - start < duration:
-                    reading = sensor.sample()
-                    if reading is not None:
-                        row = record(reading)
-                        rows.append(row)
-                        emit(dict(event="sample", **row))
-                    sleep(0.0005)
+                with trace_acquisition(sensor, clock, emit, diagnose_timing) as sample:
+                    while clock() - start < duration:
+                        reading = sample()
+                        if reading is not None:
+                            row = record(reading)
+                            rows.append(row)
+                            emit(dict(event="sample", **row))
+                        sleep(0.0005)
                 end = clock()
                 cycle["end_s"] = end
                 emit(dict(event="capture_finished", host_received_s=end))
@@ -327,6 +406,10 @@ def analyze(output, expected=None):
         raise LoopError(
             "ICM capture configuration/source differs from the deployed manifest"
         )
+    if expected and summary.get("diagnose_timing", False) != expected.get(
+        "diagnose_timing", False
+    ):
+        raise LoopError("ICM timing diagnostic differs from the deployed manifest")
     results = []
     for cycle in summary["cycles"]:
         rows = [e for e in events if e["cycle"] == cycle["cycle"]]
@@ -419,6 +502,16 @@ def analyze(output, expected=None):
                 metrics=measured,
             )
         )
+        if summary.get("diagnose_timing"):
+            results[-1]["timing_events"] = [
+                dict(
+                    e,
+                    capture_begin_s=e["begin_s"] - cycle["start_s"],
+                    capture_end_s=e["end_s"] - cycle["start_s"],
+                )
+                for e in rows
+                if e["event"] == "timing"
+            ]
     return dict(
         passed=bool(results)
         and len(results) == summary["requested_cycles"]
@@ -475,6 +568,8 @@ def remote_job(attempt):
         ]
         if config["int_pin"] is None:
             command.append("--no-int")
+        if value.get("diagnose_timing"):
+            command.append("--diagnose-timing")
         with (attempt / "probe.log").open("wb") as log:
             process = subprocess.Popen(
                 command, cwd=REPO_ROOT, stdout=log, stderr=log, start_new_session=True
@@ -637,6 +732,11 @@ def main(argv=None):
     )
     parser.add_argument("--duration", type=float, default=10.0)
     parser.add_argument("--cycles", type=int, default=3)
+    parser.add_argument(
+        "--diagnose-timing",
+        action="store_true",
+        help="Trace >=10ms SPI/poll/GC pauses and thread CPU time; keep all gates",
+    )
     parser.add_argument("--output", type=Path)
     parser.add_argument("--latest", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -670,7 +770,13 @@ def main(argv=None):
         if args.command == "local":
             if args.output is None:
                 raise LoopError("Local capture requires --output")
-            result = probe(config, args.output, args.duration, args.cycles)
+            result = probe(
+                config,
+                args.output,
+                args.duration,
+                args.cycles,
+                diagnose_timing=args.diagnose_timing,
+            )
             return 130 if result.get("interrupted") else 0 if result["passed"] else 1
         connection = dict(
             host=args.host, user=args.user, port=args.port, repository=args.remote_repo
@@ -678,6 +784,8 @@ def main(argv=None):
         Remote(**connection)
         sha = clean_sha(REPO_ROOT)
         value = dict(config=config, duration_s=args.duration, cycles=args.cycles)
+        if args.diagnose_timing:
+            value["diagnose_timing"] = True
         if args.dry_run:
             print(
                 json.dumps(
@@ -712,6 +820,7 @@ def main(argv=None):
                 driver_sha256=digest(worktree / "wr2/sensing/icm45686.py"),
                 duration_s=args.duration,
                 requested_cycles=args.cycles,
+                diagnose_timing=args.diagnose_timing,
             ),
         )
         write_json(output / "manifest.json", manifest)
