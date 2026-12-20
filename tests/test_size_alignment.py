@@ -52,6 +52,19 @@ def test_complete_configs_isolate_size_recipe_and_round_trip(tmp_path):
         assert config.ppo.num_evals == 16
 
 
+def test_icm_cad_continuation_only_rescales_support_force():
+    parent = load_training_config(CONFIGS / "ppo_walking_cad20261127.yaml")
+    current = load_training_config(CONFIGS / "ppo_walking_cad20261220.yaml")
+    assert current == replace(
+        parent, version=current.version, version_name=current.version_name,
+        output=current.output,
+        environment=replace(
+            parent.environment,
+            contact_force_threshold_n=current.environment.contact_force_threshold_n,
+        ),
+    )
+
+
 def test_learning_horizons_preserve_tb_time_constants():
     cfg = load_training_config(CONFIGS / "ppo_walking_size_aligned.yaml")
     s, dt = cfg.environment.normalization_scale, 0.02
@@ -82,7 +95,7 @@ def aligned_env():
         randomization=replace(cfg.environment.randomization, enabled=False),
         # Keep the historical clock oracle, but use the imported model's load scale.
         contact_force_threshold_n=load_training_config(
-            CONFIGS / "ppo_walking_cad20261127.yaml"
+            CONFIGS / "ppo_walking_cad20261220.yaml"
         ).environment.contact_force_threshold_n,
     )
     with patch("wr2.locomotion.walking_env.PaperWalkReference", reference):

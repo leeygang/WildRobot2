@@ -14,8 +14,8 @@ robot:
 # The value comes from the torso_imu site orientation in the canonical MJCF.
 imu:
     site: torso_imu
-    sensor_model: BNO085
-    sensor_to_torso_quat_wxyz: [0.5, -0.5, 0.5, -0.5]
+    sensor_model: ICM45686
+    sensor_to_torso_quat_wxyz: [1, 0, 0, 0]
     actor_orientation_feature: projected_gravity
     use_magnetometer_heading: false
 

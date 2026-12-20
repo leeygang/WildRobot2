@@ -30,15 +30,19 @@
     <!-- Link torso -->
     <body name="torso" pos="0 0 0.293094263" quat="1 0 0 0" childclass="WildRobot2">
       <freejoint name="torso_freejoint" />
-      <inertial pos="-0.0106564 0.000607603 0.0615894" mass="0.375793" fullinertia="0.00111517 0.000471741 0.000886062 8.84897e-06 1.93598e-05 -2.38668e-06" />
+      <inertial pos="-0.0119035 0.000620494 0.0611917" mass="0.370151" fullinertia="0.00111019 0.000480486 0.000898395 9.84024e-06 2.15952e-05 -2.51452e-06" />
       <!-- Part top -->
-      <geom type="mesh" class="visual" pos="-0.0348 0 0.04372" quat="0.707107 -0 -0.707107 0" mesh="top" material="top_material" />
+      <geom type="mesh" class="visual" pos="-0.0398 0 0.04372" quat="0.707107 -0 -0.707107 0" mesh="top" material="top_material" />
       <!-- Part buslinkerv3_0 -->
       <geom type="mesh" class="visual" pos="0.142 -0.03 0.02475" quat="0.707107 -0.707107 0 0" mesh="buslinkerv3_0" material="buslinkerv3_0_material" />
       <!-- Part buslinkerv3_0_2 -->
       <geom type="mesh" class="visual" pos="0.1415 0.0285 0.02475" quat="0.707107 -0.707107 0 0" mesh="buslinkerv3_0" material="buslinkerv3_0_material" />
+      <!-- Part part_5 -->
+      <geom type="mesh" class="visual" pos="0 -0 -0.0303" quat="1 0 0 0" mesh="part_5" material="part_5_material" />
+      <!-- Part icm45686 -->
+      <geom type="mesh" class="visual" pos="0.1382 0 0.07862" quat="0 0 0 -1" mesh="icm45686" material="icm45686_material" />
       <!-- Part spline -->
-      <geom type="mesh" class="visual" pos="-0.00515 0 0.07462" quat="0 -0 0 1" mesh="spline" material="spline_material" />
+      <geom type="mesh" class="visual" pos="0.00535 -0 0.07452" quat="1 0 -0 0" mesh="spline" material="spline_material" />
       <!-- Part torso_body -->
       <geom type="mesh" class="visual" pos="0 -0 -0.0303" quat="1 -0 -0 -0" mesh="torso_body" material="torso_body_material" />
       <!-- Part htd_45h_1circle -->
@@ -46,25 +50,21 @@
       <!-- Part buslinkerv3_0_3 -->
       <geom type="mesh" class="visual" pos="0.00025 -0.14337 0.07172" quat="0.707107 -0 0 -0.707107" mesh="buslinkerv3_0" material="buslinkerv3_0_material" />
       <!-- Part bottom -->
-      <geom type="mesh" class="visual" pos="-0.0348 0 0.04372" quat="0.707107 -0 -0.707107 0" mesh="bottom" material="bottom_material" />
-      <!-- Part bno085 -->
-      <geom type="mesh" class="visual" pos="0.023 0.09525 0.08962" quat="0.5 0.5 -0.5 -0.5" mesh="bno085" material="bno085_material" />
-      <!-- Part part_5 -->
-      <geom type="mesh" class="visual" pos="-0 0 -0.0303" quat="1 -0 0 0" mesh="part_5" material="part_5_material" />
+      <geom type="mesh" class="visual" pos="-0.0398 0 0.04372" quat="0.707107 -0 -0.707107 0" mesh="bottom" material="bottom_material" />
       <!-- Part htd_45h_1circle_2 -->
       <geom type="mesh" class="visual" pos="-0.0064113 -0.0314312 0.0236707" quat="0.499918 0.500082 -0.499918 0.500082" mesh="htd_45h_1circle" material="htd_45h_1circle_material" />
       <!-- Part waist_yaw_driven -->
       <geom type="mesh" class="visual" pos="0 -0 -0.0135" quat="1 -0 -0 0" mesh="waist_yaw_driven" material="waist_yaw_driven_material" />
       <!-- Part rp_assemble -->
-      <geom type="mesh" class="visual" pos="-0.03479 0 0.04372" quat="0.5 0.5 -0.5 0.5" mesh="rp_assemble" material="rp_assemble_material" />
+      <geom type="mesh" class="visual" pos="-0.03979 0 0.04372" quat="0.5 0.5 -0.5 0.5" mesh="rp_assemble" material="rp_assemble_material" />
       <!-- Part servo_case -->
-      <geom type="mesh" class="visual" pos="-0.00515 0 0.07462" quat="0 0 -0 1" mesh="servo_case" material="servo_case_material" />
+      <geom type="mesh" class="visual" pos="0.00535 -0 0.07452" quat="1 0 0 0" mesh="servo_case" material="servo_case_material" />
       <!-- Frame torso_imu -->
-      <site group="3" name="torso_imu" pos="0.023 0.000261261 0.08962" quat="0.5 -0.5 0.5 -0.5" />
+      <site group="3" name="torso_imu" pos="-0.0225473 -0 0.07962" quat="1 0 0 0" />
       <!-- Link hip_link -->
       <body name="hip_link" pos="0 -0 -0.0109" quat="1 -0 -0 0">
         <!-- Joint from torso to hip_link -->
-        <joint axis="0 0 1" name="waist_yaw_driven" type="hinge" range="-2.0943951023931953 2.0943951023931953" class="htd45hServo" />
+        <joint axis="0 0 1" name="waist_yaw_driven" type="hinge" range="-2.094395102393 2.094395102393" class="htd45hServo" />
         <inertial pos="-0.00619515 1.3876e-05 -0.029755" mass="0.107392" fullinertia="0.000105055 3.87501e-05 9.2609e-05 4.22e-09 -3.96591e-06 1.6946e-08" />
         <!-- Part bearing_axk0414 -->
         <geom type="mesh" class="visual" pos="0 0 -0.0099" quat="1 0 0 0" mesh="bearing_axk0414" material="bearing_axk0414_material" />
@@ -77,7 +77,7 @@
         <!-- Link right_servo_group -->
         <body name="right_hip_pitch_link" pos="-0 -0.06787 -0.037" quat="0 0 0.707107 -0.707107">
           <!-- Joint from hip_link to right_servo_group -->
-          <joint axis="0 0 1" name="right_hip_pitch" type="hinge" range="-0.6981317007977318 1.5707963267948966" class="htd45hServo" />
+          <joint axis="0 0 1" name="right_hip_pitch" type="hinge" range="-0.698131700798 1.570796326795" class="htd45hServo" />
           <inertial pos="0.0203662 0.00906463 -0.0255412" mass="0.150822" fullinertia="3.62612e-05 9.31948e-05 0.000102402 1.34767e-06 2.2069e-06 7.3645e-07" />
           <!-- Part hip_pitch_right__configuration_default -->
           <geom type="mesh" class="visual" pos="1.14239e-05 0.000218475 -0.0674898" quat="0.000292354 0.000292013 0.707519 -0.706694" mesh="hip_pitch_right__configuration_default" material="hip_pitch_right__configuration_default_material" />
@@ -90,14 +90,14 @@
           <!-- Link hip_roll_link__configuration_default -->
           <body name="right_hip_roll_link" pos="0.018473 0.0200541 -0.0263188" quat="0.707691 -0 0.706522 0.000824559">
             <!-- Joint from right_servo_group to hip_roll_link__configuration_default -->
-            <joint axis="0 0 1" name="right_hip_roll" type="hinge" range="-0.1745329251994223 1.0471975511966083" class="htd45hServo" />
+            <joint axis="0 0 1" name="right_hip_roll" type="hinge" range="-0.174532925199 1.047197551197" class="htd45hServo" />
             <inertial pos="-0 0.0127882 -0.0186744" mass="0.00728189" fullinertia="2.64363e-06 1.84094e-06 1.27544e-06 0 0 -5.0125e-08" />
             <!-- Part hip_roll_link__configuration_default -->
             <geom type="mesh" class="visual" pos="0.04118 -0.02018 -0.0188956" quat="0.5 0.5 0.5 -0.5" mesh="hip_roll_link__configuration_default" material="hip_roll_link__configuration_default_material" />
             <!-- Link right_up_leg -->
             <body name="right_upper_leg" pos="-0 0.027 -0.0188952" quat="0.707107 0.707107 0 0">
               <!-- Joint from hip_roll_link__configuration_default to right_up_leg -->
-              <joint axis="0 0 1" name="right_hip_yaw" type="hinge" range="-1.5707963267948912 1.5707963267949019" class="htd45hServo" />
+              <joint axis="0 0 1" name="right_hip_yaw" type="hinge" range="-1.570796326795 1.570796326795" class="htd45hServo" />
               <inertial pos="-0.000549875 0.0105906 -0.0445458" mass="0.150436" fullinertia="9.81577e-05 9.15996e-05 3.38774e-05 -1.09516e-06 -1.53074e-06 8.23481e-07" />
               <!-- Part knee_link_right__configuration_default -->
               <geom type="mesh" class="visual" pos="0.0410932 -0.00025228 0.0476137" quat="0.707107 0.000704463 0.000120096 -0.707106" mesh="knee_link_right__configuration_default" material="knee_link_right__configuration_default_material" />
@@ -108,14 +108,14 @@
               <!-- Link lower_leg_link_right__configuration_default -->
               <body name="right_lower_leg" pos="-0.0243839 0.000275221 -0.0648424" quat="6.81432e-07 -0.707107 0.000824559 -0.707106">
                 <!-- Joint from right_up_leg to lower_leg_link_right__configuration_default -->
-                <joint axis="0 0 1" name="right_knee_pitch" type="hinge" range="0.0 1.5707963267948966" class="htd45hServo" />
+                <joint axis="0 0 1" name="right_knee_pitch" type="hinge" range="0.0 1.570796326795" class="htd45hServo" />
                 <inertial pos="-0.0365671 0.00237838 0.0249965" mass="0.0228741" fullinertia="1.43572e-05 2.59585e-05 1.30322e-05 1.27207e-07 1.215e-07 1.4821e-08" />
                 <!-- Part lower_leg_link_right__configuration_default -->
                 <geom type="mesh" class="visual" pos="0.11245 0 0.06617" quat="0.5 0.5 0.5 0.5" mesh="lower_leg_link_right__configuration_default" material="lower_leg_link_right__configuration_default_material" />
                 <!-- Link right_servo_group_2 -->
                 <body name="right_ankle_pitch_link" pos="-0.07009 -0 -0" quat="0 -0.707107 0.707107 -0">
                   <!-- Joint from lower_leg_link_right__configuration_default to right_servo_group_2 -->
-                  <joint axis="0 0 1" name="right_ankle_pitch" type="hinge" range="-0.6981317007977318 1.5707963267948966" class="htd45hServo" />
+                  <joint axis="0 0 1" name="right_ankle_pitch" type="hinge" range="-0.698131700798 1.570796326795" class="htd45hServo" />
                   <inertial pos="0.0203662 0.00906463 -0.0255412" mass="0.150822" fullinertia="3.62612e-05 9.31948e-05 0.000102402 1.34767e-06 2.2069e-06 7.3645e-07" />
                   <!-- Part hip_pitch_right__configuration_default_2 -->
                   <geom type="mesh" class="visual" pos="1.14239e-05 0.000218475 -0.0674898" quat="0.000292354 0.000292013 0.707519 -0.706694" mesh="hip_pitch_right__configuration_default" material="hip_pitch_right__configuration_default_material" />
@@ -128,7 +128,7 @@
                   <!-- Link foot -->
                   <body name="right_foot" pos="0.018473 0.0200541 -0.0263188" quat="0.707691 0 0.706522 0.000824559">
                     <!-- Joint from right_servo_group_2 to foot -->
-                    <joint axis="0 0 1" name="right_ankle_roll" type="hinge" range="-0.6957988133518683 0.7004645882435953" class="htd45hServo" />
+                    <joint axis="0 0 1" name="right_ankle_roll" type="hinge" range="-0.695798813352 0.700464588244" class="htd45hServo" />
                     <inertial pos="7.9853e-05 0.0339044 -0.0312473" mass="0.083189" fullinertia="7.54204e-05 8.54405e-05 2.11252e-05 2.2655e-08 3.084e-09 2.22832e-06" />
                     <!-- Part hip_roll_link__0687653582a7ee193a39e159e3a12ff2 -->
                     <geom type="mesh" class="visual" pos="0.0411328 -0.020276 -0.0188956" quat="0.499416 0.500583 0.499416 -0.500583" mesh="hip_roll_link__0687653582a7ee193a39e159e3a12ff2" material="hip_roll_link__0687653582a7ee193a39e159e3a12ff2_material" />
@@ -145,7 +145,7 @@
         <!-- Link left_servo_group -->
         <body name="left_hip_pitch_link" pos="0 0.06787 -0.037" quat="0.707107 -0.707107 -0 -0">
           <!-- Joint from hip_link to left_servo_group -->
-          <joint axis="0 0 1" name="left_hip_pitch" type="hinge" range="-1.5707963267948966 0.6981317007977318" class="htd45hServo" />
+          <joint axis="0 0 1" name="left_hip_pitch" type="hinge" range="-1.570796326795 0.698131700798" class="htd45hServo" />
           <inertial pos="-0.0204321 0.00906466 -0.0255947" mass="0.150822" fullinertia="3.62732e-05 9.30474e-05 0.000102243 -1.34338e-06 -2.40242e-06 7.34854e-07" />
           <!-- Part htd_45h_1circle_10 -->
           <geom type="mesh" class="visual" pos="-0.0706325 0.0139087 -0.0859915" quat="0.000528621 -0.706814 0.000295842 -0.707399" mesh="htd_45h_1circle" material="htd_45h_1circle_material" />
@@ -158,14 +158,14 @@
           <!-- Link hip_roll_link__configuration_default_2 -->
           <body name="left_hip_roll_link" pos="-0.018513 0.020054 -0.0262545" quat="0.706522 -0 -0.70769 -0.000824559">
             <!-- Joint from left_servo_group to hip_roll_link__configuration_default_2 -->
-            <joint axis="0 0 1" name="left_hip_roll" type="hinge" range="-1.0471975511965976 0.17453292519943295" class="htd45hServo" />
+            <joint axis="0 0 1" name="left_hip_roll" type="hinge" range="-1.047197551197 0.174532925199" class="htd45hServo" />
             <inertial pos="0 0.0127882 -0.0186744" mass="0.00728189" fullinertia="2.64363e-06 1.84094e-06 1.27544e-06 -0 -0 -5.0125e-08" />
             <!-- Part hip_roll_link__configuration_default_2 -->
             <geom type="mesh" class="visual" pos="0.04118 -0.02018 -0.0188956" quat="0.5 0.5 0.5 -0.5" mesh="hip_roll_link__configuration_default" material="hip_roll_link__configuration_default_material" />
             <!-- Link left_up_leg -->
             <body name="left_upper_leg" pos="0 0.027 -0.0188952" quat="0.707107 0.707107 0 -0">
               <!-- Joint from hip_roll_link__configuration_default_2 to left_up_leg -->
-              <joint axis="0 0 1" name="left_hip_yaw" type="hinge" range="-1.5707963267948966 1.5707963267948966" class="htd45hServo" />
+              <joint axis="0 0 1" name="left_hip_yaw" type="hinge" range="-1.570796326795 1.570796326795" class="htd45hServo" />
               <inertial pos="0.000508768 0.0105906 -0.0445251" mass="0.150436" fullinertia="9.80315e-05 9.14818e-05 3.38859e-05 1.09445e-06 1.69842e-06 8.23841e-07" />
               <!-- Part knee_link_left__configuration_default -->
               <geom type="mesh" class="visual" pos="-0.0412668 -0.00025228 0.0475456" quat="0.707107 0.000704463 0.000120096 -0.707106" mesh="knee_link_left__configuration_default" material="knee_link_left__configuration_default_material" />
@@ -176,14 +176,14 @@
               <!-- Link lower_leg_link_left__configuration_default -->
               <body name="left_lower_leg" pos="0.0243962 0.000275332 -0.0648971" quat="6.81432e-07 0.707107 0.000824559 -0.707106">
                 <!-- Joint from left_up_leg to lower_leg_link_left__configuration_default -->
-                <joint axis="0 0 1" name="left_knee_pitch" type="hinge" range="-1.5707963267948948 1.7763568394002505e-15" class="htd45hServo" />
+                <joint axis="0 0 1" name="left_knee_pitch" type="hinge" range="-1.570796326795 0.0" class="htd45hServo" />
                 <inertial pos="0.0365671 0.00237838 0.0249965" mass="0.0228741" fullinertia="1.43572e-05 2.59585e-05 1.30322e-05 -1.27207e-07 -1.215e-07 1.4821e-08" />
                 <!-- Part lower_leg_link_left__configuration_default -->
                 <geom type="mesh" class="visual" pos="-0.11245 -0 0.06617" quat="0.5 -0.5 -0.5 0.5" mesh="lower_leg_link_left__configuration_default" material="lower_leg_link_left__configuration_default_material" />
                 <!-- Link left_servo_group_2 -->
-                <body name="left_ankle_pitch_link" pos="0.07009 0 -0" quat="0 0.707107 0.707107 0">
+                <body name="left_ankle_pitch_link" pos="0.07009 -0 0" quat="0 -0.707107 -0.707107 -0">
                   <!-- Joint from lower_leg_link_left__configuration_default to left_servo_group_2 -->
-                  <joint axis="0 0 1" name="left_ankle_pitch" type="hinge" range="-1.5707963267948744 0.698131700797754" class="htd45hServo" />
+                  <joint axis="0 0 1" name="left_ankle_pitch" type="hinge" range="-1.570796326795 0.698131700798" class="htd45hServo" />
                   <inertial pos="-0.0204321 0.00906466 -0.0255947" mass="0.150822" fullinertia="3.62732e-05 9.30474e-05 0.000102243 -1.34338e-06 -2.40242e-06 7.34854e-07" />
                   <!-- Part htd_45h_1circle_14 -->
                   <geom type="mesh" class="visual" pos="-0.0706325 0.0139087 -0.0859915" quat="0.000528621 -0.706814 0.000295842 -0.707399" mesh="htd_45h_1circle" material="htd_45h_1circle_material" />
@@ -196,7 +196,7 @@
                   <!-- Link foot_2 -->
                   <body name="left_foot" pos="-0.018513 0.020054 -0.0262545" quat="0.706522 -0 -0.70769 -0.000824559">
                     <!-- Joint from left_servo_group_2 to foot_2 -->
-                    <joint axis="0 0 1" name="left_ankle_roll" type="hinge" range="-0.6981317007977318 0.6981317007977318" class="htd45hServo" />
+                    <joint axis="0 0 1" name="left_ankle_roll" type="hinge" range="-0.698131700798 0.698131700798" class="htd45hServo" />
                     <inertial pos="7.57686e-07 0.0339045 -0.0312473" mass="0.083189" fullinertia="7.54204e-05 8.54406e-05 2.11252e-05 -7.21e-10 -2.114e-09 2.22832e-06" />
                     <!-- Part hip_roll_link__0687653582a7ee193a39e159e3a12ff2_2 -->
                     <geom type="mesh" class="visual" pos="0.04118 -0.02018 -0.0188956" quat="0.5 0.5 0.5 -0.5" mesh="hip_roll_link__0687653582a7ee193a39e159e3a12ff2" material="hip_roll_link__0687653582a7ee193a39e159e3a12ff2_material" />
@@ -213,7 +213,7 @@
         <!-- Link waist_yaw_drive -->
         <body name="waist_yaw_drive" pos="-0.0198036 -4.74705e-05 -0.0126" quat="0.000120096 0.707106 -0.707107 -0.000704463">
           <!-- Joint from hip_link to waist_yaw_drive -->
-          <joint axis="0 0 1" name="waist_yaw_drive" type="hinge" range="-2.0943951023931953 2.0943951023931953" class="htd45hServo" />
+          <joint axis="0 0 1" name="waist_yaw_drive" type="hinge" range="-2.094395102393 2.094395102393" class="htd45hServo" />
           <inertial pos="0 -0 -0.00678506" mass="0.00587819" fullinertia="3.05721e-07 3.05721e-07 4.00613e-07 -0 0 -0" />
           <!-- Part waist_yaw_drive -->
           <geom type="mesh" class="visual" pos="0 0 -0.0067" quat="0 -0.707107 0.707107 0" mesh="waist_yaw_drive" material="waist_yaw_drive_material" />
@@ -222,14 +222,14 @@
       <!-- Link shoulder_pitch_right_link -->
       <body name="right_shoulder_pitch_link" pos="-0.000196429 -0.0836 0.0833575" quat="0.499502 -0.500498 -0.499915 -0.500085">
         <!-- Joint from torso to shoulder_pitch_right_link -->
-        <joint axis="0 0 1" name="right_shoulder_pitch" type="hinge" range="-3.6651914291880923 0.5235987755982988" class="htd45hServo" />
+        <joint axis="0 0 1" name="right_shoulder_pitch" type="hinge" range="-3.665191429188 0.523598775598" class="htd45hServo" />
         <inertial pos="-9e-12 0.00275688 -0.0133739" mass="0.0117294" fullinertia="7.60288e-06 2.04842e-06 6.64186e-06 0 0 3.50939e-07" />
         <!-- Part shoulder_pitch_right_link -->
         <geom type="mesh" class="visual" pos="-0.11361 -0 0.084" quat="0.5 0.5 0.5 0.5" mesh="shoulder_pitch_right_link" material="shoulder_pitch_right_link_material" />
         <!-- Link right_up_arm -->
         <body name="right_upper_arm" pos="0 0.02709 -0.028" quat="0.5 -0.5 0.5 0.5">
           <!-- Joint from shoulder_pitch_right_link to right_up_arm -->
-          <joint axis="0 0 1" name="right_shoulder_roll" type="hinge" range="-3.141592653589793 0.0" class="htd45hServo" />
+          <joint axis="0 0 1" name="right_shoulder_roll" type="hinge" range="-3.14159265359 0.0" class="htd45hServo" />
           <inertial pos="3.74906e-05 0.0240484 -0.0241764" mass="0.0927082" fullinertia="7.99233e-05 2.26951e-05 7.60806e-05 -5.146e-07 1.4745e-08 3.92447e-06" />
           <!-- Part part_9 -->
           <geom type="mesh" class="visual" pos="-0.112025 0.113445 -0.0266503" quat="0.499502 0.500085 -0.500498 0.499915" mesh="part_9" material="part_9_material" />
@@ -240,7 +240,7 @@
           <!-- Link right_forearm -->
           <body name="right_forearm" pos="0.0269645 0.0910146 -0.0265616" quat="0.707399 0.000412109 0.706814 0.00041245">
             <!-- Joint from right_up_arm to right_forearm -->
-            <joint axis="0 0 1" name="right_elbow_pitch" type="hinge" range="-1.5707963267948966 2.0943951023931953" class="htd45hServo" />
+            <joint axis="0 0 1" name="right_elbow_pitch" type="hinge" range="-1.570796326795 2.094395102393" class="htd45hServo" />
             <inertial pos="-5.13589e-05 0.00935505 -0.0229853" mass="0.065" fullinertia="1.66445e-05 1.00748e-05 1.09569e-05 1.689e-09 -3.6e-09 5.79762e-07" />
             <!-- Part htd_45h_1circle_17 -->
             <geom type="mesh" class="visual" pos="-0.0596436 0.0062757 -0.0522108" quat="1 0.00074741 -0.00041321 3.08837e-07" mesh="htd_45h_1circle" material="htd_45h_1circle_material" />
@@ -252,14 +252,14 @@
       <!-- Link shoulder_pitch_left_link -->
       <body name="left_shoulder_pitch_link" pos="-0.000196429 0.0836 0.0832625" quat="0.500498 0.499502 0.500085 -0.499915">
         <!-- Joint from torso to shoulder_pitch_left_link -->
-        <joint axis="0 0 1" name="left_shoulder_pitch" type="hinge" range="-0.5235987755982988 3.6651914291880923" class="htd45hServo" />
+        <joint axis="0 0 1" name="left_shoulder_pitch" type="hinge" range="-0.523598775598 3.665191429188" class="htd45hServo" />
         <inertial pos="9e-12 0.00275688 -0.0133739" mass="0.0117294" fullinertia="7.60288e-06 2.04842e-06 6.64186e-06 -0 -0 3.50939e-07" />
         <!-- Part shoulder_pitch_left_link -->
         <geom type="mesh" class="visual" pos="0.11361 -0 0.084" quat="0.5 -0.5 -0.5 0.5" mesh="shoulder_pitch_left_link" material="shoulder_pitch_left_link_material" />
         <!-- Link left_up_arm -->
         <body name="left_upper_arm" pos="0 0.02709 -0.028" quat="0.5 -0.5 -0.5 -0.5">
           <!-- Joint from shoulder_pitch_left_link to left_up_arm -->
-          <joint axis="0 0 1" name="left_shoulder_roll" type="hinge" range="0.0 3.141592653589793" class="htd45hServo" />
+          <joint axis="0 0 1" name="left_shoulder_roll" type="hinge" range="0.0 3.14159265359" class="htd45hServo" />
           <inertial pos="-0.000124561 0.0240484 -0.0241765" mass="0.0927082" fullinertia="7.99234e-05 2.26946e-05 7.60801e-05 4.68737e-07 -2.145e-08 3.92529e-06" />
           <!-- Part htd_45h_1circle_18 -->
           <geom type="mesh" class="visual" pos="-0.0596436 0.0062757 -0.0522108" quat="1 0.00074741 -0.00041321 3.08837e-07" mesh="htd_45h_1circle" material="htd_45h_1circle_material" />
@@ -270,7 +270,7 @@
           <!-- Link left_forearm -->
           <body name="left_forearm" pos="-0.0270155 0.0910146 -0.0266062" quat="0.706814 0.00041245 -0.707399 -0.000412109">
             <!-- Joint from left_up_arm to left_forearm -->
-            <joint axis="0 0 1" name="left_elbow_pitch" type="hinge" range="-2.0943951023931855 1.5707963267949063" class="htd45hServo" />
+            <joint axis="0 0 1" name="left_elbow_pitch" type="hinge" range="-2.094395102393 1.570796326795" class="htd45hServo" />
             <inertial pos="-5.13589e-05 0.00935505 -0.0229853" mass="0.065" fullinertia="1.66445e-05 1.00748e-05 1.09569e-05 1.689e-09 -3.6e-09 5.79762e-07" />
             <!-- Part htd_45h_1circle_19 -->
             <geom type="mesh" class="visual" pos="-0.0596436 0.0062757 -0.0522108" quat="1 0.00074741 -0.00041321 3.08837e-07" mesh="htd_45h_1circle" material="htd_45h_1circle_material" />
@@ -280,33 +280,33 @@
         </body>
       </body>
       <!-- Link head_link -->
-      <body name="neck_yaw_link" pos="-0 0 0.10447" quat="0 -0 -1 0">
+      <body name="neck_yaw_link" pos="0.0002 -0 0.10437" quat="0 0.707107 -0.707107 -0">
         <!-- Joint from torso to head_link -->
-        <joint axis="0 0 1" name="neck_yaw" type="hinge" range="-2.0943951023931935 2.094395102393197" class="htd45hServo" />
-        <inertial pos="-0 -0.00144755 -0.00905899" mass="0.00508675" fullinertia="2.07903e-06 4.39781e-07 1.76901e-06 -0 -0 -8.4123e-08" />
+        <joint axis="0 0 1" name="neck_yaw" type="hinge" range="-2.094395102393 2.094395102393" class="htd45hServo" />
+        <inertial pos="0.00144755 0 -0.00905899" mass="0.00508675" fullinertia="4.39781e-07 2.07903e-06 1.76901e-06 0 8.4123e-08 0" />
         <!-- Part part_13 -->
-        <geom type="mesh" class="visual" pos="-0 0 0.13632" quat="0 0 1 -0" mesh="part_13" material="part_13_material" />
+        <geom type="mesh" class="visual" pos="-0 -0 0.13632" quat="0 -0.707107 0.707107 -0" mesh="part_13" material="part_13_material" />
         <!-- Part double_horn -->
-        <geom type="mesh" class="visual" pos="0 -0 -0.0018" quat="0.5 -0.5 0.5 -0.5" mesh="double_horn" material="double_horn_material" />
+        <geom type="mesh" class="visual" pos="-0 0 -0.0018" quat="0.707107 -0.707107 -0 0" mesh="double_horn" material="double_horn_material" />
         <!-- Part single_horn__configuration_default -->
-        <geom type="mesh" class="visual" pos="0 0.0189 -0.0233" quat="0.5 -0.5 0.5 0.5" mesh="single_horn__configuration_default" material="single_horn__configuration_default_material" />
+        <geom type="mesh" class="visual" pos="-0.0189 -0 -0.0233" quat="0 0.707107 0 -0.707107" mesh="single_horn__configuration_default" material="single_horn__configuration_default_material" />
         <!-- Link head -->
-        <body name="head" pos="0 0.0187 -0.0233" quat="0.707107 -0.707107 0 -0">
+        <body name="head" pos="-0.0187 -0 -0.0233" quat="0.5 -0.5 -0.5 0.5">
           <!-- Joint from head_link to head -->
-          <joint axis="0 0 1" name="head_pitch" type="hinge" range="-0.7853981633974483 1.0471975511965976" class="htd45hServo" />
+          <joint axis="0 0 1" name="head_pitch" type="hinge" range="-0.785398163397 1.047197551197" class="htd45hServo" />
           <inertial pos="-0.00292275 0.0196963 -0.0199747" mass="0.013467" fullinertia="5.49257e-06 3.83396e-06 3.21759e-06 1.41073e-07 -5.1968e-08 -5.7851e-08" />
           <!-- Part spline_2 -->
           <geom type="mesh" class="visual" pos="0.00515 0 -0.02985" quat="1 0 0 0" mesh="spline" material="spline_material" />
           <!-- Part camera -->
           <geom type="mesh" class="visual" pos="-0.0046 0.0321 -0.00185" quat="0.5 0.5 -0.5 -0.5" mesh="camera" material="camera_material" />
           <!-- Part part_15 -->
-          <geom type="mesh" class="visual" pos="-0.0002 -0.161243 -0.01985" quat="0 -0 0.707107 0.707107" mesh="part_15" material="part_15_material" />
+          <geom type="mesh" class="visual" pos="-0.0002 -0.161243 -0.01985" quat="0 0 -0.707107 -0.707107" mesh="part_15" material="part_15_material" />
           <!-- Part camera_2 -->
           <geom type="mesh" class="visual" pos="-0.0046 0.0321 -0.03785" quat="0.5 0.5 -0.5 -0.5" mesh="camera" material="camera_material" />
           <!-- Part part_16 -->
-          <geom type="mesh" class="visual" pos="-0.0002 -0.161243 -0.01985" quat="0 0 0.707107 0.707107" mesh="part_16" material="part_16_material" />
+          <geom type="mesh" class="visual" pos="-0.0002 -0.161243 -0.01985" quat="0 -0 -0.707107 -0.707107" mesh="part_16" material="part_16_material" />
           <!-- Part part_14 -->
-          <geom type="mesh" class="visual" pos="-0.0002 -0.15962 -0.01985" quat="0 -0 0.707107 0.707107" mesh="part_14" material="part_14_material" />
+          <geom type="mesh" class="visual" pos="-0.0002 -0.15962 -0.01985" quat="0 0 -0.707107 -0.707107" mesh="part_14" material="part_14_material" />
           <!-- Part servo_case_2 -->
           <geom type="mesh" class="visual" pos="0.00515 0 -0.03085" quat="1 0 -0 0" mesh="servo_case" material="servo_case_material" />
         </body>
@@ -314,52 +314,52 @@
     </body>
   </worldbody>
   <asset>
-    <mesh file="lower_leg_link_right__configuration_default.stl" />
-    <mesh file="part_14.stl" />
-    <mesh file="left_claw.stl" />
-    <mesh file="bottom.stl" />
-    <mesh file="single_horn__configuration_default.stl" />
-    <mesh file="right_claw.stl" />
-    <mesh file="hip_roll_link__configuration_default.stl" />
-    <mesh file="rp_assemble.stl" />
-    <mesh file="knee_link_right__configuration_default.stl" />
-    <mesh file="shoulder_pitch_left_link.stl" />
-    <mesh file="servo_case.stl" />
-    <mesh file="lower_leg_link_left__configuration_default.stl" />
-    <mesh file="shoulder_pitch_right_link.stl" />
-    <mesh file="torso_body.stl" />
-    <mesh file="part_15.stl" />
-    <mesh file="part_9.stl" />
+    <mesh file="top.stl" />
+    <mesh file="buslinkerv3_0.stl" />
     <mesh file="part_5.stl" />
-    <mesh file="bno085.stl" />
+    <mesh file="icm45686.stl" />
+    <mesh file="spline.stl" />
+    <mesh file="torso_body.stl" />
+    <mesh file="htd_45h_1circle.stl" />
+    <mesh file="bottom.stl" />
+    <mesh file="waist_yaw_driven.stl" />
+    <mesh file="rp_assemble.stl" />
+    <mesh file="servo_case.stl" />
     <mesh file="bearing_axk0414.stl" />
+    <mesh file="waist__configuration_default.stl" />
+    <mesh file="hip_pitch_right__configuration_default.stl" />
+    <mesh file="hip_roll_right__configuration_default.stl" />
+    <mesh file="hip_roll_link__configuration_default.stl" />
+    <mesh file="knee_link_right__configuration_default.stl" />
+    <mesh file="lower_leg_link_right__configuration_default.stl" />
+    <mesh file="hip_roll_link__0687653582a7ee193a39e159e3a12ff2.stl" />
     <mesh file="foot__configuration_default.stl" />
     <mesh file="hip_pitch_left__configuration_default.stl" />
-    <mesh file="waist_yaw_driven.stl" />
-    <mesh file="double_horn.stl" />
-    <mesh file="knee_link_left__configuration_default.stl" />
-    <mesh file="buslinkerv3_0.stl" />
-    <mesh file="camera.stl" />
-    <mesh file="htd_45h_1circle.stl" />
-    <mesh file="top.stl" />
-    <mesh file="part_16.stl" />
-    <mesh file="spline.stl" />
-    <mesh file="part_10.stl" />
     <mesh file="hip_roll_left__configuration_default.stl" />
-    <mesh file="part_13.stl" />
-    <mesh file="hip_pitch_right__configuration_default.stl" />
-    <mesh file="waist__configuration_default.stl" />
-    <mesh file="hip_roll_link__0687653582a7ee193a39e159e3a12ff2.stl" />
-    <mesh file="hip_roll_right__configuration_default.stl" />
+    <mesh file="knee_link_left__configuration_default.stl" />
+    <mesh file="lower_leg_link_left__configuration_default.stl" />
     <mesh file="waist_yaw_drive.stl" />
+    <mesh file="shoulder_pitch_right_link.stl" />
+    <mesh file="part_9.stl" />
+    <mesh file="part_10.stl" />
+    <mesh file="right_claw.stl" />
+    <mesh file="shoulder_pitch_left_link.stl" />
+    <mesh file="left_claw.stl" />
+    <mesh file="part_13.stl" />
+    <mesh file="double_horn.stl" />
+    <mesh file="single_horn__configuration_default.stl" />
+    <mesh file="camera.stl" />
+    <mesh file="part_15.stl" />
+    <mesh file="part_16.stl" />
+    <mesh file="part_14.stl" />
     <material name="top_material" rgba="0.972549 0.529412 0.00392157 1" />
     <material name="buslinkerv3_0_material" rgba="0.301961 0.301961 0.301961 1" />
+    <material name="part_5_material" rgba="0.972549 0.529412 0.00392157 1" />
+    <material name="icm45686_material" rgba="0.301961 0.301961 0.301961 1" />
     <material name="spline_material" rgba="0.917647 0.917647 0.917647 1" />
     <material name="torso_body_material" rgba="0.768627 0.886275 0.952941 1" />
     <material name="htd_45h_1circle_material" rgba="0.615686 0.811765 0.929412 1" />
     <material name="bottom_material" rgba="0.972549 0.529412 0.00392157 1" />
-    <material name="bno085_material" rgba="0.513725 0.415686 0.733333 1" />
-    <material name="part_5_material" rgba="0.972549 0.529412 0.00392157 1" />
     <material name="waist_yaw_driven_material" rgba="0.615686 0.811765 0.929412 1" />
     <material name="rp_assemble_material" rgba="0.513725 0.737255 0.407843 1" />
     <material name="servo_case_material" rgba="0 0 1 1" />
@@ -415,7 +415,7 @@
     <motor name="head_pitch" joint="head_pitch" ctrllimited="true" ctrlrange="-4 4" forcelimited="true" forcerange="-4 4" />
   </actuator>
   <equality>
-    <joint joint1="waist_yaw_driven" joint2="waist_yaw_drive" polycoef="0 1.0 0 0 0" />
+    <joint joint1="waist_yaw_driven" joint2="waist_yaw_drive" polycoef="0 1.0 0 0 0" solref="0.004 1" solimp="0.99 0.999 0.001" />
   </equality>
   <keyframe>
     <key name="home" qpos="0 0 0.293094263 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" ctrl="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" />

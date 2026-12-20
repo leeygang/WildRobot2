@@ -31,7 +31,14 @@ agree to numerical precision. The scale is the square root of the height
 ratio to the frozen ToddlerBot Paper reference (297.811 mm). Keep the saved
 0.830603 scale for this comparison to preserve the policy's command, velocity
 and time conventions. The difference is 0.12%. Keep the 20 ms tick, 0.60 s
-gait, 0.588814 N support threshold and existing rewards and noise.
+gait and existing rewards and noise.
+
+The [v0.40.0 configuration](../../wr2/locomotion/configs/ppo_walking_cad20261220.yaml)
+changes only the foot support threshold among the training parameters.
+The old 0.588814 N failed the body-weight normalization test after import.
+ToddlerBot Paper sums each foot's vertical contact forces and compares the
+sum with 1 N (`mjx_env.py` and `mjx_config.py` at `a4f693d7`). Scaling by
+the new mass ratio gives 1 N × 1.97170012 / 3.358176486 = **0.587134 N**.
 
 WR2 [training](../../wr2/locomotion/walking_env.py) uses the torso quaternion
 and local angular velocity in `_kinematic_observation` and `_paper_observation`.
@@ -44,9 +51,10 @@ receives 67 × 15 values and outputs 12 leg residuals.
 
 ## Paired simulation check
 
-Both descriptions passed the same forward evaluation on CPU with unchanged
-weights. Each row uses 12 randomized no-push episodes per command, seed
-22102, 831 ticks and a 1.5 ToddlerBot-second warmup. Progress projects root
+The pre-import CPU comparison used the saved v0.39.0 configuration and
+unchanged weights for both descriptions. Each row uses 12 randomized no-push
+episodes per command, seed 22102, 831 ticks and a 1.5 ToddlerBot-second warmup.
+Progress projects root
 displacement onto the initial heading and divides by elapsed time. Speeds
 below are physical WR2 m/s. Heading is the mean absolute error over time.
 
@@ -63,40 +71,35 @@ or physical sensor errors. Both new standing checks and all 227 XY/turn
 reference geometry checks passed. Simulated site-to-torso conversion recovered
 gyro within 1.1e−7 rad/s per axis across 100 random poses and rates per mount.
 
-The +40M checkpoint passed the 20-step MJX smoke test without conversion.
+With the committed v0.40.0 configuration, the +40M checkpoint passed the
+227-command geometry check and 20-step MJX smoke test without conversion.
 A separate 64-transition CPU PPO test using only the standing reference row
 restored the parent parameters exactly, changed the actor, kept parameters
 and metrics finite, and reloaded the saved checkpoint exactly. These checks
-verify the training path. The 200M continuation remains a proposal.
+verify the training path. The full 200M GPU run is a separate step.
 Local audit artifacts are under `results/imu_cad_20261220/`.
 
 ## Reproduce and continue
 
-The audit built the new description in isolation. To adopt the export in a
-training checkout, set these two fields under `imu` in
-`wr2/descriptions/wr2/robot.yml`, keeping the existing site and other fields.
-
-```yaml
-    sensor_model: ICM45686
-    sensor_to_torso_quat_wxyz: [1, 0, 0, 0]
-```
-
-From the repository root with the updated raw export and the complete
-parent checkpoint directory available, run the following on the training host.
+The generated descriptions, meshes and nominal ICM mount are committed.
+The parent Orbax directory lives under Git-ignored `results/`. Use the
+original GPU checkout or copy the complete directory to the same relative
+path. From the updated repository root on the GPU machine, verify the
+checkpoint, description and JAX backend before starting.
 
 ```bash
-uv sync --locked --python 3.10 --extra training
-uv run --no-sync python -m wr2.tools.post_process
-uv run --no-sync python -c 'import jax; print(jax.devices())'
-shasum -a 256 wr2/descriptions/wr2/onshape_export/wr2.xml wr2/descriptions/wr2/wr2_mjx.xml
-cfg=wr2/locomotion/configs/ppo_walking_cad20261127.yaml
+cfg=wr2/locomotion/configs/ppo_walking_cad20261220.yaml
 parent=results/wr2_walking/wr2_cad20261127_contact3_continue_seed3/checkpoints/000040003584
+ls "$parent/_METADATA" &&
+echo 'a5d0ce39f9a0a175b84b4aef680ccd6ef94e275767fa54535b7e5320a47830ec  wr2/descriptions/wr2/wr2_mjx.xml' | sha256sum -c - &&
+uv sync --locked --python 3.10 --extra training &&
+uv run --no-sync python -c 'import jax; print(jax.devices("gpu"))' &&
 uv run --no-sync python -m wr2.locomotion.train \
   --config "$cfg" --restore-checkpoint "$parent" --smoke
 ```
 
-Check for an available GPU and a successful restore with 1005 actor inputs,
-1521 critic inputs and 12 actions before starting the full run. The YAML
+After a successful restore with 1005 actor inputs, 1521 critic inputs and
+12 actions, start the full run in the same shell. The YAML
 selects the recipe. The installed MJX description selects the dynamics.
 For this export the raw XML SHA-256 starts with `9bc291c8250d` and the
 generated MJX SHA-256 starts with `a5d0ce39f9a0`.

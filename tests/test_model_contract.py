@@ -48,6 +48,15 @@ class ModelContractTest(unittest.TestCase):
             },
         )
 
+    def test_torso_imu_pose_matches_cad_in_both_descriptions(self):
+        site = "worldbody/body[@name='torso']/site[@name='torso_imu']"
+        raw = ET.parse(ROBOT_DIR / "onshape_export/wr2.xml").find(site)
+        for name in ("wr2.xml", "wr2_mjx.xml"):
+            with self.subTest(name=name):
+                generated = ET.parse(ROBOT_DIR / name).find(site)
+                for field in ("pos", "quat"):
+                    self.assertEqual(generated.attrib[field], raw.attrib[field])
+
     def test_waist_transmission(self):
         equality = self.root.find(
             "equality/joint[@joint1='waist_yaw_driven'][@joint2='waist_yaw_drive']"

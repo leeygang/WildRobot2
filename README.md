@@ -89,6 +89,9 @@ front / side / top / perspective. TB uses the local frozen Paper checkout;
 `--tb-root` selects its location. See the
 [commands, reference sources and overlay guide](docs/design/zmp_reference_viewer.md).
 
+For the updated ICM-45686 assembly, use the
+[GPU walking continuation from +40M](docs/design/wr2_imu_cad_retraining_20261220.md#reproduce-and-continue).
+
 On Linux, the training extra installs CUDA 12 JAX. Confirm that JAX sees the
 GPU before starting a long run:
 

@@ -9,6 +9,11 @@ the existing WildRobot spidev/RPi.GPIO implementation.
 
 ## Export on the training/development machine
 
+The November example below requires its matching November robot description.
+For the [ICM-45686 continuation](wr2_imu_cad_retraining_20261220.md#deployment),
+use the new run directory, its evaluated checkpoint and a new bundle path
+throughout these instructions.
+
 ```bash
 uv sync --extra training --extra export --extra dev
 uv run --no-sync python -m wr2.tools.export_policy \

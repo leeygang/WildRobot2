@@ -34,8 +34,8 @@ validation. Add `--mass-report` to print every MuJoCo body mass.
 
 Disconnected exports, missing joint/actuator names and missing referenced
 meshes are rejected before copying assets. See the
-[latest CAD import and retraining plan](../../../docs/design/wr2_model_retrain_20261127.md)
-for the current export audit and the fresh 200M walking run preparation.
+[ICM-45686 CAD import and retraining guide](../../../docs/design/wr2_imu_cad_retraining_20261220.md)
+for the export audit and the 200M walking continuation from +40M.
 
 The `home` pose uses zero radians for all articulated joints and derives root
 height from the CAD foot boxes (currently Z=0.293094263 m). The `walk_home`
@@ -60,12 +60,12 @@ Install the training extra and JIT-compile reset plus 20 policy steps:
 
 ```bash
 uv run --extra training python -m wr2.locomotion.train \
-    --config wr2/locomotion/configs/ppo_walking_cad20261127.yaml --smoke
+    --config wr2/locomotion/configs/ppo_walking_cad20261220.yaml --smoke
 ```
 
 The environment uses `scene_mjx.xml`, the `walk_home` keyframe, all 21 actuator
 coordinates in observations and twelve leg actions. The updated-model recipe
-is `wr2/locomotion/configs/ppo_walking_cad20261127.yaml`. See
+is `wr2/locomotion/configs/ppo_walking_cad20261220.yaml`. See
 `docs/design/training_interface.md` for the observation contract and training
 gates.
 
