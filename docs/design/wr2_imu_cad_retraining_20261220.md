@@ -1,5 +1,8 @@
 # Walking policy after the ICM-45686 CAD update
 
+The [completed 200M continuation review](wr2_imu_continuation_result_20261221.md)
+recommends the restored `initial_params` for general walking.
+
 **Keep the +40M forward walking policy as the baseline.** The mount change
 alone requires no policy input changes. To adapt to the revised dynamics and
 produce a run tied to this robot description, continue PPO from +40M and
