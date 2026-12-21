@@ -1,3 +1,5 @@
+import hashlib
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -223,7 +225,7 @@ def test_failed_holdout_repeats_only_validation_poses(monkeypatch):
 
     result = tool.collect_poses(None, np.zeros(3), state, lambda: None, confirm)
     assert len(prompts) == 4
-    assert all(f"Next check pose {i}" in prompts[i] for i in range(1, 4))
+    assert all(f"Pose {9 + i} (check {i} of 3)" in prompts[i] for i in range(1, 4))
     assert result["accel_fit_means_m_s2"] == poses[:9].tolist()
     assert max(result["accel_validation_errors_g"]) < 1e-8
 
@@ -477,6 +479,93 @@ def test_mounted_level_composes_once_and_preserves_relative_yaw():
             hardware_imu_mount(config, [1, 0, 0, 0])
 
 
+@pytest.mark.parametrize("problem", ["missing", "empty", "stale", "invalid"])
+def test_strict_resume_never_starts_over_or_overwrites_progress(tmp_path, problem):
+    path = tmp_path / "motors.yml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "spi": dict(DEFAULT_SPI),
+                "imu": {"sensor": "icm45686"},
+            }
+        )
+    )
+    original = path.read_bytes()
+    progress = tmp_path / ".motors.yml.icm45686-progress.json"
+    saved = dict(
+        config_sha256=hashlib.sha256(original).hexdigest(),
+        fit=[],
+        checks=[],
+        directions={},
+    )
+    if problem == "stale":
+        saved["config_sha256"] = "old"
+    if problem == "invalid":
+        del saved["directions"]
+    if problem != "missing":
+        progress.write_text(json.dumps(saved))
+    with pytest.raises(
+        ValueError, match="No pending|No pose|config changed|Invalid calibration"
+    ):
+        tool.calibrate(
+            path,
+            "wizard",
+            resume=True,
+            factory=lambda _: pytest.fail("Opened SPI without saved poses"),
+        )
+    assert path.read_bytes() == original
+    if problem == "missing":
+        assert not progress.exists()
+    else:
+        assert json.loads(progress.read_text()) == saved
+
+
+@pytest.mark.parametrize("operation", ["accel", "wizard"])
+def test_explicit_resume_from_six_poses_prompts_for_seventh_before_sampling(
+    tmp_path, operation
+):
+    path = tmp_path / "motors.yml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "spi": dict(DEFAULT_SPI),
+                "imu": {
+                    "sensor": "icm45686",
+                    "calibration": {"gyro_bias_rad_s": [0, 0, 0]},
+                },
+            }
+        )
+    )
+    original = path.read_bytes()
+    progress = tmp_path / ".motors.yml.icm45686-progress.json"
+    saved = dict(
+        config_sha256=hashlib.sha256(original).hexdigest(),
+        fit=hand_poses()[:6].tolist(),
+        checks=[],
+        directions={},
+    )
+    progress.write_text(json.dumps(saved))
+    prompts = []
+
+    def pause(message):
+        prompts.append(message)
+        return "q"
+
+    sensor = SimpleNamespace(
+        open=lambda: None,
+        close=lambda: None,
+        sample=lambda: pytest.fail("Captured before confirmation"),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        tool.calibrate(
+            path, operation, resume=True, factory=lambda _: sensor, input_fn=pause
+        )
+    assert len(prompts) == 1 and "Next fit pose 7." in prompts[0]
+    assert path.read_bytes() == original and json.loads(progress.read_text()) == saved
+
+
 def test_wizard_retries_motion_and_duplicates_resumes_and_only_installs_after_verification(
     tmp_path, monkeypatch, capsys
 ):
@@ -550,16 +639,20 @@ def test_wizard_retries_motion_and_duplicates_resumes_and_only_installs_after_ve
 
     monkeypatch.setattr(tool, "verify", verify)
 
-    def run():
+    def run(resume=False):
         return tool.calibrate(
-            path, "wizard", factory=lambda _: sensor, input_fn=lambda _: ""
+            path,
+            "wizard",
+            factory=lambda _: sensor,
+            input_fn=lambda _: "",
+            resume=resume,
         )
 
     with pytest.raises(KeyboardInterrupt):
         run()
     assert sensor.closed and path.read_bytes() == original
     assert not run() and path.read_bytes() == original
-    assert run() and not captures
+    assert run(resume=True) and not captures
     saved = tool.load_config(path)
     new = saved["imu"]["calibration"]
     np.testing.assert_allclose(new["accel_bias_m_s2"], bias, atol=1e-8)

@@ -76,7 +76,9 @@ def test_remote_wizard_uses_pi_config_pins_git_and_reuses_worktree(
         output = Path(tokens[tokens.index("--output") + 1])
         starts.append(output)
         if len(starts) == 1:
+            assert "--resume" not in tokens
             return SimpleNamespace(returncode=130)
+        assert "--resume" in tokens and "--restart" not in tokens
         output.mkdir(parents=True)
         (output / "summary.json").write_text(json.dumps({"passed": True}))
         (output / "samples.json").write_text("[]")
@@ -87,9 +89,10 @@ def test_remote_wizard_uses_pi_config_pins_git_and_reuses_worktree(
     assert launcher.run_wizard("wrdev.local", dry_run=True) == 0
     assert not starts and not (repo / "results").exists()
     assert launcher.run_wizard("wrdev.local") == 130
-    assert launcher.run_wizard("wrdev.local") == 0
+    assert launcher.run_wizard("wrdev.local", resume=True) == 0
     assert len(starts) == 2 and starts[0] != starts[1]
     result = repo / starts[1].relative_to(pi)
+    assert json.loads((result / "manifest.json").read_text())["resume"] is True
     assert json.loads((result / "summary.json").read_text())["passed"]
     assert (result / "samples.json").exists()
     assert launcher.git(repo, "rev-parse", "HEAD") == sha

@@ -32,7 +32,9 @@ SOURCES = (
 )
 
 
-def run_wizard(host, *, restart=False, dry_run=False):
+def run_wizard(host, *, restart=False, resume=False, dry_run=False):
+    if restart and resume:
+        raise ValueError("Choose either --resume or --restart")
     remote = Remote(host=host)
     sha = git(ROOT, "rev-parse", "HEAD")
     if git(ROOT, "status", "--porcelain", "--", *SOURCES):
@@ -52,6 +54,7 @@ def run_wizard(host, *, restart=False, dry_run=False):
         source=str(source),
         output=str(output),
         restart=restart,
+        resume=resume,
     )
     if dry_run:
         print(json.dumps(manifest, indent=2))
@@ -81,6 +84,8 @@ def run_wizard(host, *, restart=False, dry_run=False):
     ]
     if restart:
         args.append("--restart")
+    if resume:
+        args.append("--resume")
     # Inherit the terminal for the physical level and directed-motion prompts.
     command = "cd " + shlex.quote(str(source)) + " && exec " + shlex.join(args)
     status = subprocess.run(

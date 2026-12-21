@@ -229,11 +229,14 @@ def collect_poses(sensor, bias, state, checkpoint, input_fn):
         label = "fit" if hint else "check"
         if not hint:
             hint = diagonal_hint(fit + checks)
+        saved = fit + checks
+        step = f"Next fit pose {len(fit) + 1}"
+        if group is checks:
+            step = f"Pose {len(saved) + 1} (check {len(checks) + 1} of {CHECK_POSES})"
         target = (
-            f"\nNext {label} pose {len(group) + 1}. {hint}\n"
+            f"\n{step}. {hint}\n"
             "Support WR2 in this pose. Hold still for about 4 seconds after Enter."
         )
-        saved = fit + checks
         while True:
             if prompt(input_fn, target):
                 print("Press Enter with no text to capture, or q to pause.")
@@ -326,6 +329,7 @@ def calibrate(
     *,
     output=None,
     restart=False,
+    resume=False,
 ):
     """Stage wizard measurements beside the Pi config. Only passing candidates are installed."""
     from wr2.agents.bno085_test_loop import write_json
@@ -349,15 +353,43 @@ def calibrate(
         checks=[],
         directions={},
     )
-    if operation in ("wizard", "accel") and progress.exists() and not restart:
+    if resume and (restart or operation not in ("wizard", "accel")):
+        raise ValueError("Use --resume with wizard or accel, without --restart")
+    if resume and not progress.is_file():
+        raise ValueError(
+            f"No pending calibration at {progress}. Check the configuration path. "
+            "To start a new run, omit --resume."
+        )
+    if resume or (
+        operation in ("wizard", "accel") and not restart and progress.exists()
+    ):
         saved = json.loads(progress.read_text())
-        if saved["config_sha256"] != state["config_sha256"]:
+        if (
+            not isinstance(saved, dict)
+            or saved.get("config_sha256") != state["config_sha256"]
+        ):
             raise ValueError(
                 "Hardware config changed since the last capture. Inspect it and use --restart to start fresh."
             )
+        if (
+            not isinstance(saved.get("fit"), list)
+            or not isinstance(saved.get("checks"), list)
+            or len(saved["checks"]) > CHECK_POSES
+            or not isinstance(saved.get("directions"), dict)
+        ):
+            raise ValueError(
+                f"Invalid calibration progress at {progress}. Saved data left intact."
+            )
+        if resume and not saved["fit"]:
+            raise ValueError(
+                "No pose has been accepted yet. Omit --resume to begin at pose 1."
+            )
         state = saved
         print(
-            f"Resuming {len(state['fit'])} fit and {len(state['checks'])} check poses."
+            f"Resuming {len(state['fit'])} fit and {len(state['checks'])} check poses. "
+            f"Leveling {'saved' if 'level' in state else 'pending'}. "
+            f"{len(state['directions'])} of {len(MOTIONS)} directions verified.",
+            flush=True,
         )
 
     def checkpoint():
@@ -449,7 +481,9 @@ def calibrate(
         )
         report = verify(path, 60.0, output, candidate=config)
         if not report["passed"]:
-            print("Verification failed. Progress retained. Run wizard again to retry.")
+            print(
+                "Verification failed. Progress retained. Run wizard again with --resume to retry."
+            )
             return False
     if path.read_bytes() != original:
         raise RuntimeError(
@@ -669,7 +703,13 @@ def main():
     parser.add_argument(
         "--host", help="Launch the interactive wizard from the Mac on wrdev.local"
     )
-    parser.add_argument(
+    progress = parser.add_mutually_exclusive_group()
+    progress.add_argument(
+        "--resume",
+        action="store_true",
+        help="Require saved progress and continue at the next unfinished step",
+    )
+    progress.add_argument(
         "--restart",
         action="store_true",
         help="Start a fresh pose set instead of resuming progress",
@@ -690,8 +730,8 @@ def main():
         )
     if args.dry_run and not args.host:
         parser.error("--dry-run requires wizard --host. Use plan for local inspection")
-    if args.restart and args.operation not in ("wizard", "accel"):
-        parser.error("--restart requires wizard or accel")
+    if (args.resume or args.restart) and args.operation not in ("wizard", "accel"):
+        parser.error("--resume and --restart require wizard or accel")
     if args.operation != "verify" and args.duration != 60.0:
         parser.error(
             "--duration is for standalone verify. The wizard always verifies for 60s"
@@ -708,7 +748,12 @@ def main():
             from wr2.tools.icm45686_remote import run_wizard
 
             raise SystemExit(
-                run_wizard(args.host, restart=args.restart, dry_run=args.dry_run)
+                run_wizard(
+                    args.host,
+                    resume=args.resume,
+                    restart=args.restart,
+                    dry_run=args.dry_run,
+                )
             )
         if args.operation == "plan":
             print(json.dumps(plan(args.config), indent=2))
@@ -719,12 +764,21 @@ def main():
                 raise SystemExit(1)
         elif args.operation in ("wizard", "accel"):
             if not calibrate(
-                args.config, args.operation, output=args.output, restart=args.restart
+                args.config,
+                args.operation,
+                output=args.output,
+                restart=args.restart,
+                resume=args.resume,
             ):
                 raise SystemExit(1)
         else:
             calibrate(args.config, args.operation)
     except (KeyboardInterrupt, EOFError):
+        if args.operation in ("wizard", "accel"):
+            parser.exit(
+                130,
+                "Calibration paused. To continue from accepted poses, rerun with --resume.\n",
+            )
         parser.exit(130, "ICM-45686 calibration interrupted\n")
     except (ValueError, RuntimeError, OSError, LoopError) as error:
         parser.exit(1, f"ICM-45686: {error}\n")

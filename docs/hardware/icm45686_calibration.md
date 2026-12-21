@@ -125,10 +125,21 @@ with the physical configuration before qualifying motor timing or walking.
 
 ## Pause, resume and results
 
-Press Ctrl-C while collecting or enter `q` at a prompt. Run the same Mac
-command again to resume. Accepted means, leveling and direction checks are
-saved in `.motors.yml.icm45686-progress.json` beside the Pi config. A failed
-verification keeps this progress and leaves the installed file unchanged.
+Press Ctrl-C while collecting or enter `q` at a prompt. To continue from
+the last accepted measurement, run this on the Mac from the repository root.
+
+```bash
+uv run --extra dev python -m wr2.tools.calibrate_icm45686 wizard --host wrdev.local --resume
+```
+
+The Pi reads `.motors.yml.icm45686-progress.json` beside its installed config
+even when a new Git revision is deployed. With `--resume`, a missing checkpoint,
+an empty pose list or a changed config stops the wizard before opening SPI.
+Without either flag the wizard resumes available progress or starts a new run.
+Six accepted poses lead to fit pose 7. After nine fit poses the next prompt
+is **Pose 10 (check 1 of 3)**. A failed verification keeps the accepted
+poses, leveling and direction checks and leaves the installed file unchanged.
+Successful installation clears the pending checkpoint.
 Enter `L` at the resume prompt to redo leveling and direction checks.
 Use `--restart` to discard the pending run, for example after moving the IMU
 or changing hardware. A changed configuration prevents reuse of stale progress.
