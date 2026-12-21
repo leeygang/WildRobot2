@@ -117,6 +117,24 @@ The raw-probe timing investigation is complete for this setup. Continue with
 gyro bias, six-position accelerometer calibration, physical robot axes, the
 production fused-orientation worker and full read-only runtime qualification.
 
+### Mounted-torso confirmation
+
+`icm45686_20261221_060646_2213d1`, revision `e5951b4`, passes three 60s cycles
+after the ICM is mounted in the torso. Independent raw analysis and
+artifact/source hashes confirm:
+
+| Cycle | Samples | Host rate | Maximum gap |
+|---|---:|---:|---:|
+| 1 | 12110 | 201.832Hz | 5.999ms |
+| 2 | 12109 | 201.821Hz | **7.157ms** |
+| 3 | 12109 | 201.819Hz | 6.066ms |
+
+All 36,328 reports are preserved and identity/configuration, IRQ, idle/resume
+and cleanup gates pass. Mounted raw timing is confirmed. The stationary gyro
+mean magnitude is ~0.0051rad/s; gravity magnitude is 1.01562–1.01579g. Do not
+infer mounting angles or accelerometer calibration from this single pose.
+Continue with [dedicated calibration](icm45686_calibration.md).
+
 ## Diagnostic retest
 
 Use the existing [SPI wiring](icm45686_board_test.md#wiring-for-the-supplied-module-labels),

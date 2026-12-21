@@ -1,8 +1,10 @@
 # Prepare ICM-45686 calibration on the mounted torso
 
-The raw SPI probe has passed six 60s cycles at ~201.824Hz. The sensor is now
-mounted in the torso and its XYZ arrows are visible. Rerun the raw probe in
-that mounted condition, then perform the following measurements. Preparing the
+The mounted raw SPI test `icm45686_20261221_060646_2213d1`, revision `e5951b4`,
+passes three 60s cycles at 201.819–201.832Hz, preserving 36,328 reports with a
+maximum gap of 7.157ms. Artifact/source hashes and independent decoding match.
+The sensor is mounted in the torso and its XYZ arrows are visible. Perform the
+following measurements next. Preparing the
 plan does not open SPI/GPIO, reset the sensor, access motors or change config.
 
 ```bash
@@ -10,7 +12,7 @@ plan does not open SPI/GPIO, reset the sensor, access motors or change config.
 uv run --directory .worktrees/icm45686-timing --extra dev \
   python -m wr2.tools.calibrate_icm45686 plan
 
-# Mounted raw test, when the supported torso is still.
+# Mounted raw test (already passed; retain this command for later setup changes).
 uv run --directory .worktrees/icm45686-timing --extra dev \
   python -m wr2.tools.probe_icm45686 run \
   --host wrdev.local --duration 60 --cycles 3
@@ -19,6 +21,12 @@ uv run --directory .worktrees/icm45686-timing --extra dev \
 The current configuration has no gyro bias, accelerometer bias/scale or measured
 axis map. Passing the raw probe does not populate them. Bench means are useful
 for comparison, but are not installed as calibration values.
+
+The mounted capture's stationary gyro mean has magnitude ~0.0051rad/s and
+gravity magnitude is 1.01562–1.01579g. These are uncalibrated measurements at
+24.875–26.125°C. One pose cannot separate accelerometer bias/scale from tilt;
+measure the full six-pose set. Use a dedicated gyro capture in the installed
+operating condition instead of copying earlier bench offsets.
 
 ## What to measure
 
