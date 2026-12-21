@@ -196,7 +196,7 @@ def test_imprecise_gravity_poses_fit_bias_scale_and_check_unseen_data():
 
 def test_insufficient_coverage_and_duplicate_checks_cannot_pass():
     poses = hand_poses()
-    assert "head downward" in tool.coverage_hint(poses[:5])
+    assert "shoulders are well below" in tool.coverage_hint(poses[:5])
     with pytest.raises(ValueError, match="coverage"):
         tool.fit_accelerometer(poses[:5], poses[9:])
     with pytest.raises(ValueError, match="Duplicate"):
@@ -218,6 +218,43 @@ def test_failed_holdout_repeats_only_validation_poses(monkeypatch):
     result = tool.collect_poses(None, np.zeros(3), state, lambda: None, lambda _: "")
     assert result["accel_fit_means_m_s2"] == poses[:9].tolist()
     assert max(result["accel_validation_errors_g"]) < 1e-8
+
+
+def test_upright_to_back_guidance_stays_visible_while_moving(monkeypatch, capsys):
+    upright = np.array([0, 0, GRAVITY])
+    on_back = np.array([0, GRAVITY, 0])
+    state = dict(fit=[upright.tolist()], checks=[])
+    # Reproduce small movements interleaved with stops near the saved pose.
+    windows = iter(
+        [(upright, rate) for rate in (0, 0.1, 0, 0.03, 0) * 4]
+        + [(on_back, 0), (on_back, 0)]
+    )
+
+    def capture(sensor, seconds):
+        try:
+            accel, rate = next(windows)
+        except StopIteration:
+            raise KeyboardInterrupt
+        return np.tile([0, *accel, 0, 0, rate, 25], (int(200 * seconds), 1))
+
+    monkeypatch.setattr(tool, "capture", capture)
+    with pytest.raises(KeyboardInterrupt):
+        tool.collect_poses(
+            None,
+            np.zeros(3),
+            state,
+            lambda: None,
+            lambda _: pytest.fail("Unnecessary prompt"),
+        )
+    output = capsys.readouterr().out
+    assert output.count("matches saved fit pose 1 (upright)") == 1
+    assert output.count("Waiting for the torso to settle") == 1
+    assert (
+        "Next fit pose 2. Lay WR2 on its back with its chest facing the ceiling."
+        in output
+    )
+    assert "Accepted fit pose 2 (back)" in output and "chest down" in output
+    np.testing.assert_allclose(state["fit"], [upright, on_back])
 
 
 def test_calibration_migration_preserves_motors_and_requires_measurements(tmp_path):
@@ -518,7 +555,7 @@ def test_wizard_retries_motion_and_duplicates_resumes_and_only_installs_after_ve
     assert not list(tmp_path.glob("*.icm45686-progress.json"))
     messages = capsys.readouterr().out
     assert (
-        "Already covered" in messages
+        "matches saved fit pose 1 (left side)" in messages
         and "expected +Z" in messages
         and "Resuming" in messages
     )

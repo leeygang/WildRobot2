@@ -16,12 +16,17 @@ AXIS_MAP = ["+Y", "-X", "+Z"]
 FIT_POSES = 9
 CHECK_POSES = 3
 POSE_HINTS = (
-    ("upright", 2, 1),
-    ("on the back", 1, 1),
-    ("on the front", 1, -1),
-    ("on the left side", 0, 1),
-    ("on the right side", 0, -1),
-    ("head downward or a supported downward diagonal", 2, -1),
+    ("upright", 2, 1, "Stand WR2 upright with its head above its waist."),
+    ("back", 1, 1, "Lay WR2 on its back with its chest facing the ceiling."),
+    ("front", 1, -1, "Support WR2 chest down, keeping weight off the camera."),
+    ("left side", 0, 1, "Rest WR2 on its left side with its right shoulder up."),
+    ("right side", 0, -1, "Rest WR2 on its right side with its left shoulder up."),
+    (
+        "head below waist",
+        2,
+        -1,
+        "Prop the waist up so the shoulders are well below it. Keep weight off the head.",
+    ),
 )
 
 
@@ -47,16 +52,29 @@ def directions(means):
     return values / norms[:, None]
 
 
-def duplicate(mean, previous):
-    return bool(
-        np.any(directions(previous) @ directions([mean])[0] > np.cos(np.deg2rad(20)))
+def duplicate_index(mean, previous):
+    """Identify the closest saved tilt within the existing 20-degree limit."""
+    scores = directions(previous) @ directions([mean])[0]
+    if scores.size and scores.max() > np.cos(np.deg2rad(20)):
+        return int(scores.argmax())
+    return None
+
+
+def pose_label(mean):
+    """Describe a measured pose using the two most upward sensor directions."""
+    up = directions([mean])[0]
+    scores = sorted(
+        ((sign * up[axis], label) for label, axis, sign, _ in POSE_HINTS), reverse=True
     )
+    if scores[0][0] >= np.cos(np.deg2rad(25)):
+        return scores[0][1]
+    return f"between {scores[0][1]} and {scores[1][1]}"
 
 
 def coverage_hint(means):
     """Use broad directional coverage and a well-conditioned six-parameter fit."""
     unit = directions(means)
-    for hint, axis, sign in POSE_HINTS:
+    for _, axis, sign, hint in POSE_HINTS:
         if not np.any(sign * unit[:, axis] >= 0.55):
             return hint
     if len(unit) < FIT_POSES or np.linalg.cond(np.column_stack((unit, unit**2))) > 20:
@@ -68,19 +86,23 @@ def diagonal_hint(means):
     """Suggest the least-covered combination of two supported torso faces."""
     unit = directions(means)
     choices = []
-    for i, (a, axis, sign) in enumerate(POSE_HINTS[:-1]):
-        for b, other, direction in POSE_HINTS[i + 1 : -1]:
+    for i, (a, axis, sign, _) in enumerate(POSE_HINTS[:-1]):
+        for b, other, direction, _ in POSE_HINTS[i + 1 : -1]:
             if axis == other:
                 continue
             score = np.max(
                 (unit[:, axis] * sign + unit[:, other] * direction) / np.sqrt(2)
             )
-            choices.append((score, f"midway between {a} and {b}"))
+            if axis == 2:
+                hint = f"From upright, tip WR2 halfway onto its {b} and prop it there."
+            else:
+                hint = f"Start on WR2's {a}, then roll halfway onto its {b} and prop it there."
+            choices.append((score, hint))
     score, hint = min(choices)
     return (
         hint
         if score < np.cos(np.deg2rad(25))
-        else "a different diagonal, tilting toward a corner"
+        else "From upright, lean WR2 both forward and sideways. Prop it at that tilt."
     )
 
 
@@ -88,12 +110,12 @@ def fit_accelerometer(means, checks):
     """Fit offsets and positive diagonal sensitivities to stationary norms in g."""
     hint = coverage_hint(means)
     if hint:
-        raise ValueError(f"Insufficient coverage. Try {hint}")
+        raise ValueError(f"Insufficient coverage. {hint}")
     if len(checks) < CHECK_POSES:
         raise ValueError("Need three independent validation poses")
     poses = [*means, *checks]
     for i, pose in enumerate(poses):
-        if duplicate(pose, poses[:i]):
+        if duplicate_index(pose, poses[:i]) is not None:
             raise ValueError("Duplicate calibration or validation orientation")
     samples = np.asarray(means) / GRAVITY
     bias, scale = np.zeros(3), np.ones(3)

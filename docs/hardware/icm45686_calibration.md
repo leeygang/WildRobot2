@@ -33,6 +33,17 @@ Hold each still for about four seconds. The tool checks for stillness for 0.5 s
 and captures a further 3 s at 200 Hz. Movement and near-duplicate positions
 are ignored. You never need to estimate an exact angle.
 
+**After upright, lay WR2 on its back with its chest facing the ceiling.**
+Keep the head and waist roughly level with each other. Leave the torso resting
+there until the wizard says **Accepted**. Then move directly to the next pose.
+There is no need to press Enter again or return upright between captures.
+
+“Already covered” in older versions means the current tilt matches a saved
+pose. The wizard now names the closest saved pose and suggests a new position.
+Turning the robot in place leaves gravity pointing the same way. Tip or roll
+the whole torso instead. For a diagonal, start with WR2 on its back, roll it
+partway onto one side and use a support to keep it there.
+
 | Torso position | Sensor direction roughly up |
 |---|---|
 | Upright | +Z |
