@@ -215,26 +215,45 @@ def test_failed_holdout_repeats_only_validation_poses(monkeypatch):
         return np.tile([0, *next(samples), 0, 0, 0, 25], (int(seconds * 200), 1))
 
     monkeypatch.setattr(tool, "capture", capture)
-    result = tool.collect_poses(None, np.zeros(3), state, lambda: None, lambda _: "")
+    prompts = []
+
+    def confirm(message):
+        prompts.append(message)
+        return ""
+
+    result = tool.collect_poses(None, np.zeros(3), state, lambda: None, confirm)
+    assert len(prompts) == 4
+    assert all(f"Next check pose {i}" in prompts[i] for i in range(1, 4))
     assert result["accel_fit_means_m_s2"] == poses[:9].tolist()
     assert max(result["accel_validation_errors_g"]) < 1e-8
 
 
-def test_upright_to_back_guidance_stays_visible_while_moving(monkeypatch, capsys):
+def test_pose_and_retries_wait_for_confirmation_before_sampling(monkeypatch, capsys):
     upright = np.array([0, 0, GRAVITY])
     on_back = np.array([0, GRAVITY, 0])
     state = dict(fit=[upright.tolist()], checks=[])
-    # Reproduce small movements interleaved with stops near the saved pose.
+    # Resume after upright. Try a duplicate, move during the next capture,
+    # then accept the back pose and quit at the following instruction.
     windows = iter(
-        [(upright, rate) for rate in (0, 0.1, 0, 0.03, 0) * 4]
-        + [(on_back, 0), (on_back, 0)]
+        [(upright, 0), (on_back, 0), (on_back, 0.1), (on_back, 0), (on_back, 0)]
     )
+    reads = []
+    replies = iter([("wait", 0), ("", 0), ("", 1), ("", 3), ("q", 5)])
+
+    def confirm(message):
+        reply, expected_count = next(replies)
+        assert len(reads) == expected_count
+        if reply == "q":
+            assert "Next fit pose 3" in message and "chest down" in message
+        else:
+            assert (
+                "Next fit pose 2" in message and "chest facing the ceiling" in message
+            )
+        return reply
 
     def capture(sensor, seconds):
-        try:
-            accel, rate = next(windows)
-        except StopIteration:
-            raise KeyboardInterrupt
+        reads.append(seconds)
+        accel, rate = next(windows)
         return np.tile([0, *accel, 0, 0, rate, 25], (int(200 * seconds), 1))
 
     monkeypatch.setattr(tool, "capture", capture)
@@ -244,16 +263,13 @@ def test_upright_to_back_guidance_stays_visible_while_moving(monkeypatch, capsys
             np.zeros(3),
             state,
             lambda: None,
-            lambda _: pytest.fail("Unnecessary prompt"),
+            confirm,
         )
     output = capsys.readouterr().out
     assert output.count("matches saved fit pose 1 (upright)") == 1
-    assert output.count("Waiting for the torso to settle") == 1
-    assert (
-        "Next fit pose 2. Lay WR2 on its back with its chest facing the ceiling."
-        in output
-    )
-    assert "Accepted fit pose 2 (back)" in output and "chest down" in output
+    assert output.count("Pose not saved") == 1
+    assert "Accepted fit pose 2 (back)" in output
+    assert reads == [0.5, 0.5, 3, 0.5, 3]
     np.testing.assert_allclose(state["fit"], [upright, on_back])
 
 

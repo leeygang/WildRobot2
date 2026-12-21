@@ -199,7 +199,7 @@ def measure_gyro(sensor, sleep):
 
 
 def collect_poses(sensor, bias, state, checkpoint, input_fn):
-    """Ignore transitions, then retain one stationary mean per distinct pose."""
+    """Wait for the operator to position WR2 before each capture attempt."""
     fit, checks = state["fit"], state["checks"]
     while True:
         if len(checks) == CHECK_POSES:
@@ -229,36 +229,27 @@ def collect_poses(sensor, bias, state, checkpoint, input_fn):
         label = "fit" if hint else "check"
         if not hint:
             hint = diagonal_hint(fit + checks)
-        target = f"Next {label} pose {len(group) + 1}. {hint}"
-        print(
-            f"\n{target}\nKeep it still for about 4 seconds. Capture starts automatically.",
-            flush=True,
+        target = (
+            f"\nNext {label} pose {len(group) + 1}. {hint}\n"
+            "Support WR2 in this pose. Hold still for about 4 seconds after Enter."
         )
         saved = fit + checks
-        explained = set()
-        moving = False
         while True:
+            if prompt(input_fn, target):
+                print("Press Enter with no text to capture, or q to pause.")
+                continue
             try:
                 preview, _ = stationary(capture(sensor, 0.5), bias)
-            except ValueError:
-                # Motion between positions is expected. Keep the instruction visible.
-                if not moving:
-                    print("Waiting for the torso to settle. " + hint, flush=True)
-                    moving = True
-                continue
-            match = duplicate_index(preview, saved)
-            if match is not None:
-                if match not in explained:
+                match = duplicate_index(preview, saved)
+                if match is not None:
                     kind = "fit" if match < len(fit) else "check"
                     number = match + 1 if kind == "fit" else match - len(fit) + 1
                     print(
                         f"This tilt matches saved {kind} pose {number} ({pose_label(saved[match])}). "
-                        f"\n{target}",
+                        "Tip or roll the torso farther before retrying.",
                         flush=True,
                     )
-                    explained.add(match)
-                continue
-            try:
+                    continue
                 print("Stable. Capturing for 3s...", flush=True)
                 mean, _ = stationary(capture(sensor, 3), bias)
                 if (
@@ -267,10 +258,9 @@ def collect_poses(sensor, bias, state, checkpoint, input_fn):
                 ):
                     raise ValueError("Pose changed during capture")
                 break
-            except ValueError:
+            except ValueError as error:
                 print(
-                    "Torso moved during capture. Keep it still for 4 seconds to retry automatically. "
-                    + hint,
+                    f"Pose not saved. {error}. Let WR2 settle before retrying.",
                     flush=True,
                 )
         group.append(mean.tolist())
@@ -307,7 +297,7 @@ def check_directions(sensor, config, input_fn, measured, checkpoint):
         while name not in measured:
             prompt(
                 input_fn,
-                f"Return upright and keep still. Prepare to {instruction} once after START.",
+                f"Next motion. {instruction}. Return upright first. After Enter, stay still for 1s and wait for START to move.",
             )
             try:
                 _, bias = stationary(capture(sensor, 1), cal.gyro_bias)
@@ -400,11 +390,11 @@ def calibrate(
             if values.get("gyro_bias_rad_s") is None:
                 raise ValueError("Measure gyro bias first or use wizard")
             if len(state["checks"]) < CHECK_POSES:
-                prompt(
-                    input_fn,
+                print(
                     f"[1/4] Accelerometer. Collect at least {FIT_POSES} fit and {CHECK_POSES} check poses.\n"
-                    "After each Accepted message, tip or roll the entire torso. Turning in place gives the same tilt.\n"
-                    "Once started, each new tilt is captured automatically. Follow the suggestions or use any new supported tilt.",
+                    "Read each instruction, position the torso, then press Enter. "
+                    "You can use any new tilt. Turning in place gives the same tilt.",
+                    flush=True,
                 )
             fitted = collect_poses(
                 sensor, IcmCalibration.load(imu).gyro_bias, state, checkpoint, input_fn

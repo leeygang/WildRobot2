@@ -93,10 +93,15 @@ def diagonal_hint(means):
             score = np.max(
                 (unit[:, axis] * sign + unit[:, other] * direction) / np.sqrt(2)
             )
-            if axis == 2:
-                hint = f"From upright, tip WR2 halfway onto its {b} and prop it there."
+            if axis == 2 and b == "back":
+                hint = "Lay WR2 on its back. Prop both shoulders up together, halfway to sitting upright."
+            elif axis == 2 and b == "front":
+                hint = "From upright, lean WR2 halfway forward. Support its chest and keep the camera clear."
+            elif axis == 2:
+                hint = f"Keep the waist low. Lean WR2 halfway onto its {b} and support the torso."
             else:
-                hint = f"Start on WR2's {a}, then roll halfway onto its {b} and prop it there."
+                raised = "right" if b == "left side" else "left"
+                hint = f"Start on WR2's {a}. Lift its {raised} side and prop it halfway onto its {b}."
             choices.append((score, hint))
     score, hint = min(choices)
     return (

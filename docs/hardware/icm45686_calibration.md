@@ -27,16 +27,17 @@ The local `plan` operation reads only the local YAML. On the Pi you can use
 
 ## 1. Rest the torso in different poses
 
-Press Enter once to start automatic capture. Move to a different orientation
-when you see **Accepted**. You can follow the suggested poses or choose your own.
-Hold each still for about four seconds. The tool checks for stillness for 0.5 s
-and captures a further 3 s at 200 Hz. Movement and near-duplicate positions
-are ignored. You never need to estimate an exact angle.
+**Read the next instruction, position WR2, then press Enter for that pose.**
+Take as long as you need to move and support the torso. The wizard waits
+for confirmation before every pose and retry. After Enter, keep it still for
+about four seconds. The tool checks for stillness for 0.5 s and captures a
+further 3 s at 200 Hz. Wait for **Accepted** before moving again. A duplicate
+or movement prompts you to retry the same step. Type `q` to pause.
 
 **After upright, lay WR2 on its back with its chest facing the ceiling.**
 Keep the head and waist roughly level with each other. Leave the torso resting
 there until the wizard says **Accepted**. Then move directly to the next pose.
-There is no need to press Enter again or return upright between captures.
+You can go directly from one supported tilt to the next.
 
 “Already covered” in older versions means the current tilt matches a saved
 pose. The wizard now names the closest saved pose and suggests a new position.
@@ -56,8 +57,17 @@ partway onto one side and use a support to keep it there.
 For downward coverage, tilt past horizontal so the head is lower than the
 waist. A supported downward diagonal can work. Avoid placing weight on the
 head, camera or cables. For extra poses, prop the torso between two sides,
-such as halfway between its back and left side. Changing heading alone
-leaves gravity in the same direction.
+such as halfway between its back and left side.
+
+### Diagonal poses after the first six
+
+Use the pictures as examples. The wizard suggests a tilt according to your
+saved poses, so the order can vary. For A, start with WR2 on its back and
+raise both shoulders together. For E, raise the right side only, leaving
+the left shoulder lower. Pause on the support without measuring an angle.
+Press Enter for each new tilt, including the three check poses.
+
+![Six example torso tilts with green supports and chest direction marked in orange](wr2_diagonal_poses.png)
 
 The wizard fits three sensor biases and three scale factors from **at least
 nine** distinct stationary means. It uses only the magnitude of the corrected
