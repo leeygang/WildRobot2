@@ -51,6 +51,10 @@ robot axes or dynamic accuracy. No bench calibration is silently installed.
 
 ## Run calibration from the Mac
 
+Read the [mounted-torso calibration preparation](icm45686_calibration.md)
+first. It explains which parameters can be measured, all six poses, the printed
+sensor axes, independent validation, and a hardware-free `plan` command.
+
 Use the [verified SPI wiring](icm45686_board_test.md#wiring-for-the-supplied-module-labels).
 Stop other users of SPI0/CE0. Support the robot; the calibration tool opens
 only the sensor. Pull the committed code on the Pi, install the runtime extra,

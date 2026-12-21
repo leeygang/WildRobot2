@@ -14,11 +14,12 @@ import time
 import numpy as np
 import yaml
 
-from wr2.sensing.icm45686 import DEFAULT_SPI, GRAVITY, Icm45686
+from wr2.sensing.icm45686 import DEFAULT_SPI, GRAVITY, ODR_HZ, Icm45686
 from wr2.sensing.icm45686_imu import (
     MAX_SAMPLE_GAP_S,
     IcmCalibration,
     make_imu_worker,
+    sensor_kind,
     validate_imu_config,
 )
 from wr2.sensing.imu import hardware_imu_mount
@@ -30,30 +31,40 @@ POSES = ("+X", "-X", "+Y", "-Y", "+Z", "-Z")
 
 
 def capture(sensor, seconds, clock=time.monotonic, sleep=time.sleep):
-    """Capture raw unique data-ready reports without disk I/O."""
-    start, rows = clock(), []
+    """Capture uncalibrated SI rows: receipt_s, accel XYZ, gyro XYZ, temp_C."""
+    # Time, accel XYZ, gyro XYZ, temperature; no growing Python object history.
+    rows = np.empty((int(np.ceil(2 * ODR_HZ * seconds)) + 1, 8))
+    rows.fill(0)
+    start, count = clock(), 0
     while clock() - start < seconds:
         reading = sensor.sample()
         if reading is not None:
             if (
-                rows
-                and not 0 < reading.received_s - rows[-1].received_s <= MAX_SAMPLE_GAP_S
+                count
+                and not 0 < reading.received_s - rows[count - 1, 0] <= MAX_SAMPLE_GAP_S
             ):
                 raise RuntimeError(
                     "Calibration data-ready gap exceeds 50ms or time did not advance"
                 )
-            rows.append(reading)
+            if count == len(rows):
+                raise RuntimeError("Calibration exceeded bounded capture capacity")
+            rows[count] = (
+                reading.received_s,
+                *reading.acceleration,
+                *reading.angular_velocity,
+                reading.temperature_c,
+            )
+            count += 1
         sleep(0.0005)
-    if len(rows) < 160 * seconds:
+    if count < 160 * seconds:
         raise RuntimeError("Calibration requires at least 160 fresh samples/s")
-    if clock() - rows[-1].received_s > MAX_SAMPLE_GAP_S:
+    if clock() - rows[count - 1, 0] > MAX_SAMPLE_GAP_S:
         raise RuntimeError("Calibration stream stalled at the end of capture")
-    return rows
+    return rows[:count]
 
 
 def stationary(rows):
-    accel = np.asarray([r.acceleration for r in rows])
-    gyro = np.asarray([r.angular_velocity for r in rows])
+    accel, gyro = rows[:, 1:4], rows[:, 4:7]
     if not np.isfinite(accel).all() or not np.isfinite(gyro).all():
         raise ValueError("Non-finite calibration sample")
     if np.max(accel.std(axis=0)) > 0.02 * GRAVITY or np.max(gyro.std(axis=0)) > 0.02:
@@ -125,6 +136,52 @@ def initialize(path):
     save_config(path, config)
 
 
+def plan(path):
+    """Inspect configuration and explain the procedure without opening hardware."""
+    config = load_config(path)
+    validate_imu_config(config)
+    imu = config.get("imu", {})
+    if imu.get("axis_map") is not None:
+        hardware_imu_mount(config, [1, 0, 0, 0])
+    values = imu.get("calibration") or {}
+    return dict(
+        read_only=True,
+        config=str(Path(path).resolve()),
+        sensor=sensor_kind(config),
+        spi=config["spi"],
+        migration_required=sensor_kind(config) != "icm45686",
+        saved_parameters={
+            key: values.get(key)
+            for key in ("gyro_bias_rad_s", "accel_bias_m_s2", "accel_scale")
+        },
+        saved_axis_map=imu.get("axis_map"),
+        procedure=[
+            dict(
+                command="gyro",
+                measure="Sensor-frame zero-rate bias, rad/s",
+                how="Keep the supported torso still at operating temperature; 10s settling + 10s capture.",
+            ),
+            dict(
+                command="accel",
+                measure="Sensor-frame bias in m/s^2 and dimensionless per-axis scale",
+                how="Rotate the whole supported torso so printed +X, -X, +Y, -Y, +Z, -Z point UP; settle 1s and capture 3s each.",
+            ),
+            dict(
+                command="axes",
+                measure="Right-handed sensor-to-torso signed axis map",
+                how="Torso +X forward/+Y left/+Z up: yaw LEFT, pitch DOWN, roll RIGHT by 30-45 degrees; 1s baseline + 2s motion each.",
+            ),
+            dict(
+                command="verify",
+                measure="Fused orientation stability and freshness",
+                how="Return to supported upright, hold still for initialization, then test the actual 200Hz worker with a 50Hz consumer for 60s.",
+            ),
+        ],
+        assumptions="The axis-map solver requires sensor axes parallel to torso axes up to a signed permutation; these commands never open servo devices.",
+        validation="Use independent known-angle tilt/yaw turns after calibration; static poses do not measure gyro scale or absolute heading.",
+    )
+
+
 def calibrate(path, operation, factory=Icm45686, input_fn=input, sleep=time.sleep):
     config = load_config(path)
     if config.get("imu", {}).get("sensor") != "icm45686":
@@ -147,18 +204,38 @@ def calibrate(path, operation, factory=Icm45686, input_fn=input, sleep=time.slee
             _, bias = stationary(rows)
             measured = {
                 "gyro_bias_rad_s": bias.tolist(),
-                "gyro_temperature_c": float(np.mean([r.temperature_c for r in rows])),
+                "gyro_temperature_c": float(rows[:, 7].mean()),
                 "gyro_sample_count": len(rows),
+                "gyro_std_rad_s": rows[:, 4:7].std(axis=0).tolist(),
+                "gyro_capture_rate_hz": float(
+                    (len(rows) - 1) / (rows[-1, 0] - rows[0, 0])
+                ),
+                "gyro_max_inter_report_gap_s": float(np.diff(rows[:, 0]).max()),
             }
         elif operation == "accel":
             means = {}
             for pose in POSES:
-                input_fn(
-                    f"Point the board's marked sensor {pose} axis UP, hold still, then press Enter: "
-                )
-                sleep(1)
-                mean, _ = stationary(capture(sensor, 3))
-                means[pose] = mean.tolist()
+                while True:
+                    answer = input_fn(
+                        f"Printed sensor {pose} UP: support the torso, hold still, Enter to capture (q quits): "
+                    )
+                    if answer.strip().lower() == "q":
+                        raise KeyboardInterrupt
+                    sleep(1)
+                    mean, _ = stationary(capture(sensor, 3))
+                    index = int(np.argmax(np.abs(mean)))
+                    observed = ("+" if mean[index] > 0 else "-") + "XYZ"[index]
+                    print(
+                        f"Measured raw accel XYZ={mean.tolist()} m/s^2; dominant gravity axis={observed}",
+                        flush=True,
+                    )
+                    if observed == pose:
+                        means[pose] = mean.tolist()
+                        break
+                    print(
+                        f"Wrong pose: expected {pose}. Reorient and repeat this pose.",
+                        flush=True,
+                    )
             bias, scale, residual = fit_accelerometer(means)
             measured = {
                 "accel_bias_m_s2": bias,
@@ -179,11 +256,9 @@ def calibrate(path, operation, factory=Icm45686, input_fn=input, sleep=time.slee
                     flush=True,
                 )
                 rows = capture(sensor, 2)
-                times = [r.received_s for r in rows]
+                times = rows[:, 0]
                 # Subtract a fresh stationary bias for directed-axis identification.
-                label, axis, angle = infer_axis(
-                    times, [r.angular_velocity for r in rows], bias
-                )
+                label, axis, angle = infer_axis(times, rows[:, 4:7], bias)
                 print(
                     f"STOP: {body_axis} = {label}, rotation {np.rad2deg(angle):.1f} degrees",
                     flush=True,
@@ -294,6 +369,13 @@ def verify(path, duration=60.0, output=None):
         euler = np.unwrap(
             np.asarray([torso_euler(r["quaternion_wxyz"]) for r in rows]), axis=0
         )
+        gravity = np.asarray(
+            [r["diagnostics"].get("acceleration_norm_g", np.nan) for r in rows]
+        )
+        if not np.isfinite(gravity).all():
+            errors.append("Missing finite corrected acceleration norm")
+        elif abs(gravity.mean() - 1.0) > 0.02 or gravity.std() > 0.02:
+            errors.append("Corrected stationary gravity exceeds 0.02g mean error / STD")
         measured = dict(
             count=len(rows),
             euler_std_rad=euler.std(axis=0).tolist(),
@@ -303,6 +385,12 @@ def verify(path, duration=60.0, output=None):
             gyro_mean_rad_s=np.mean(
                 [r["gyro_torso_rad_s"] for r in rows], axis=0
             ).tolist(),
+            corrected_gravity_norm_mean_g=float(gravity.mean())
+            if np.isfinite(gravity).all()
+            else None,
+            corrected_gravity_norm_std_g=float(gravity.std())
+            if np.isfinite(gravity).all()
+            else None,
         )
         if len(rows) < 0.9 * 50 * duration:
             errors.append("Too few 50Hz observations")
@@ -337,7 +425,7 @@ def verify(path, duration=60.0, output=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "operation", choices=("init", "gyro", "accel", "axes", "verify")
+        "operation", choices=("plan", "init", "gyro", "accel", "axes", "verify")
     )
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--duration", type=float, default=60.0)
@@ -352,7 +440,9 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, stop)
     try:
-        if args.operation == "init":
+        if args.operation == "plan":
+            print(json.dumps(plan(args.config), indent=2))
+        elif args.operation == "init":
             initialize(args.config)
         elif args.operation == "verify":
             if not verify(args.config, args.duration, args.output)["passed"]:

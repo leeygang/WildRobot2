@@ -33,6 +33,15 @@ def raw(stamp, accel=(0, 0, GRAVITY), gyro=(0, 0, 0)):
     )
 
 
+def calibration_rows(readings):
+    return np.asarray(
+        [
+            (r.received_s, *r.acceleration, *r.angular_velocity, r.temperature_c)
+            for r in readings
+        ]
+    )
+
+
 def calibrated():
     return IcmCalibration.load(
         {
@@ -191,7 +200,9 @@ def test_calibration_migration_preserves_motors_and_requires_measurements(tmp_pa
 
 
 def test_stationary_calibration_rejects_motion():
-    rows = [raw(i / 200, gyro=(0.1 * (1 if i % 2 else -1), 0, 0)) for i in range(100)]
+    rows = calibration_rows(
+        [raw(i / 200, gyro=(0.1 * (1 if i % 2 else -1), 0, 0)) for i in range(100)]
+    )
     with pytest.raises(ValueError, match="moved"):
         tool.stationary(rows)
 
@@ -217,7 +228,9 @@ def test_gyro_measurement_saves_bias_and_keeps_accel_mount_and_servo_settings(
     path.write_text(yaml.safe_dump(config))
     sensor = SimpleNamespace(open=lambda: None, closed=False)
     sensor.close = lambda: setattr(sensor, "closed", True)
-    rows = [raw(i / 200, gyro=[0.002, -0.001, 0.0005]) for i in range(2000)]
+    rows = calibration_rows(
+        [raw(i / 200, gyro=[0.002, -0.001, 0.0005]) for i in range(2000)]
+    )
     monkeypatch.setattr(tool, "capture", lambda *_: rows)
     tool.calibrate(path, "gyro", factory=lambda _: sensor, sleep=lambda _: None)
     saved = tool.load_config(path)
@@ -248,14 +261,161 @@ def test_rejected_calibration_closes_sensor_and_does_not_write_config(
     original = path.read_text()
     sensor = SimpleNamespace(open=lambda: None, closed=False)
     sensor.close = lambda: setattr(sensor, "closed", True)
-    monkeypatch.setattr(tool, "capture", lambda *_: [raw(0, gyro=[1, 0, 0])])
+    monkeypatch.setattr(
+        tool, "capture", lambda *_: calibration_rows([raw(0, gyro=[1, 0, 0])])
+    )
     with pytest.raises(ValueError, match="Stationary"):
         tool.calibrate(path, "gyro", factory=lambda _: sensor, sleep=lambda _: None)
     assert sensor.closed and path.read_text() == original
 
 
+def test_plan_is_read_only_and_does_not_open_hardware(tmp_path, monkeypatch):
+    path = tmp_path / "motors.yml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "spi": dict(DEFAULT_SPI),
+                "imu": {"sensor": "icm45686", "axis_map": None},
+            }
+        )
+    )
+    original = path.read_text()
+    monkeypatch.setattr(
+        tool, "Icm45686", lambda _: pytest.fail("plan opened the sensor")
+    )
+    result = tool.plan(path)
+    assert result["read_only"] and not result["migration_required"]
+    assert result["saved_parameters"] == dict.fromkeys(
+        ("gyro_bias_rad_s", "accel_bias_m_s2", "accel_scale")
+    )
+    assert [step["command"] for step in result["procedure"]] == [
+        "gyro",
+        "accel",
+        "axes",
+        "verify",
+    ]
+    assert path.read_text() == original
+
+
+def test_cli_plan_does_not_import_hardware_or_training(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    path = tmp_path / "motors.yml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "spi": dict(DEFAULT_SPI),
+                "imu": {"sensor": "icm45686"},
+            }
+        )
+    )
+    before = path.read_text()
+    code = (
+        "import sys; from wr2.tools.calibrate_icm45686 import main; main(); "
+        "assert not any(m in sys.modules for m in ('spidev','RPi.GPIO','imufusion','jax','torch','mujoco'))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, "plan", "--config", str(path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(result.stdout)["read_only"] and path.read_text() == before
+
+
+def test_calibration_capture_keeps_numeric_values_and_rejects_long_gaps():
+    clock = SimpleNamespace(now=0.0)
+
+    def sample():
+        clock.now += 0.005
+        return raw(clock.now, accel=[0.1, 0.2, GRAVITY], gyro=[0.002, -0.001, 0.0005])
+
+    rows = tool.capture(
+        SimpleNamespace(sample=sample),
+        0.1,
+        clock=lambda: clock.now,
+        sleep=lambda _: None,
+    )
+    assert rows.shape == (20, 8) and not rows.dtype.hasobject
+    np.testing.assert_allclose(rows[:, 1:4], np.tile([0.1, 0.2, GRAVITY], (20, 1)))
+    np.testing.assert_allclose(rows[:, 4:7], np.tile([0.002, -0.001, 0.0005], (20, 1)))
+    assert np.all(np.diff(rows[:, 0]) > 0)
+    clock.now = 0
+    reports = iter([raw(0.005), raw(0.065)])
+    with pytest.raises(RuntimeError, match="gap"):
+        tool.capture(
+            SimpleNamespace(sample=lambda: next(reports)),
+            0.1,
+            clock=lambda: clock.now,
+            sleep=lambda _: None,
+        )
+
+
+def test_accel_calibration_retries_wrong_pose_and_preserves_other_settings(
+    tmp_path, monkeypatch, capsys
+):
+    bias, scale = np.array([0.1, -0.05, 0.03]), np.array([1.01, 0.99, 1.005])
+    captures = []
+    for pose in ("+Y", *tool.POSES):  # One wrong first pose, then all six correct.
+        target = np.zeros(3)
+        target["XYZ".index(pose[1])] = GRAVITY * (1 if pose[0] == "+" else -1)
+        captures.append(
+            calibration_rows([raw(i / 200, target / scale + bias) for i in range(600)])
+        )
+    rows = iter(captures)
+    config = {
+        "schema_version": 1,
+        "spi": dict(DEFAULT_SPI),
+        "motors": {"test": {"id": 7}},
+        "timing": {"qualified": True},
+        "imu": {
+            "sensor": "icm45686",
+            "axis_map": None,
+            "calibration": {"gyro_bias_rad_s": [0.002, -0.001, 0.0005]},
+        },
+    }
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    sensor = SimpleNamespace(open=lambda: None, closed=False)
+    sensor.close = lambda: setattr(sensor, "closed", True)
+    monkeypatch.setattr(tool, "capture", lambda *_: next(rows))
+    tool.calibrate(
+        path,
+        "accel",
+        factory=lambda _: sensor,
+        input_fn=lambda _: "",
+        sleep=lambda _: None,
+    )
+    saved = tool.load_config(path)
+    np.testing.assert_allclose(saved["imu"]["calibration"]["accel_bias_m_s2"], bias)
+    np.testing.assert_allclose(saved["imu"]["calibration"]["accel_scale"], scale)
+    assert (
+        saved["imu"]["calibration"]["gyro_bias_rad_s"]
+        == config["imu"]["calibration"]["gyro_bias_rad_s"]
+    )
+    assert (
+        saved["motors"] == config["motors"]
+        and sensor.closed
+        and not saved["timing"]["qualified"]
+    )
+    assert "Wrong pose: expected +X" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(
-    "fault", [None, "stalled", "quaternion_stale", "invalid_quaternion", "invalid_gyro"]
+    "fault",
+    [
+        None,
+        "stalled",
+        "quaternion_stale",
+        "invalid_quaternion",
+        "invalid_gyro",
+        "gravity_wrong",
+        "gravity_missing",
+    ],
 )
 def test_production_verify_preserves_failure_artifacts_and_closes_worker(
     tmp_path, monkeypatch, fault
@@ -286,7 +446,11 @@ def test_production_verify_preserves_failure_artifacts_and_closes_worker(
     worker = SimpleNamespace(
         start=lambda: None,
         closed=False,
-        diagnostics={"sample_count": 0, "max_sample_gap_s": 0.005},
+        diagnostics={
+            "sample_count": 0,
+            "max_sample_gap_s": 0.005,
+            "acceleration_norm_g": 1.0,
+        },
     )
 
     def read():
@@ -294,6 +458,10 @@ def test_production_verify_preserves_failure_artifacts_and_closes_worker(
         if fault == "stalled" and bad:
             raise RuntimeError("ICM stream stalled")
         worker.diagnostics["sample_count"] += 4
+        if fault == "gravity_wrong" and bad:
+            worker.diagnostics["acceleration_norm_g"] = 0.8
+        if fault == "gravity_missing" and bad:
+            worker.diagnostics.pop("acceleration_norm_g", None)
         quat = np.array([2 if fault == "invalid_quaternion" and bad else 1, 0, 0, 0])
         gyro = (
             np.array([np.nan, 0, 0]) if fault == "invalid_gyro" and bad else np.zeros(3)
