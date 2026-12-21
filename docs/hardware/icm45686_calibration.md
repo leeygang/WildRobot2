@@ -2,8 +2,9 @@
 
 Use this procedure for the torso with **ICM +Y forward, +X right and +Z up**.
 Leave the IMU mounted. Support the robot with motor power off, keep the Pi and
-IMU powered, and stop other SPI users. You need a small level and a way to
-rest the torso in different orientations without holding it in your hands.
+IMU powered, and stop other SPI users. For the accelerometer poses you can
+hold WR2 with your elbows braced or prop up the torso. Use a firm support
+and a small level for the mechanical reference.
 
 ## Run from the Mac
 
@@ -29,15 +30,17 @@ The local `plan` operation reads only the local YAML. On the Pi you can use
 
 **Read the next instruction, position WR2, then press Enter for that pose.**
 Take as long as you need to move and support the torso. The wizard waits
-for confirmation before every pose and retry. After Enter, keep it still for
-about four seconds. The tool checks for stillness for 0.5 s and captures a
-further 3 s at 200 Hz. Wait for **Accepted** before moving again. A duplicate
-or movement prompts you to retry the same step. Type `q` to pause.
+for confirmation before every pose and retry. After Enter, keep the same
+approximate tilt for **eight seconds**, until **DONE**. Small hand tremors
+are OK. If you shift briefly, settle back into the pose and keep holding.
+The wizard selects the steadiest continuous 2–3 seconds and reports the
+interval it used. If no interval passes, it shows the limiting measurement
+and its threshold. Brace your forearms, let the torso settle and press Enter
+to retry. A failed attempt preserves your other poses. Type `q` to pause.
 
 **After upright, lay WR2 on its back with its chest facing the ceiling.**
 Keep the head and waist roughly level with each other. Leave the torso resting
-there until the wizard says **Accepted**. Then move directly to the next pose.
-You can go directly from one supported tilt to the next.
+there until the wizard says **DONE**. After **Accepted**, move to the next pose.
 
 “Already covered” in older versions means the current tilt matches a saved
 pose. The wizard now names the closest saved pose and suggests a new position.
@@ -157,6 +160,16 @@ for the full staged procedure.
 
 These are WR2 diagnostic choices for this installation.
 
+- For each accelerometer pose the wizard searches 2, 2.5 and 3 s windows
+  at 0.1 s intervals and at the end of the capture. It uses the stored gyro
+  bias. Limits are 4°/s RMS angular speed, 1°/s magnitude of mean angular
+  velocity, 0.02g standard deviation on each acceleration axis and 0.03g
+  change between the first and last quarter-second mean acceleration vectors.
+  The smallest worst fraction of these limits wins among valid new poses.
+  The window must contain 160–240 reports per second and measure 0.8–1.2g.
+  A timing gap over 50 ms anywhere in the capture still fails the attempt.
+  Gyro bias, mechanical leveling and direction baselines retain stricter
+  stillness checks. The motion limits are provisional for handheld use.
 - Gravity samples must be separated by at least 20°. Coverage includes
   both signs of each sensor axis with a normalized component of at least
   0.55, plus a fit Jacobian condition number of at most 20 at initialization.
@@ -174,7 +187,9 @@ These are WR2 diagnostic choices for this installation.
 
 ToddlerBot's `toddlerbot/sensing/IMU.py` uses BNO08X game rotation, fixed
 mount transforms and relative yaw. WR2 preserves its interface and timing.
-The ICM returns raw vectors, so WR2 uses [ArduPilot's gravity-magnitude
+The ICM returns raw vectors. WR2 follows the [IMU-TK practice of selecting
+stationary intervals](https://github.com/Kyle-ak/imu_tk/blob/master/src/calibration.cpp)
+and uses [ArduPilot's gravity-magnitude
 approach](https://github.com/ArduPilot/ardupilot/blob/master/libraries/AP_AccelCal/AccelCalibrator.cpp)
 and [separate mechanical leveling](https://ardupilot.org/copter/docs/common-accelerometer-calibration.html).
 The [Fusion calibration model](https://github.com/xioTechnologies/Fusion/tree/v1.2.11#sensor-calibration-models)

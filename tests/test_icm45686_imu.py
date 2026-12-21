@@ -44,6 +44,16 @@ def calibration_rows(readings):
     )
 
 
+def pose_capture(accel, rate=0.0, hz=200):
+    t = np.arange(0, 8, 1 / hz)
+    rows = np.zeros((len(t), 8))
+    rows[:, 0] = t
+    rows[:, 1:4] = accel
+    rows[:, 6] = rate
+    rows[:, 7] = 25
+    return rows
+
+
 def calibrated():
     return IcmCalibration.load(
         {
@@ -211,10 +221,10 @@ def test_failed_holdout_repeats_only_validation_poses(monkeypatch):
     poses = hand_poses()
     state = dict(fit=poses[:9].tolist(), checks=poses[9:].tolist())
     state["checks"][-1] = (poses[-1] * 1.04).tolist()
-    samples = iter([pose for pose in poses[9:] for _ in range(2)])
+    samples = iter(poses[9:])
 
     def capture(sensor, seconds):
-        return np.tile([0, *next(samples), 0, 0, 0, 25], (int(seconds * 200), 1))
+        return pose_capture(next(samples))
 
     monkeypatch.setattr(tool, "capture", capture)
     prompts = []
@@ -236,11 +246,9 @@ def test_pose_and_retries_wait_for_confirmation_before_sampling(monkeypatch, cap
     state = dict(fit=[upright.tolist()], checks=[])
     # Resume after upright. Try a duplicate, move during the next capture,
     # then accept the back pose and quit at the following instruction.
-    windows = iter(
-        [(upright, 0), (on_back, 0), (on_back, 0.1), (on_back, 0), (on_back, 0)]
-    )
+    windows = iter([(upright, 0), (on_back, 0.1), (on_back, 0)])
     reads = []
-    replies = iter([("wait", 0), ("", 0), ("", 1), ("", 3), ("q", 5)])
+    replies = iter([("wait", 0), ("", 0), ("", 1), ("", 2), ("q", 3)])
 
     def confirm(message):
         reply, expected_count = next(replies)
@@ -256,7 +264,7 @@ def test_pose_and_retries_wait_for_confirmation_before_sampling(monkeypatch, cap
     def capture(sensor, seconds):
         reads.append(seconds)
         accel, rate = next(windows)
-        return np.tile([0, *accel, 0, 0, rate, 25], (int(200 * seconds), 1))
+        return pose_capture(accel, rate)
 
     monkeypatch.setattr(tool, "capture", capture)
     with pytest.raises(KeyboardInterrupt):
@@ -271,7 +279,8 @@ def test_pose_and_retries_wait_for_confirmation_before_sampling(monkeypatch, cap
     assert output.count("matches saved fit pose 1 (upright)") == 1
     assert output.count("Pose not saved") == 1
     assert "Accepted fit pose 2 (back)" in output
-    assert reads == [0.5, 0.5, 3, 0.5, 3]
+    assert "net rotation rate" in output and "limit 1°/s" in output
+    assert reads == [8, 8, 8]
     np.testing.assert_allclose(state["fit"], [upright, on_back])
 
 
@@ -304,6 +313,67 @@ def test_stationary_calibration_rejects_motion():
     )
     with pytest.raises(ValueError, match="moved"):
         tool.stationary(rows)
+
+
+def test_pose_finds_one_contiguous_quiet_hold_amid_hand_adjustments():
+    pose = np.array([0, -1, 1]) * GRAVITY / np.sqrt(2)
+    rows = pose_capture([0, 0, GRAVITY], rate=0.35, hz=202)
+    t = rows[:, 0]
+    still = (t >= 4.1) & (t < 6.4)
+    rows[still, 1:4] = pose
+    bias = np.array([-0.004, -0.0017, -0.001])
+    # A small oscillation exceeds the old single-sample gyro peak limit.
+    angle = 0.002 * np.sin(2 * np.pi * 6 * t[still])
+    rows[still, 2] += pose[2] * angle
+    rows[still, 3] -= pose[1] * angle
+    rows[still, 4:7] = bias
+    rows[still, 4] += 0.002 * 2 * np.pi * 6 * np.cos(2 * np.pi * 6 * t[still])
+    with pytest.raises(ValueError):
+        tool.stationary(rows[still], bias)
+    mean, match, detail = tool.select_pose_window(rows, bias, [])
+    assert match is None and "°/s" in detail
+    np.testing.assert_allclose(mean, pose, atol=0.001)
+
+
+def test_pose_uses_quietest_new_orientation_without_fitting_to_gravity():
+    upright = [0, 0, GRAVITY]
+    target = [0, 1.014 * GRAVITY, 0]
+    rows = pose_capture(upright)
+    rows[500:1000, 1:4] = [-GRAVITY, 0, 0]
+    rows[500:1000, 6] = 0.012
+    rows[1000:, 1:4] = target
+    rows[1000:, 6] = 0.002
+    mean, match, _ = tool.select_pose_window(rows, np.zeros(3), [upright])
+    assert match is None
+    np.testing.assert_allclose(mean, target, atol=1e-10)
+
+
+@pytest.mark.parametrize(
+    "fault", ["brief_holds", "drift", "shaking", "invalid", "gap", "short"]
+)
+def test_accel_window_rejects_unreliable_data(fault):
+    rows = pose_capture([0, 0, GRAVITY])
+    if fault == "brief_holds":
+        # Disjoint one-second rests must not be stitched into a valid pose.
+        rows[rows[:, 0] % 2 < 1, 6] = 0.2
+        reason = "rotation"
+    elif fault == "drift":
+        rows[:, 1] = rows[:, 0] * 0.02 * GRAVITY
+        reason = "gravity vector change"
+    elif fault == "shaking":
+        rows[:, 1] = 0.06 * GRAVITY * np.sin(rows[:, 0] * 2 * np.pi * 5)
+        reason = "acceleration variation"
+    elif fault == "invalid":
+        rows[800, 1] = np.nan
+        reason = "invalid"
+    elif fault == "gap":
+        rows[800:, 0] += 0.059
+        reason = "gap"
+    else:
+        rows = rows[:300]
+        reason = "continuous"
+    with pytest.raises(ValueError, match=reason):
+        tool.select_pose_window(rows, np.zeros(3), [])
 
 
 def test_gyro_measurement_saves_bias_and_keeps_accel_mount_and_servo_settings(
@@ -604,13 +674,12 @@ def test_wizard_retries_motion_and_duplicates_resumes_and_only_installs_after_ve
 
     poses = hand_poses()
     captures = [
-        window(poses[0], 0.5, [0.06, 0, 0]),
-        window(poses[0], 0.5),
-        window(poses[0], 3),
-        window(poses[0], 0.5),
+        window(poses[0], 8, [0.06, 0, 0]),
+        window(poses[0], 8),
+        window(poses[0], 8),
     ]
     for pose in poses[1:]:
-        captures.extend([window(pose, 0.5), window(pose, 3)])
+        captures.append(window(pose, 8))
     upright = np.array([0.2, 0.75, np.sqrt(GRAVITY**2 - 0.2**2 - 0.75**2)])
     captures.append(window(upright, 10))
     for motion in ([0, 0, -0.25], [0, 0, 0.25], [-0.23, 0, 0], [0, 0.29, 0]):
@@ -620,7 +689,7 @@ def test_wizard_retries_motion_and_duplicates_resumes_and_only_installs_after_ve
 
     def capture(sensor, seconds):
         nonlocal interrupted
-        if len(captures) == 23 and not interrupted:
+        if len(captures) == 14 and not interrupted:
             interrupted = True
             raise KeyboardInterrupt
         out = captures.pop(0)

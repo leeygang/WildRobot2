@@ -40,6 +40,9 @@ from wr2.tools.servo_setup import DEFAULT_CONFIG, save_config
 from wr2.tools.setup_imu import infer_axis, MOTIONS
 
 
+POSE_CAPTURE_S = 8
+
+
 def capture(sensor, seconds, clock=time.monotonic, sleep=time.sleep):
     """Capture uncalibrated SI rows: receipt_s, accel XYZ, gyro XYZ, temp_C."""
     # Time, accel XYZ, gyro XYZ, temperature; no growing Python object history.
@@ -100,6 +103,68 @@ def stationary(rows, gyro_bias=None):
     return accel.mean(axis=0), gyro.mean(axis=0)
 
 
+def select_pose_window(rows, bias, saved):
+    """Pick one quiet, contiguous interval for the accelerometer gravity fit."""
+    if len(rows) < 2 or not np.isfinite(rows).all() or not np.isfinite(bias).all():
+        raise ValueError("Missing or invalid pose samples")
+    t = rows[:, 0] - rows[0, 0]
+    dt = np.diff(t)
+    if np.any(dt <= 0) or np.max(dt) > MAX_SAMPLE_GAP_S:
+        raise ValueError("Invalid sample times or a gap over 50 ms")
+    gyro = np.rad2deg(rows[:, 4:7] - bias)
+    accel = rows[:, 1:4] / GRAVITY
+    end = t[-1] + np.median(dt)
+    best = None
+    # Scan by elapsed time, including the very end if the operator settled late.
+    for seconds in (3.0, 2.5, 2.0):
+        if end + 1e-6 < seconds:
+            continue
+        latest = max(0.0, end - seconds)
+        for start in np.append(np.arange(0, latest, 0.1), latest):
+            i, first, last, j = np.searchsorted(
+                t, [start, start + 0.25, start + seconds - 0.25, start + seconds]
+            )
+            if not 160 * seconds <= j - i <= 240 * seconds:
+                continue
+            a, w = accel[i:j], gyro[i:j]
+            mean = a.mean(axis=0)
+            drift = np.linalg.norm(
+                accel[i:first].mean(axis=0) - accel[last:j].mean(axis=0)
+            )
+            # A single tremor no longer vetoes an otherwise quiet hold.
+            metrics = [
+                ("rotation RMS", np.sqrt(np.mean(np.sum(w * w, axis=1))), 4.0, "°/s"),
+                ("net rotation rate", np.linalg.norm(w.mean(axis=0)), 1.0, "°/s"),
+                ("acceleration variation", a.std(axis=0).max(), 0.02, "g"),
+                ("gravity vector change", drift, 0.03, "g"),
+            ]
+            # Check gross plausibility only. A preference for 1g would bias the fit.
+            magnitude = np.linalg.norm(mean)
+            plausible = 0.8 < magnitude < 1.2
+            if not plausible:
+                metrics.append(
+                    ("gravity magnitude error", abs(magnitude - 1), 0.2, "g")
+                )
+            name, value, limit, unit = max(metrics, key=lambda m: m[1] / m[2])
+            score = value / limit
+            failed = not plausible or score > 1
+            match = None if failed else duplicate_index(mean * GRAVITY, saved)
+            # Prefer a fresh, stable pose. Otherwise explain the nearest miss.
+            rank = (failed, match is not None, score, -seconds)
+            if best is None or rank < best[0]:
+                detail = (
+                    f"{start:.1f}–{start + seconds:.1f}s, {name} "
+                    f"{value:.4g}{unit} (limit {limit:g}{unit})"
+                )
+                best = rank, mean * GRAVITY, match, detail
+    if best is None:
+        raise ValueError("No continuous 2-second interval at 160–240 Hz")
+    rank, mean, match, detail = best
+    if rank[0]:
+        raise ValueError(f"No steady interval. Closest was {detail}")
+    return mean, match, detail
+
+
 def load_config(path):
     config = yaml.safe_load(Path(path).read_text())
     if not isinstance(config, dict) or config.get("schema_version") != 1:
@@ -157,7 +222,7 @@ def plan(path):
             ),
             dict(
                 command="accel",
-                how="Hold at least 9 distinct supported orientations and 3 new check poses. No exact angles needed.",
+                how=f"Hold each tilt for {POSE_CAPTURE_S}s. The steadiest 2–3s count. Use at least 9 fit and 3 check poses.",
             ),
             dict(
                 command="level",
@@ -235,15 +300,21 @@ def collect_poses(sensor, bias, state, checkpoint, input_fn):
             step = f"Pose {len(saved) + 1} (check {len(checks) + 1} of {CHECK_POSES})"
         target = (
             f"\n{step}. {hint}\n"
-            "Support WR2 in this pose. Hold still for about 4 seconds after Enter."
+            f"Brace your arms or prop the torso. After Enter, hold this tilt for {POSE_CAPTURE_S} seconds."
         )
         while True:
             if prompt(input_fn, target):
                 print("Press Enter with no text to capture, or q to pause.")
                 continue
             try:
-                preview, _ = stationary(capture(sensor, 0.5), bias)
-                match = duplicate_index(preview, saved)
+                print(
+                    f"Recording for {POSE_CAPTURE_S}s. Small tremors are OK. Keep this pose until DONE.",
+                    flush=True,
+                )
+                rows = capture(sensor, POSE_CAPTURE_S)
+                print("DONE. You can relax.", flush=True)
+                mean, match, detail = select_pose_window(rows, bias, saved)
+                print(f"Selected {detail}.")
                 if match is not None:
                     kind = "fit" if match < len(fit) else "check"
                     number = match + 1 if kind == "fit" else match - len(fit) + 1
@@ -253,17 +324,10 @@ def collect_poses(sensor, bias, state, checkpoint, input_fn):
                         flush=True,
                     )
                     continue
-                print("Stable. Capturing for 3s...", flush=True)
-                mean, _ = stationary(capture(sensor, 3), bias)
-                if (
-                    np.linalg.norm(preview - mean) > 0.01 * GRAVITY
-                    or duplicate_index(mean, saved) is not None
-                ):
-                    raise ValueError("Pose changed during capture")
                 break
             except ValueError as error:
                 print(
-                    f"Pose not saved. {error}. Let WR2 settle before retrying.",
+                    f"Pose not saved. {error}. Rest your elbows or support more of the torso and retry.",
                     flush=True,
                 )
         group.append(mean.tolist())
