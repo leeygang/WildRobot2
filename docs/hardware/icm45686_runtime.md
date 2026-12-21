@@ -1,10 +1,8 @@
 # ICM-45686 calibration and runtime integration
 
-The ICM-45686 replaces the default BNO085 runtime sensor. Raw SPI acquisition
-was verified on the Pi; calibrated orientation and installed runtime timing
-still require physical qualification. The buffered 3×60s repeat still failed
-one 55.848ms host gap, after the original 368.365ms gap; see
-[the capture review](icm45686_board_test.md#2026-12-19-buffered-60-second-repeat).
+The ICM-45686 is WR2's default IMU. [Mounted raw acquisition](icm45686_timing_diagnostics.md#mounted-torso-confirmation)
+passed three 60 s cycles at 201.819–201.832 Hz with a worst gap of 7.157 ms.
+Calibrate the physical torso and qualify installed timing separately.
 
 ## Design and ToddlerBot comparison
 
@@ -51,93 +49,24 @@ robot axes or dynamic accuracy. No bench calibration is silently installed.
 
 ## Run calibration from the Mac
 
-Read the [mounted-torso calibration preparation](icm45686_calibration.md)
-first. It explains which parameters can be measured, all six poses, the printed
-sensor axes, independent validation, and a hardware-free `plan` command.
-
-Use the [verified SPI wiring](icm45686_board_test.md#wiring-for-the-supplied-module-labels).
-Stop other users of SPI0/CE0. Support the robot; the calibration tool opens
-only the sensor. Pull the committed code on the Pi, install the runtime extra,
-then use an interactive SSH session from the Mac:
+Keep the board mounted with printed +Y forward, +X right and +Z up. Review
+the [illustrated wizard guide](icm45686_calibration.md) and run
 
 ```bash
-# On the Mac, publish the reviewed local commit before pulling it on the Pi.
-git push origin HEAD
-ssh -t leeygang@wrdev.local
-cd ~/projects/WildRobot2
-git pull --ff-only
-uv sync --locked --python 3.10 --extra runtime
-
-# Only for an existing BNO085 hardware file; the checked-in file already selects ICM.
-# init clears IMU calibration/axes and timing qualification, preserving servo mappings.
-uv run --no-sync python -m wr2.tools.calibrate_icm45686 init
-
-# Measure the installed ICM; save only accepted measurements.
-uv run --no-sync python -m wr2.tools.calibrate_icm45686 gyro
-uv run --no-sync python -m wr2.tools.calibrate_icm45686 accel
-uv run --no-sync python -m wr2.tools.calibrate_icm45686 axes
-uv run --no-sync python -m wr2.tools.calibrate_icm45686 verify --duration 60
+uv run --extra dev python -m wr2.tools.calibrate_icm45686 wizard --host wrdev.local
 ```
 
-The checked-in hardware file and new template select ICM with unmeasured
-calibration values. Run `init` only when migrating a legacy BNO file; it sets
-the ICM's 50ms maximum feedback age. Create `motors.yml` from the example
-only for a new build; do not overwrite existing servo calibration. Every
-command accepts `--config PATH`. Measurements save atomically to that file;
-rejected/interrupted captures do not save partial calibration. Saved changes
-clear `timing.qualified` because feedback qualification must be repeated.
+The wizard reuses the Pi's saved gyro bias, fits accelerometer bias and scale
+from approximate stationary poses, and checks three independent positions.
+A mechanically level capture supplies the residual tilt after the fixed
+`["+Y", "-X", "+Z"]` axis map. Three directed rotations confirm the mounting.
+The hardware adapter composes the tilt with the axis map before Fusion.
+The model's nominal IMU site and the policy's torso-frame contract stay fixed.
 
-Calibration requirements follow [PX4 gyro calibration](https://docs.px4.io/main/en/config/gyroscope),
-[six-position accelerometer calibration](https://docs.px4.io/main/en/config/accelerometer)
-and [Fusion's sensor model](https://github.com/xioTechnologies/Fusion/tree/v1.2.11#sensor-calibration-models):
-
-- **Gyro bias:** hold still for 10s warm-up and 10s capture. Save the mean in
-  sensor-frame rad/s with temperature and sample count. Recheck at operating
-  temperature; a full temperature model needs measurements across temperature.
-- **Acceleration bias/scale:** hold each marked die axis +X, −X, +Y, −Y, +Z,
-  −Z pointing upward in turn. Each capture lasts 3s. The fit uses opposite
-  gravity measurements: `bias=(positive+negative)/2`,
-  `scale=2*g/(positive-negative)`. It checks all six vector residuals ≤0.05g.
-  One tilted bench capture cannot identify three-axis bias/scale. This simple
-  diagonal model requires a rigid orthogonal mount; it does not fit cross-axis
-  misalignment.
-  When the module has no axis arrows, use the die-axis diagram on page 31 of the
-  [TDK datasheet](https://raw.githubusercontent.com/tdk-invn-oss/motion.arduino.ICM45686/main/doc/DS-000489%20ICM-45686%20v1.1.pdf).
-  The selected sensor-axis component should read approximately
-  +9.80665m/s² or −9.80665m/s² for the corresponding pose.
-- **Mount:** with +X forward/+Y left/+Z up, rotate yaw LEFT, pitch DOWN and
-  roll RIGHT by 30–45° once per timed capture. The existing WildRobot signed
-  axis solver rejects ambiguous, repeated or left-handed axes. Measure the
-  installed board; do not copy the CAD mount as a physical measurement.
-- **Motion validation:** verify tilt signs/angles and a known ~90° yaw turn,
-  then hold still and measure drift over at least the 16.62s training episode.
-  Gyro scale retains factory calibration; inaccurate turn integration requires
-  measurement before adding scale correction. No magnetic calibration is needed.
-
-Stored vectors are `imu.calibration.gyro_bias_rad_s`, `accel_bias_m_s2`,
-`accel_scale` (schema 1). Defaults are uncalibrated identity correction, useful
-for read-only diagnostics. Arming requires all three measured vectors,
-`imu.axis_map`, and installed timing qualification.
-
-`verify` exercises the actual 200Hz worker and a 50Hz consumer. It independently
-checks the freshness of both quaternion and gyro reports, acquisition rate,
-finite normalized orientation, finite stationary corrected gyro
-and attitude stability. Provisional stationary limits are 0.03rad Euler STD,
-0.05rad total yaw drift and 0.02rad/s mean gyro; these are diagnostic targets,
-not a claim of walking qualification. Artifacts include per-observation Fusion
-flags, sample gaps and gyro bias estimates under `results/imu/icm45686_runtime_*`.
-They are written after the sensor closes. Collect them to the Mac with `scp -r`.
-After calibration, launch another production-worker check directly from the Mac:
-
-```bash
-ssh leeygang@wrdev.local \
-  'cd ~/projects/WildRobot2 && uv run --no-sync python -m wr2.tools.calibrate_icm45686 verify --duration 60'
-```
-
-Use [runtime read-only testing](../design/runtime.md#read-only-qualification-and-supported-trials)
-next with all three servo buses, ONNX inference and session logging operating
-together, without arming or writing targets. Only
-reviewed installed feedback/command timing can restore `timing.qualified`.
+The wizard verifies the candidate with the production IMU worker for 60 s
+before updating the physical build file. Other steps, including full
+[read-only timing checks](../design/runtime.md#read-only-qualification-and-supported-trials)
+with three servo buses and ONNX inference, still precede supported trials.
 
 ## Walking-agent training
 

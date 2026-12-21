@@ -160,20 +160,64 @@ def test_reject_invalid_calibration(value):
         IcmCalibration.load({"calibration": value})
 
 
-def test_six_pose_fit_recovers_bias_scale_and_rejects_mislabeled_pose():
+def hand_poses():
+    # Directions of the five accepted mounted poses, plus seven other inclinations.
+    raw_vectors = np.array(
+        [
+            [9.728, -0.782, 1.195],
+            [-9.771, -0.769, 0.887],
+            [0.505, 9.809, 0.277],
+            [-0.805, -9.744, -0.948],
+            [-0.072, 0.382, 9.939],
+            [0.6, 0.15, -1],
+            [1, 1, -1],
+            [1, 1, 1],
+            [-1, -1, -1],
+            [1, -1, -1],
+            [-1, 1, -1],
+            [1, -1, 1],
+        ]
+    )
+    unit = raw_vectors / np.linalg.norm(raw_vectors, axis=1, keepdims=True)
+    return unit * GRAVITY
+
+
+def test_imprecise_gravity_poses_fit_bias_scale_and_check_unseen_data():
     bias, scale = np.array([0.1, -0.2, 0.05]), np.array([1.01, 0.99, 1.005])
-    means = {}
-    for pose in tool.POSES:
-        target = np.zeros(3)
-        target["XYZ".index(pose[1])] = GRAVITY * (1 if pose[0] == "+" else -1)
-        means[pose] = target / scale + bias
-    fitted_bias, fitted_scale, residual = tool.fit_accelerometer(means)
-    np.testing.assert_allclose(fitted_bias, bias, atol=1e-12)
-    np.testing.assert_allclose(fitted_scale, scale, atol=1e-12)
-    assert max(residual) < 1e-12
-    means["+X"], means["-X"] = means["-X"], means["+X"]
-    with pytest.raises(ValueError, match="pose"):
-        tool.fit_accelerometer(means)
+    samples = hand_poses() / scale + bias
+    result = tool.fit_accelerometer(samples[:9], samples[9:])
+    np.testing.assert_allclose(result["accel_bias_m_s2"], bias, atol=1e-8)
+    np.testing.assert_allclose(result["accel_scale"], scale, atol=1e-8)
+    assert max(result["accel_validation_errors_g"]) < 1e-8
+    samples[-1] *= 1.045
+    with pytest.raises(ValueError, match="validation"):
+        tool.fit_accelerometer(samples[:9], samples[9:])
+
+
+def test_insufficient_coverage_and_duplicate_checks_cannot_pass():
+    poses = hand_poses()
+    assert "head downward" in tool.coverage_hint(poses[:5])
+    with pytest.raises(ValueError, match="coverage"):
+        tool.fit_accelerometer(poses[:5], poses[9:])
+    with pytest.raises(ValueError, match="Duplicate"):
+        tool.fit_accelerometer(poses[:9], poses[:3])
+    with pytest.raises(ValueError, match="coverage"):
+        tool.fit_accelerometer(np.tile(poses[0], (10, 1)), poses[9:])
+
+
+def test_failed_holdout_repeats_only_validation_poses(monkeypatch):
+    poses = hand_poses()
+    state = dict(fit=poses[:9].tolist(), checks=poses[9:].tolist())
+    state["checks"][-1] = (poses[-1] * 1.04).tolist()
+    samples = iter([pose for pose in poses[9:] for _ in range(2)])
+
+    def capture(sensor, seconds):
+        return np.tile([0, *next(samples), 0, 0, 0, 25], (int(seconds * 200), 1))
+
+    monkeypatch.setattr(tool, "capture", capture)
+    result = tool.collect_poses(None, np.zeros(3), state, lambda: None, lambda _: "")
+    assert result["accel_fit_means_m_s2"] == poses[:9].tolist()
+    assert max(result["accel_validation_errors_g"]) < 1e-8
 
 
 def test_calibration_migration_preserves_motors_and_requires_measurements(tmp_path):
@@ -292,6 +336,7 @@ def test_plan_is_read_only_and_does_not_open_hardware(tmp_path, monkeypatch):
     assert [step["command"] for step in result["procedure"]] == [
         "gyro",
         "accel",
+        "level",
         "axes",
         "verify",
     ]
@@ -355,54 +400,128 @@ def test_calibration_capture_keeps_numeric_values_and_rejects_long_gaps():
         )
 
 
-def test_accel_calibration_retries_wrong_pose_and_preserves_other_settings(
+def test_mounted_level_composes_once_and_preserves_relative_yaw():
+    from wr2.sensing.imu import hardware_imu_mount
+
+    up = np.array([0.02, 0.08, np.sqrt(1 - 0.08**2 - 0.02**2)]) * GRAVITY
+    cal = IcmCalibration(
+        np.zeros(3), np.array([0.1, -0.12, 0.13]), np.array([1.01, 1.02, 0.99]), True
+    )
+    level = tool.level_correction(up / cal.accel_scale + cal.accel_bias, cal)
+    config = {"imu": {"axis_map": ["+Y", "-X", "+Z"], "level_quat_wxyz": level}}
+    mount = hardware_imu_mount(config, [1, 0, 0, 0])
+    np.testing.assert_allclose(
+        rotate_vector_wxyz(mount, up), [0, 0, GRAVITY], atol=3e-6
+    )
+    np.testing.assert_allclose(level[3], 0, atol=1e-6)
+    assert rotate_vector_wxyz(mount, [0, 1, 0])[0] > 0.99
+    assert rotate_vector_wxyz(mount, [1, 0, 0])[1] < -0.99
+    with pytest.raises(ValueError, match="10 degrees"):
+        tool.level_correction(np.array([0.0, GRAVITY, 0.0]), calibrated())
+    for invalid in ([1, 0, 0, 0.3], [0, 1, 0, 0], [0, 0, 0, 0], [1, np.nan, 0, 0]):
+        config["imu"]["level_quat_wxyz"] = invalid
+        with pytest.raises(ValueError, match="level_quat_wxyz"):
+            hardware_imu_mount(config, [1, 0, 0, 0])
+
+
+def test_wizard_retries_motion_and_duplicates_resumes_and_only_installs_after_verification(
     tmp_path, monkeypatch, capsys
 ):
-    bias, scale = np.array([0.1, -0.05, 0.03]), np.array([1.01, 0.99, 1.005])
-    captures = []
-    for pose in ("+Y", *tool.POSES):  # One wrong first pose, then all six correct.
-        target = np.zeros(3)
-        target["XYZ".index(pose[1])] = GRAVITY * (1 if pose[0] == "+" else -1)
-        captures.append(
-            calibration_rows([raw(i / 200, target / scale + bias) for i in range(600)])
-        )
-    rows = iter(captures)
+    bias, scale = np.array([0.1, -0.2, 0.05]), np.array([1.01, 0.99, 1.005])
+    gyro = np.array([-0.00412, -0.00168, -0.00096])
     config = {
         "schema_version": 1,
         "spi": dict(DEFAULT_SPI),
-        "motors": {"test": {"id": 7}},
+        "motors": {"test": {"id": 7, "zero_unit": 420}},
         "timing": {"qualified": True},
         "imu": {
             "sensor": "icm45686",
             "axis_map": None,
-            "calibration": {"gyro_bias_rad_s": [0.002, -0.001, 0.0005]},
+            "calibration": {
+                "gyro_bias_rad_s": gyro.tolist(),
+                "gyro_temperature_c": 25.74,
+            },
         },
     }
     path = tmp_path / "motors.yml"
     path.write_text(yaml.safe_dump(config))
+    original = path.read_bytes()
     sensor = SimpleNamespace(open=lambda: None, closed=False)
     sensor.close = lambda: setattr(sensor, "closed", True)
-    monkeypatch.setattr(tool, "capture", lambda *_: next(rows))
-    tool.calibrate(
-        path,
-        "accel",
-        factory=lambda _: sensor,
-        input_fn=lambda _: "",
-        sleep=lambda _: None,
-    )
+
+    def window(accel, seconds, omega=(0, 0, 0)):
+        n = int(200 * seconds)
+        return np.column_stack(
+            (
+                np.arange(n) / 200,
+                np.tile(accel / scale + bias, (n, 1)),
+                np.tile(gyro + omega, (n, 1)),
+                np.full(n, 26.0),
+            )
+        )
+
+    poses = hand_poses()
+    captures = [
+        window(poses[0], 0.5, [0.06, 0, 0]),
+        window(poses[0], 0.5),
+        window(poses[0], 3),
+        window(poses[0], 0.5),
+    ]
+    for pose in poses[1:]:
+        captures.extend([window(pose, 0.5), window(pose, 3)])
+    upright = np.array([0.2, 0.75, np.sqrt(GRAVITY**2 - 0.2**2 - 0.75**2)])
+    captures.append(window(upright, 10))
+    for motion in ([0, 0, -0.25], [0, 0, 0.25], [-0.23, 0, 0], [0, 0.29, 0]):
+        captures.extend([window(upright, 1), window(upright, 3, motion)])
+
+    interrupted = False
+
+    def capture(sensor, seconds):
+        nonlocal interrupted
+        if len(captures) == 23 and not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt
+        out = captures.pop(0)
+        assert len(out) == int(200 * seconds)
+        return out
+
+    monkeypatch.setattr(tool, "capture", capture)
+    statuses = iter([False, True])
+
+    def verify(path, duration, output, *, candidate):
+        assert duration == 60 and path.read_bytes() == original and sensor.closed
+        assert candidate["imu"]["axis_map"] == ["+Y", "-X", "+Z"]
+        assert len(candidate["imu"]["axis_map_measurements"]) == 3
+        assert candidate["imu"]["level_quat_wxyz"][1] != 0
+        return {"passed": next(statuses)}
+
+    monkeypatch.setattr(tool, "verify", verify)
+
+    def run():
+        return tool.calibrate(
+            path, "wizard", factory=lambda _: sensor, input_fn=lambda _: ""
+        )
+
+    with pytest.raises(KeyboardInterrupt):
+        run()
+    assert sensor.closed and path.read_bytes() == original
+    assert not run() and path.read_bytes() == original
+    assert run() and not captures
     saved = tool.load_config(path)
-    np.testing.assert_allclose(saved["imu"]["calibration"]["accel_bias_m_s2"], bias)
-    np.testing.assert_allclose(saved["imu"]["calibration"]["accel_scale"], scale)
+    new = saved["imu"]["calibration"]
+    np.testing.assert_allclose(new["accel_bias_m_s2"], bias, atol=1e-8)
+    np.testing.assert_allclose(new["accel_scale"], scale, atol=1e-8)
     assert (
-        saved["imu"]["calibration"]["gyro_bias_rad_s"]
-        == config["imu"]["calibration"]["gyro_bias_rad_s"]
+        new["gyro_bias_rad_s"] == gyro.tolist() and new["gyro_temperature_c"] == 25.74
     )
+    assert saved["motors"] == config["motors"] and not saved["timing"]["qualified"]
+    assert not list(tmp_path.glob("*.icm45686-progress.json"))
+    messages = capsys.readouterr().out
     assert (
-        saved["motors"] == config["motors"]
-        and sensor.closed
-        and not saved["timing"]["qualified"]
+        "Already covered" in messages
+        and "expected +Z" in messages
+        and "Resuming" in messages
     )
-    assert "Wrong pose: expected +X" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -415,6 +534,10 @@ def test_accel_calibration_retries_wrong_pose_and_preserves_other_settings(
         "invalid_gyro",
         "gravity_wrong",
         "gravity_missing",
+        "residual_bias",
+        "bad_level",
+        "worker_gap",
+        "shutdown_error",
     ],
 )
 def test_production_verify_preserves_failure_artifacts_and_closes_worker(
@@ -429,6 +552,7 @@ def test_production_verify_preserves_failure_artifacts_and_closes_worker(
         "imu": {
             "sensor": "icm45686",
             "axis_map": ["+X", "+Y", "+Z"],
+            "level_quat_wxyz": [1, 0, 0, 0],
             "calibration": {
                 "gyro_bias_rad_s": [0, 0, 0],
                 "accel_bias_m_s2": [0, 0, 0],
@@ -453,7 +577,7 @@ def test_production_verify_preserves_failure_artifacts_and_closes_worker(
         },
     )
 
-    def read():
+    def read(*, with_diagnostics=False):
         bad = clock.now >= 0.04
         if fault == "stalled" and bad:
             raise RuntimeError("ICM stream stalled")
@@ -462,17 +586,30 @@ def test_production_verify_preserves_failure_artifacts_and_closes_worker(
             worker.diagnostics["acceleration_norm_g"] = 0.8
         if fault == "gravity_missing" and bad:
             worker.diagnostics.pop("acceleration_norm_g", None)
+        if fault == "worker_gap" and bad:
+            worker.diagnostics["max_sample_gap_s"] = 0.059
         quat = np.array([2 if fault == "invalid_quaternion" and bad else 1, 0, 0, 0])
         gyro = (
             np.array([np.nan, 0, 0]) if fault == "invalid_gyro" and bad else np.zeros(3)
         )
+        if fault == "residual_bias":
+            gyro[0] = 0.007
+        if fault == "bad_level":
+            quat = np.asarray([np.cos(0.04), np.sin(0.04), 0.0, 0.0])
         quat_time = (
             clock.now - 0.06 if fault == "quaternion_stale" and bad else clock.now
         )
-        return ImuReading(quat, gyro, quat_time, clock.now)
+        reading = ImuReading(quat, gyro, quat_time, clock.now)
+        return (reading, worker.diagnostics) if with_diagnostics else reading
 
     worker.read = read
-    worker.close = lambda: setattr(worker, "closed", True)
+
+    def close():
+        worker.closed = True
+        if fault == "shutdown_error":
+            worker.error = "SPI close failed"
+
+    worker.close = close
     monkeypatch.setattr(tool, "make_imu_worker", lambda *_: worker)
     output = tmp_path / "verify"
     report = tool.verify(path, 0.12, output)

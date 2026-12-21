@@ -1,190 +1,150 @@
-# Prepare ICM-45686 calibration on the mounted torso
+# Calibrate the fixed WR2 ICM-45686
 
-The mounted raw SPI test `icm45686_20261221_060646_2213d1`, revision `e5951b4`,
-passes three 60s cycles at 201.819–201.832Hz, preserving 36,328 reports with a
-maximum gap of 7.157ms. Artifact/source hashes and independent decoding match.
-The sensor is mounted in the torso and its XYZ arrows are visible. Perform the
-following measurements next. Preparing the
-plan does not open SPI/GPIO, reset the sensor, access motors or change config.
+Use this procedure for the torso with **ICM +Y forward, +X right and +Z up**.
+Leave the IMU mounted. Support the robot with motor power off, keep the Pi and
+IMU powered, and stop other SPI users. You need a small level and a way to
+rest the torso in different orientations without holding it in your hands.
+
+## Run from the Mac
+
+In Terminal at the root of the updated repository, run
 
 ```bash
-# On the Mac: inspect the current configuration and procedure, no hardware run.
-uv run --directory .worktrees/icm45686-timing --extra dev \
-  python -m wr2.tools.calibrate_icm45686 plan
-
-# Mounted raw test (already passed; retain this command for later setup changes).
-uv run --directory .worktrees/icm45686-timing --extra dev \
-  python -m wr2.tools.probe_icm45686 run \
-  --host wrdev.local --duration 60 --cycles 3
+uv run --extra dev python -m wr2.tools.calibrate_icm45686 wizard --host wrdev.local
 ```
 
-The current configuration has no gyro bias, accelerometer bias/scale or measured
-axis map. Passing the raw probe does not populate them. Bench means are useful
-for comparison, but are not installed as calibration values.
+The Mac deploys the committed revision on an `imu-loop/icm-cal-…` branch into
+a separate Pi worktree and runs the prompts over SSH. The active Pi checkout
+stays on its existing revision. The wizard uses the **Pi's installed configuration**
+at `/home/leeygang/projects/WildRobot2/wr2/descriptions/wr2/motors.yml`. It
+reuses its measured gyro bias. A Mac checkout can show null calibration values
+even when the Pi has a saved bias. A missing bias triggers a stationary 10 s
+warm-up and 10 s measurement. Do not run `init` on an already configured ICM.
 
-The mounted capture's stationary gyro mean has magnitude ~0.0051rad/s and
-gravity magnitude is 1.01562–1.01579g. These are uncalibrated measurements at
-24.875–26.125°C. One pose cannot separate accelerometer bias/scale from tilt;
-measure the full six-pose set. Use a dedicated gyro capture in the installed
-operating condition instead of copying earlier bench offsets.
+Add `--dry-run` to preview the checkout and paths without publishing or connecting.
+The local `plan` operation reads only the local YAML. On the Pi you can use
+`wizard --config /absolute/path/to/motors.yml` with the updated runtime extra.
 
-## What to measure
+## 1. Rest the torso in different poses
 
-| Measurement | Purpose | Method | Saved parameter |
-|---|---|---|---|
-| Gyro zero-rate bias | Remove a stationary angular-rate offset that causes attitude/yaw drift | Still torso at operating temperature; 10s settling + 10s capture | `imu.calibration.gyro_bias_rad_s` |
-| Accelerometer bias and sensitivity | Supply accurate gravity vectors to software fusion | Six opposite gravity poses; 1s settling + 3s capture per pose | `accel_bias_m_s2`, `accel_scale` |
-| Sensor-to-torso axes | Convert both sensors into the policy's physical frame | Positive yaw, pitch and roll rotations, using actual gyro timestamps | `imu.axis_map` |
+Press Enter once to start automatic capture. Move to a different orientation
+when you see **Accepted**. You can follow the suggested poses or choose your own.
+Hold each still for about four seconds. The tool checks for stillness for 0.5 s
+and captures a further 3 s at 200 Hz. Movement and near-duplicate positions
+are ignored. You never need to estimate an exact angle.
 
-Bias and scale are stored in the sensor frame described by the printed arrows.
-Runtime corrects the readings first, then rotates them into the torso frame:
-
-```text
-gyro_corrected = gyro_raw - gyro_bias                 # rad/s
-accel_corrected = (accel_raw - accel_bias) * scale    # m/s²
-torso axes = +X forward, +Y left, +Z up
-```
-
-Gyro scale, cross-axis sensitivity and a temperature model are not determined
-by these static captures. Retain factory gyro sensitivity and verify it with
-known-angle turns. Measure a temperature model only if repeated operating
-temperature tests show unacceptable drift. The ICM has no magnetometer:
-absolute compass heading is unavailable; initial relative yaw is zeroed at
-runtime. Do not zero roll/pitch to hide a mounting error or calibrate the
-sampling frequency, SPI rate, training noise or policy timing as sensor bias.
-
-## Physical preparation
-
-Keep the sensor rigidly mounted. Support the torso/robot so it can rest without
-hand tremor or vibration, and disable motor actuation while manually positioning
-it. Strain-relieve the IMU wires. For gyro calibration, use a stable pose and
-let the board approach its normal operating temperature; the script's 10s
-settling time is a minimum, not proof of thermal equilibrium. Temperature is
-recorded alongside the measured gyro bias.
-
-The board's printed arrows define the sensor axes. For a negative pose, point
-the corresponding positive arrow downward. The IC's pin-1 mark, usually a dot,
-identifies the first package terminal and orients the datasheet drawing. It is
-unnecessary when the sensor-axis arrows are readable.
-
-The current mount solver represents a signed permutation of sensor axes, so
-the mounting must align sensor axes with torso axes. It does not estimate an
-arbitrary continuous 3D mounting rotation. Record which arrows point forward,
-left and up before running the axis test; compare that observation with the
-measured result rather than copying the CAD mount.
-
-## Six accelerometer poses
-
-Rotate and support the entire torso until the selected sensor direction points
-upward. The table describes the desired corrected reading; raw values may
-contain bias and scale error. A small rectangular support or level helps hold
-the pose. Do not move through poses while capture is in progress.
-
-| Direction pointing upward | Desired corrected accel XYZ, m/s² |
+| Torso position | Sensor direction roughly up |
 |---|---|
-| +X | `[+9.80665, 0, 0]` |
-| −X | `[−9.80665, 0, 0]` |
-| +Y | `[0, +9.80665, 0]` |
-| −Y | `[0, −9.80665, 0]` |
-| +Z | `[0, 0, +9.80665]` |
-| −Z | `[0, 0, −9.80665]` |
+| Upright | +Z |
+| On its back, face toward the ceiling | +Y |
+| On its front, face toward the floor | −Y |
+| Resting on its left side | +X |
+| Resting on its right side | −X |
+| Head lower than waist on a support | −Z component |
 
-Press Enter only once the supported pose is still. The tool shows the raw
-acceleration vector and its dominant signed axis. A wrong pose is retried
-immediately; `q` or Ctrl-C exits without saving partial calibration. If the
-whole torso cannot be supported in all six poses, stop and choose a fixture
-or calibrate the module separately, then recheck the mounting axes after it
-is reinstalled. An upright-only capture cannot identify all six coefficients.
+For downward coverage, tilt past horizontal so the head is lower than the
+waist. A supported downward diagonal can work. Avoid placing weight on the
+head, camera or cables. For extra poses, prop the torso between two sides,
+such as halfway between its back and left side. Changing heading alone
+leaves gravity in the same direction.
 
-For each axis, the fit uses the positive/negative pose means:
+The wizard fits three sensor biases and three scale factors from **at least
+nine** distinct stationary means. It uses only the magnitude of the corrected
+acceleration. The next **three new orientations** test the fitted values.
+They never participate in the fit. If a fit pose is suspect, you can replace
+it and take new independent checks. A failed validation can be repeated as a
+complete set of three without changing the fit.
 
-```text
-bias = (positive + negative) / 2
-scale = 2 * 9.80665 / (positive - negative)
-```
+## 2. Level the torso once
 
-All six corrected vectors must match their targets within 0.05g. This checks
-pose alignment and the diagonal model; it is a fit residual, not independent
-validation. The capture also rejects non-finite data, gross movement and
-bad freshness/rate. Static validation cannot distinguish all slow deliberate
-rotations from gyro bias, so physical stillness is essential.
+![Top view of the two level shoulder surfaces](wr2_torso_level_reference.png)
 
-## Mounting axes and independent validation
+The [MuJoCo torso mesh](../../wr2/descriptions/wr2/wr2.xml) places both
+turquoise faces at Z = 96 mm in the torso frame. Use one of these fixed
+faces, clear of the raised rim, and cross-check the other. Level it
+front-to-back and side-to-side. Press Enter and hold still for 10 s.
 
-Return the supported torso to its starting pose before each motion:
+The wizard applies the accelerometer fit and the nominal board mapping
+`["+Y", "-X", "+Z"]`. It computes the shortest rotation that brings the
+corrected upright specific force to torso +Z. The fixed tilt correction
+`imu.level_quat_wxyz` is applied after the axis map to **both** acceleration and
+angular velocity, before Fusion. The runtime keeps real roll and pitch on startup.
+Gravity cannot determine yaw. The board arrows establish nominal yaw and the
+next step verifies directions.
 
-1. Yaw **LEFT**, counter-clockwise viewed from above: positive torso Z.
-2. Pitch **DOWN**, nose down: positive torso Y.
-3. Roll **RIGHT**, right side down: positive torso X.
+## 3. Verify the three motion directions
 
-Each step records a 1s still baseline, then a 2s motion interval. At START,
-rotate 30–45° once and hold until STOP. Do not rotate back during capture.
-The tool subtracts the baseline gyro mean, integrates using actual timestamps,
-and checks a dominant axis and right-handed map. It keeps WildRobot's 0.5rad
-minimum angle and 0.85 dominance thresholds; these alone do not prove precise
-mount alignment.
+Return upright before each motion. Press Enter and stay still through the
+one-second baseline. After **START**, rotate once, then hold until **STOP**.
+Take about 30–45° as a guide. Do not return during the three-second capture.
 
-After calibration, return upright for the 3s Fusion initialization and a 60s
-stationary production-worker test. It checks the actual 200Hz acquisition and
-50Hz consumer, finite normalized orientation, both report ages, corrected
-gravity magnitude, gyro residual and Euler/yaw stability. Provisional bench
-targets are gravity mean error/STD ≤0.02g, gyro mean norm ≤0.02rad/s, Euler
-STD ≤0.03rad and total yaw change ≤0.05rad. These are diagnostic limits, not
-measured walking-stability bounds.
+| Motion | Expected dominant gyro axis | Positive torso axis |
+|---|---|---|
+| Turn left, counterclockwise seen from above | +Z | Z |
+| Pitch nose down | −X | Y |
+| Roll right, right side down | +Y | X |
 
-Also perform separately measured ±30° roll/pitch and a ~90° yaw turn. Compare
-the physical signs and angles with the reported orientation, then hold still
-to assess drift. This independent check is needed even when the six-pose fit
-is good. The present `verify` command checks a stationary stream; it does not
-automatically certify known-angle motion accuracy. Repeat the gyro/drift check
-at the robot's operating temperature before supported policy trials.
+The direction check uses integrated gyro vectors and actual receipt intervals.
+A reversed, too-small or ambiguous movement repeats just that step. This does
+not measure gyro sensitivity. Factory gyro scale is retained.
 
-## Run remotely from the Mac after preparation
+## 4. Return to level and verify
 
-The mounted raw test publishes the reviewed commit into a Pi worktree. Inspect
-its state and copy the `source` path; this supplies code already deployed and
-an installed runtime environment:
+Recheck the same physical surface with the level. Press Enter and keep the
+torso still for Fusion initialization and the following 60 seconds. The
+production worker samples at 200 Hz while the consumer reads at 50 Hz.
+Only a successful run installs the staged calibration atomically. Other
+hardware settings and the saved gyro capture are preserved. The wizard
+clears `timing.qualified` and never opens a motor device.
 
-```bash
-uv run --directory .worktrees/icm45686-timing --extra dev \
-  python -m wr2.tools.probe_icm45686 status --latest
-ssh -t leeygang@wrdev.local
-# On the Pi, cd to the exact source path printed above.
-wr2_cal_config=/home/leeygang/projects/WildRobot2/wr2/descriptions/wr2/motors.yml
-.venv/bin/python -m wr2.tools.calibrate_icm45686 plan --config "$wr2_cal_config"
-```
+**Use this updated runtime revision for deployment.** Earlier revisions
+do not read the new leveling quaternion. Calibration does not update an
+older active Pi checkout. Run the [full read-only test](../design/runtime.md#read-only-qualification-and-supported-trials)
+with the physical configuration before qualifying motor timing or walking.
 
-Use the canonical physical config with `--config` to preserve its servo IDs,
-zeros and board ports. If the plan reports `migration_required: true`, run
-`init` once on that file; it changes only IMU settings and clears old IMU
-calibration. Do not run `init` again after measuring values. Then run:
+## Pause, resume and results
 
-```bash
-.venv/bin/python -m wr2.tools.calibrate_icm45686 gyro --config "$wr2_cal_config"
-.venv/bin/python -m wr2.tools.calibrate_icm45686 accel --config "$wr2_cal_config"
-.venv/bin/python -m wr2.tools.calibrate_icm45686 axes --config "$wr2_cal_config"
-.venv/bin/python -m wr2.tools.calibrate_icm45686 verify --config "$wr2_cal_config" --duration 60
-```
+Press Ctrl-C while collecting or enter `q` at a prompt. Run the same Mac
+command again to resume. Accepted means, leveling and direction checks are
+saved in `.motors.yml.icm45686-progress.json` beside the Pi config. A failed
+verification keeps this progress and leaves the installed file unchanged.
+Enter `L` at the resume prompt to redo leveling and direction checks.
+Use `--restart` to discard the pending run, for example after moving the IMU
+or changing hardware. A changed configuration prevents reuse of stale progress.
 
-Accepted measurements save atomically. Rejected or interrupted calibration
-does not save partial values. Calibration clears `timing.qualified`; it never
-qualifies motor delivery, enables torque or changes training. Next run the
-[full read-only runtime](../design/runtime.md#read-only-qualification-and-supported-trials)
-with all servo buses and ONNX inference before any supported walking trial.
+The Mac stores the run manifest and downloads `summary.json` and
+`samples.json` from completed verification under
+`results/imu/icm45686_calibration/<session>/`. The summary includes the
+candidate IMU data, orientation stability, corrected gravity, residual
+gyro, drift and timing. The Pi stores the same verification files under its
+project's results directory. Standalone Pi operations (`gyro`, `accel`,
+`level`, `axes`) save individual successful stages directly. Use the wizard
+for the full staged procedure.
 
-## References and ToddlerBot comparison
+## Acceptance criteria and references
 
-Local ToddlerBot `toddlerbot/sensing/IMU.py` uses BNO08X on-chip game-vector
-fusion, a fixed mount transform and initial yaw removal. Its
-`toddlerbot/policies/calibrate.py` calibrates motor zeros using torso pitch;
-it is not a raw accelerometer/gyro calibration procedure. WR2 preserves TB's
-200Hz acquisition and 50Hz policy interface. Its explicit raw calibration is
-needed because ICM-45686 supplies unfused acceleration/gyro.
-Sensor bias, gravity in SI units and statistical capture windows do not scale
-with robot height. Existing WR2 policy normalization and timing remain unchanged.
+These are WR2 diagnostic choices for this installation.
 
-- [Fusion v1.2.11 calibration model and gyro offset correction](https://github.com/xioTechnologies/Fusion/tree/v1.2.11#sensor-calibration-models)
-- [PX4 gyro calibration](https://docs.px4.io/main/en/config/gyroscope)
-- [PX4 accelerometer calibration](https://docs.px4.io/main/en/config/accelerometer)
-- [TDK ICM-45686 datasheet, axis diagram on page 31](https://raw.githubusercontent.com/tdk-invn-oss/motion.arduino.ICM45686/main/doc/DS-000489%20ICM-45686%20v1.1.pdf)
-- [ToddlerBot paper](https://arxiv.org/abs/2502.00893)
+- Gravity samples must be separated by at least 20°. Coverage includes
+  both signs of each sensor axis with a normalized component of at least
+  0.55, plus a fit Jacobian condition number of at most 20 at initialization.
+- The fitted and independent sets must each have mean absolute gravity
+  error ≤0.01g and maximum error ≤0.02g. The fit minimizes the radial error
+  of `(accel_raw − bias) * scale` relative to 9.80665 m/s² with NumPy.
+- The mechanical correction must be tilt only and at most 10°. The motion
+  check retains WildRobot's minimum 0.5 rad excursion and 0.85 direction cosine.
+- Verification requires mean upright tilt ≤1°, roll and pitch standard
+  deviation ≤0.5° each, yaw standard deviation ≤0.03 rad, yaw change ≤0.05 rad,
+  mean gyro norm ≤0.005 rad/s and gravity mean error and standard deviation
+  ≤0.02g. The existing 160–240 Hz acquisition range and 50 ms freshness
+  bounds still apply. The test also checks valid orientation and fresh
+  consumer observations. Host timing does not measure all sensor latency.
+
+ToddlerBot's `toddlerbot/sensing/IMU.py` uses BNO08X game rotation, fixed
+mount transforms and relative yaw. WR2 preserves its interface and timing.
+The ICM returns raw vectors, so WR2 uses [ArduPilot's gravity-magnitude
+approach](https://github.com/ArduPilot/ardupilot/blob/master/libraries/AP_AccelCal/AccelCalibrator.cpp)
+and [separate mechanical leveling](https://ardupilot.org/copter/docs/common-accelerometer-calibration.html).
+The [Fusion calibration model](https://github.com/xioTechnologies/Fusion/tree/v1.2.11#sensor-calibration-models)
+is applied in SI units before conversion to Fusion inputs. These measurements
+do not depend on the robot's height or alter its training normalization.

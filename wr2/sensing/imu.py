@@ -74,16 +74,33 @@ def axis_map_to_quaternion(axis_map) -> FloatArray:
 
 
 def hardware_imu_mount(config, model_mount) -> FloatArray:
-    """Use a measured physical axis map, otherwise the exported model mount."""
+    """Map sensor axes into the torso, then apply the fixed mechanical trim."""
     imu = config.get("imu", {})
     if not isinstance(imu, dict):
         raise ValueError("imu must be a mapping")
     axis_map = imu.get("axis_map")
-    return (
+    nominal = (
         normalize_quaternion_wxyz(model_mount)
         if axis_map is None
         else axis_map_to_quaternion(axis_map)
     )
+    level = imu.get("level_quat_wxyz")
+    if level is None:
+        return nominal
+    trim = np.asarray(level, dtype=float)
+    # A stationary gravity measurement can only correct tilt. Fail closed
+    # on an inverted reference, an added yaw rotation or a missing axis map.
+    if (
+        axis_map is None
+        or trim.shape != (4,)
+        or not np.isclose(np.linalg.norm(trim), 1, atol=1e-5)
+        or abs(trim[3]) > 1e-6
+        or abs(trim[0]) < np.cos(np.deg2rad(10) / 2)
+    ):
+        raise ValueError(
+            "imu.level_quat_wxyz needs an axis map and a unit tilt correction of at most 10 degrees"
+        )
+    return quaternion_multiply_wxyz(trim, nominal)
 
 
 def quaternion_conjugate_wxyz(quaternion: npt.ArrayLike) -> FloatArray:

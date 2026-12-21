@@ -1,0 +1,102 @@
+"""Run the interactive calibration wizard on a Git-pinned Pi checkout."""
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import shlex
+import subprocess
+
+from wr2.agents.bno085_test_loop import (
+    LoopError,
+    Remote,
+    digest,
+    git,
+    publish_revision,
+    write_json,
+)
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SOURCES = (
+    "pyproject.toml",
+    "uv.lock",
+    "wr2/tools/calibrate_icm45686.py",
+    "wr2/tools/icm45686_fit.py",
+    "wr2/tools/setup_imu.py",
+    "wr2/tools/servo_setup.py",
+    "wr2/sensing/icm45686.py",
+    "wr2/sensing/icm45686_imu.py",
+    "wr2/sensing/imu.py",
+    "wr2/agents/bno085_test_loop.py",
+    "wr2/policies/walk.py",
+)
+
+
+def run_wizard(host, *, restart=False, dry_run=False):
+    remote = Remote(host=host)
+    sha = git(ROOT, "rev-parse", "HEAD")
+    if git(ROOT, "status", "--porcelain", "--", *SOURCES):
+        raise LoopError("Commit changes to the calibration sources before deployment")
+    branch = "imu-loop/icm-cal-" + sha[:12]
+    root = Path(remote.repository)
+    config = root / "wr2/descriptions/wr2/motors.yml"
+    base = Path("results/imu/icm45686_calibration")
+    source = root / base / "source" / sha
+    session = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    output = root / base / session
+    manifest = dict(
+        git_sha=sha,
+        source_hashes={name: digest(ROOT / name) for name in SOURCES},
+        host=host,
+        config=str(config),
+        source=str(source),
+        output=str(output),
+        restart=restart,
+    )
+    if dry_run:
+        print(json.dumps(manifest, indent=2))
+        return 0
+    print(f"Checking {remote.target} before deploying {sha[:12]}...", flush=True)
+    facts = remote.preflight()
+    if not all(facts.get(k) for k in ("git", "repository", "uv", "spi", "access")):
+        raise LoopError("Pi Git, runtime or SPI prerequisites missing")
+    local = ROOT / base / session
+    local.mkdir(parents=True)
+    write_json(local / "manifest.json", manifest)
+    worktree = ROOT / ".worktrees" / "icm45686-calibration" / sha
+    if not worktree.exists():
+        git(ROOT, "worktree", "add", "-b", branch, str(worktree), sha)
+    publish_revision(worktree, sha, branch, local / "git_push.log")
+    if remote.prepare(str(source), branch, manifest) != sha:
+        raise LoopError("Pi calibration revision differs from the Mac")
+    args = [
+        ".venv/bin/python",
+        "-m",
+        "wr2.tools.calibrate_icm45686",
+        "wizard",
+        "--config",
+        str(config),
+        "--output",
+        str(output),
+    ]
+    if restart:
+        args.append("--restart")
+    # Inherit the terminal for the physical level and directed-motion prompts.
+    command = "cd " + shlex.quote(str(source)) + " && exec " + shlex.join(args)
+    status = subprocess.run(
+        ["ssh", *remote.options, "-t", remote.target, command]
+    ).returncode
+    if (
+        status in (0, 1)
+        and remote.python(
+            "import sys; from pathlib import Path; print(int(Path(sys.argv[1]).is_file()))",
+            output / "summary.json",
+        )
+        == "1"
+    ):
+        for name in ("summary.json", "samples.json"):
+            remote.copy(local / name, str(output / name), download=True)
+        print(f"Verification files saved to {local}")
+    elif status == 0:
+        raise LoopError("Pi exited successfully without a verification report")
+    return status

@@ -1,11 +1,12 @@
 """Measure ICM-45686 calibration and verify the production IMU worker on the Pi.
 
-References: PX4's stationary gyro/six-position accelerometer calibration and
-x-io Fusion's bias/scale model. No servo device is opened by this tool.
+Use ArduPilot's gravity-magnitude approach and a mechanically leveled torso.
+The wizard never opens a servo device.
 """
 
 import argparse
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 import signal
@@ -22,12 +23,20 @@ from wr2.sensing.icm45686_imu import (
     sensor_kind,
     validate_imu_config,
 )
-from wr2.sensing.imu import hardware_imu_mount
+from wr2.sensing.imu import hardware_imu_mount, rotate_vector_wxyz
+from wr2.tools.icm45686_fit import (
+    AXIS_MAP,
+    CHECK_POSES,
+    FIT_POSES,
+    PoseError,
+    coverage_hint,
+    diagonal_hint,
+    duplicate,
+    fit_accelerometer,
+    level_correction,
+)
 from wr2.tools.servo_setup import DEFAULT_CONFIG, save_config
 from wr2.tools.setup_imu import infer_axis, MOTIONS
-
-
-POSES = ("+X", "-X", "+Y", "-Y", "+Z", "-Z")
 
 
 def capture(sensor, seconds, clock=time.monotonic, sleep=time.sleep):
@@ -56,14 +65,20 @@ def capture(sensor, seconds, clock=time.monotonic, sleep=time.sleep):
             )
             count += 1
         sleep(0.0005)
-    if count < 160 * seconds:
-        raise RuntimeError("Calibration requires at least 160 fresh samples/s")
-    if clock() - rows[count - 1, 0] > MAX_SAMPLE_GAP_S:
-        raise RuntimeError("Calibration stream stalled at the end of capture")
+    if not 160 * seconds <= count <= 240 * seconds:
+        raise RuntimeError("Calibration requires 160–240 fresh samples/s")
+    if (
+        not np.isfinite(rows[:count]).all()
+        or not 0 <= rows[0, 0] - start <= MAX_SAMPLE_GAP_S
+        or not 0 <= clock() - rows[count - 1, 0] <= MAX_SAMPLE_GAP_S
+    ):
+        raise RuntimeError(
+            "Invalid calibration data or stream stalled at capture boundary"
+        )
     return rows[:count]
 
 
-def stationary(rows):
+def stationary(rows, gyro_bias=None):
     accel, gyro = rows[:, 1:4], rows[:, 4:7]
     if not np.isfinite(accel).all() or not np.isfinite(gyro).all():
         raise ValueError("Non-finite calibration sample")
@@ -74,37 +89,14 @@ def stationary(rows):
         or np.linalg.norm(gyro.mean(axis=0)) > 0.1
     ):
         raise ValueError("Stationary gravity/gyro outside calibration limits")
+    if gyro_bias is not None and (
+        np.linalg.norm(gyro.mean(axis=0) - gyro_bias) > 0.015
+        or np.linalg.norm(accel[-20:].mean(axis=0) - accel[:20].mean(axis=0))
+        > 0.01 * GRAVITY
+        or np.max(np.linalg.norm(gyro - gyro_bias, axis=1)) > 0.05
+    ):
+        raise ValueError("Motion detected during capture")
     return accel.mean(axis=0), gyro.mean(axis=0)
-
-
-def fit_accelerometer(means):
-    """a_corrected = (a_raw - bias) * scale, using opposite gravity poses."""
-    values = np.asarray([means[p] for p in POSES], dtype=float)
-    if values.shape != (6, 3) or not np.isfinite(values).all():
-        raise ValueError("Need six finite three-vector pose means")
-    positive = np.asarray([values[2 * i, i] for i in range(3)])
-    negative = np.asarray([values[2 * i + 1, i] for i in range(3)])
-    span = positive - negative
-    if np.any(span < 1.6 * GRAVITY):
-        raise ValueError(
-            "Wrong accelerometer pose or polarity; each selected positive axis must point UP"
-        )
-    bias, scale = (positive + negative) / 2, 2 * GRAVITY / span
-    IcmCalibration.load(
-        {
-            "calibration": {
-                "accel_bias_m_s2": bias.tolist(),
-                "accel_scale": scale.tolist(),
-            }
-        }
-    )
-    target = np.repeat(np.eye(3), 2, axis=0) * np.tile([1, -1], 3)[:, None] * GRAVITY
-    residual = np.linalg.norm((values - bias) * scale - target, axis=1)
-    if np.max(residual) > 0.05 * GRAVITY:
-        raise ValueError(
-            "Six-pose residual exceeds 0.05g; align the marked sensor axes vertically and repeat"
-        )
-    return bias.tolist(), scale.tolist(), (residual / GRAVITY).tolist()
 
 
 def load_config(path):
@@ -129,6 +121,7 @@ def initialize(path):
         },
     )
     imu.pop("axis_map_measurements", None)
+    imu.pop("level_quat_wxyz", None)
     config["spi"] = dict(DEFAULT_SPI)
     timing = config.setdefault("timing", {})
     timing["qualified"] = False
@@ -141,8 +134,7 @@ def plan(path):
     config = load_config(path)
     validate_imu_config(config)
     imu = config.get("imu", {})
-    if imu.get("axis_map") is not None:
-        hardware_imu_mount(config, [1, 0, 0, 0])
+    hardware_imu_mount(config, [1, 0, 0, 0])
     values = imu.get("calibration") or {}
     return dict(
         read_only=True,
@@ -155,34 +147,178 @@ def plan(path):
             for key in ("gyro_bias_rad_s", "accel_bias_m_s2", "accel_scale")
         },
         saved_axis_map=imu.get("axis_map"),
+        saved_level_quat_wxyz=imu.get("level_quat_wxyz"),
+        expected_axis_map=AXIS_MAP,
         procedure=[
             dict(
                 command="gyro",
-                measure="Sensor-frame zero-rate bias, rad/s",
-                how="Keep the supported torso still at operating temperature; 10s settling + 10s capture.",
+                how="Reuse saved gyro bias or measure it while stationary for 10s after 10s warm-up.",
             ),
             dict(
                 command="accel",
-                measure="Sensor-frame bias in m/s^2 and dimensionless per-axis scale",
-                how="Rotate the whole supported torso so printed +X, -X, +Y, -Y, +Z, -Z point UP; settle 1s and capture 3s each.",
+                how="Hold at least 9 distinct supported orientations and 3 new check poses. No exact angles needed.",
+            ),
+            dict(
+                command="level",
+                how="Level a flat shoulder surface in both directions. Hold still for 10s.",
             ),
             dict(
                 command="axes",
-                measure="Right-handed sensor-to-torso signed axis map",
-                how="Torso +X forward/+Y left/+Z up: yaw LEFT, pitch DOWN, roll RIGHT by 30-45 degrees; 1s baseline + 2s motion each.",
+                how="Confirm left yaw, nose down and right roll. Only direction and sufficient motion matter.",
             ),
             dict(
                 command="verify",
-                measure="Fused orientation stability and freshness",
-                how="Return to supported upright, hold still for initialization, then test the actual 200Hz worker with a 50Hz consumer for 60s.",
+                how="Return to level. Test the 200Hz worker with a 50Hz consumer for 60s.",
             ),
         ],
-        assumptions="The axis-map solver requires sensor axes parallel to torso axes up to a signed permutation; these commands never open servo devices.",
-        validation="Use independent known-angle tilt/yaw turns after calibration; static poses do not measure gyro scale or absolute heading.",
     )
 
 
-def calibrate(path, operation, factory=Icm45686, input_fn=input, sleep=time.sleep):
+def prompt(input_fn, message):
+    response = input_fn(message + " [Enter to continue, q to quit] ").strip().lower()
+    if response == "q":
+        raise KeyboardInterrupt
+    return response
+
+
+def measure_gyro(sensor, sleep):
+    print("Hold STILL for 10s warm-up and 10s capture.", flush=True)
+    sleep(10)
+    rows = capture(sensor, 10)
+    _, bias = stationary(rows)
+    return dict(
+        gyro_bias_rad_s=bias.tolist(),
+        gyro_temperature_c=float(rows[:, 7].mean()),
+        gyro_sample_count=len(rows),
+        gyro_std_rad_s=rows[:, 4:7].std(axis=0).tolist(),
+        gyro_capture_rate_hz=float((len(rows) - 1) / (rows[-1, 0] - rows[0, 0])),
+        gyro_max_inter_report_gap_s=float(np.diff(rows[:, 0]).max()),
+        gyro_measured_at=datetime.now().isoformat(timespec="seconds"),
+    )
+
+
+def collect_poses(sensor, bias, state, checkpoint, input_fn):
+    """Ignore transitions, then retain one stationary mean per distinct pose."""
+    fit, checks = state["fit"], state["checks"]
+    while True:
+        if len(checks) == CHECK_POSES:
+            try:
+                result = fit_accelerometer(fit, checks)
+                print(
+                    f"Gravity fit passed. Worst independent error {max(result['accel_validation_errors_g']):.4f}g."
+                )
+                return result
+            except PoseError as error:
+                print(error)
+                if error.group == "fit":
+                    prompt(
+                        input_fn,
+                        "Replace the worst fit pose and collect fresh independent checks.",
+                    )
+                    fit.pop(error.index)
+                else:
+                    prompt(
+                        input_fn,
+                        "Keep the fit fixed and repeat all three independent checks.",
+                    )
+                checks.clear()
+                checkpoint()
+        hint = coverage_hint(fit)
+        group = fit if hint else checks
+        label = "fit" if hint else "independent check"
+        if not hint:
+            hint = diagonal_hint(fit + checks)
+        print(
+            f"Waiting for a new {label} pose. Try {hint}. "
+            "Support it and hold still for about 4s.",
+            flush=True,
+        )
+        last_message = None
+        while True:
+            try:
+                preview, _ = stationary(capture(sensor, 0.5), bias)
+                if duplicate(preview, fit + checks):
+                    raise ValueError("Already covered. Move to a different orientation")
+                print("Stable. Capturing for 3s...", flush=True)
+                mean, _ = stationary(capture(sensor, 3), bias)
+                if np.linalg.norm(preview - mean) > 0.01 * GRAVITY or duplicate(
+                    mean, fit + checks
+                ):
+                    raise ValueError("Pose changed. Hold still in a new orientation")
+                break
+            except ValueError as error:
+                if str(error) != last_message:
+                    print(str(error), flush=True)
+                    last_message = str(error)
+        group.append(mean.tolist())
+        checkpoint()
+        print(
+            f"Accepted {label} pose {len(group)}. {len(fit)} fit, {len(checks)} check.",
+            flush=True,
+        )
+
+
+def measure_level(sensor, cal, input_fn):
+    while True:
+        prompt(
+            input_fn,
+            "Level the fixed shoulder surface front-to-back and side-to-side. Hold still for 10s.",
+        )
+        try:
+            mean, _ = stationary(capture(sensor, 10), cal.gyro_bias)
+            trim = level_correction(mean, cal)
+            print(
+                f"Fixed tilt correction {np.rad2deg(2 * np.arctan2(np.linalg.norm(trim[1:]), trim[0])):.2f} degrees."
+            )
+            return trim
+        except ValueError as error:
+            print(f"Repeat leveling. {error}", flush=True)
+
+
+def check_directions(sensor, config, input_fn, measured, checkpoint):
+    """Confirm the known board mounting using the signed torso rotation axes."""
+    mount = hardware_imu_mount(config, [1, 0, 0, 0])
+    cal = IcmCalibration.load(config["imu"])
+    for name, instruction in MOTIONS:
+        index = "xyz".index(name[-1])
+        while name not in measured:
+            prompt(
+                input_fn,
+                f"Return upright and keep still. Prepare to {instruction} once after START.",
+            )
+            try:
+                _, bias = stationary(capture(sensor, 1), cal.gyro_bias)
+                print(f"START. {instruction}, then hold until STOP (3s).", flush=True)
+                rows = capture(sensor, 3)
+                print("STOP.", flush=True)
+                label, axis, _ = infer_axis(rows[:, 0], rows[:, 4:7], bias)
+                torso = rotate_vector_wxyz(mount, axis)
+                if label != AXIS_MAP[index] or torso[index] < 0.85:
+                    raise ValueError(
+                        f"Observed {label}, expected {AXIS_MAP[index]}. Check the direction and mounting."
+                    )
+                measured[name] = axis.tolist()
+                print(f"Passed {name} with sensor {label}.")
+            except ValueError as error:
+                print(f"Repeat this direction. {error}")
+        checkpoint()
+
+
+def calibrate(
+    path,
+    operation,
+    factory=Icm45686,
+    input_fn=input,
+    sleep=time.sleep,
+    *,
+    output=None,
+    restart=False,
+):
+    """Stage wizard measurements beside the Pi config. Only passing candidates are installed."""
+    from wr2.agents.bno085_test_loop import write_json
+
+    path = Path(path).resolve()
+    original = path.read_bytes()
     config = load_config(path)
     if config.get("imu", {}).get("sensor") != "icm45686":
         raise ValueError(
@@ -190,101 +326,136 @@ def calibrate(path, operation, factory=Icm45686, input_fn=input, sleep=time.slee
         )
     validate_imu_config(config)
     imu = config["imu"]
+    values = imu.get("calibration") or {"schema_version": 1}
+    imu["calibration"] = values
+    wizard = operation == "wizard"
+    progress = path.with_name("." + path.name + ".icm45686-progress.json")
+    state = dict(
+        config_sha256=hashlib.sha256(original).hexdigest(),
+        fit=[],
+        checks=[],
+        directions={},
+    )
+    if operation in ("wizard", "accel") and progress.exists() and not restart:
+        saved = json.loads(progress.read_text())
+        if saved["config_sha256"] != state["config_sha256"]:
+            raise ValueError(
+                "Hardware config changed since the last capture. Inspect it and use --restart to start fresh."
+            )
+        state = saved
+        print(
+            f"Resuming {len(state['fit'])} fit and {len(state['checks'])} check poses."
+        )
+
+    def checkpoint():
+        if wizard or operation == "accel":
+            write_json(progress, state)
+
     sensor = factory(config["spi"])
-    measured = {}
     try:
         sensor.open()
-        if operation == "gyro":
+        if restart:
+            checkpoint()
+        if wizard:
             print(
-                "Hold the sensor STILL; warming up for 10s, then capturing 10s.",
+                "Connected to ICM-45686. Keep motor power off and support the torso. Ctrl-C pauses the wizard.",
                 flush=True,
             )
-            sleep(10)
-            rows = capture(sensor, 10)
-            _, bias = stationary(rows)
-            measured = {
-                "gyro_bias_rad_s": bias.tolist(),
-                "gyro_temperature_c": float(rows[:, 7].mean()),
-                "gyro_sample_count": len(rows),
-                "gyro_std_rad_s": rows[:, 4:7].std(axis=0).tolist(),
-                "gyro_capture_rate_hz": float(
-                    (len(rows) - 1) / (rows[-1, 0] - rows[0, 0])
-                ),
-                "gyro_max_inter_report_gap_s": float(np.diff(rows[:, 0]).max()),
-            }
-        elif operation == "accel":
-            means = {}
-            for pose in POSES:
-                while True:
-                    answer = input_fn(
-                        f"Printed sensor {pose} UP: support the torso, hold still, Enter to capture (q quits): "
-                    )
-                    if answer.strip().lower() == "q":
-                        raise KeyboardInterrupt
-                    sleep(1)
-                    mean, _ = stationary(capture(sensor, 3))
-                    index = int(np.argmax(np.abs(mean)))
-                    observed = ("+" if mean[index] > 0 else "-") + "XYZ"[index]
-                    print(
-                        f"Measured raw accel XYZ={mean.tolist()} m/s^2; dominant gravity axis={observed}",
-                        flush=True,
-                    )
-                    if observed == pose:
-                        means[pose] = mean.tolist()
-                        break
-                    print(
-                        f"Wrong pose: expected {pose}. Reorient and repeat this pose.",
-                        flush=True,
-                    )
-            bias, scale, residual = fit_accelerometer(means)
-            measured = {
-                "accel_bias_m_s2": bias,
-                "accel_scale": scale,
-                "accel_pose_means_m_s2": means,
-                "accel_pose_residual_g": residual,
-            }
-        elif operation == "axes":
-            labels, measurements = {}, {}
-            for body_axis, motion in MOTIONS:
-                input_fn(
-                    f"Supported robot: prepare {motion}, return to start and hold still. Press Enter: "
-                )
-                baseline = capture(sensor, 1)
-                _, bias = stationary(baseline)
-                print(
-                    f"START: {motion} 30–45 degrees once, then HOLD for the rest of 2s.",
-                    flush=True,
-                )
-                rows = capture(sensor, 2)
-                times = rows[:, 0]
-                # Subtract a fresh stationary bias for directed-axis identification.
-                label, axis, angle = infer_axis(times, rows[:, 4:7], bias)
-                print(
-                    f"STOP: {body_axis} = {label}, rotation {np.rad2deg(angle):.1f} degrees",
-                    flush=True,
-                )
-                labels[body_axis], measurements[body_axis] = label, axis.tolist()
-            from wr2.sensing.imu import axis_map_to_quaternion
+            if "gyro" in state:
+                values.update(state["gyro"])
+            if values.get("gyro_bias_rad_s") is None:
+                prompt(input_fn, "No saved gyro bias. Keep the torso still for 20s.")
+                state["gyro"] = measure_gyro(sensor, sleep)
+                values.update(state["gyro"])
+                checkpoint()
+            else:
+                print("Reusing gyro bias (rad/s)", values["gyro_bias_rad_s"])
+        elif operation == "gyro":
+            values.update(measure_gyro(sensor, sleep))
 
-            mapping = [labels[k] for k in ("body_x", "body_y", "body_z")]
-            axis_map_to_quaternion(mapping)
-            imu.update(axis_map=mapping, axis_map_measurements=measurements)
+        if wizard or operation == "accel":
+            if values.get("gyro_bias_rad_s") is None:
+                raise ValueError("Measure gyro bias first or use wizard")
+            if len(state["checks"]) < CHECK_POSES:
+                prompt(
+                    input_fn,
+                    f"[1/4] Accelerometer. Move between supported poses in any order. "
+                    f"Collect at least {FIT_POSES} fit and {CHECK_POSES} check poses.",
+                )
+            fitted = collect_poses(
+                sensor, IcmCalibration.load(imu).gyro_bias, state, checkpoint, input_fn
+            )
+            values.pop("accel_pose_means_m_s2", None)
+            values.pop("accel_pose_residual_g", None)
+            values.update(fitted)
+            imu.pop("level_quat_wxyz", None)
+            imu.pop("axis_map_measurements", None)
+            imu["axis_map"] = None
+
+        if wizard or operation in ("level", "axes"):
+            cal = IcmCalibration.load(imu)
+            if not cal.calibrated:
+                raise ValueError(
+                    "Measure gyro and accelerometer before checking mounting"
+                )
+            imu["axis_map"] = AXIS_MAP.copy()
+            if wizard or operation == "level":
+                print("[2/4] Mechanical upright reference.")
+                if (
+                    "level" in state
+                    and prompt(
+                        input_fn, "Resume with saved leveling or type L to level again."
+                    )
+                    == "l"
+                ):
+                    state.pop("level")
+                    state["directions"].clear()
+                    checkpoint()
+                if "level" not in state:
+                    state["level"] = measure_level(sensor, cal, input_fn)
+                    checkpoint()
+                imu["level_quat_wxyz"] = state["level"]
+                imu.pop("axis_map_measurements", None)
+            if wizard or operation == "axes":
+                print(
+                    "[3/4] Confirm rotation directions. Aim for about 30–45 degrees. No precise angle required."
+                )
+                check_directions(
+                    sensor, config, input_fn, state["directions"], checkpoint
+                )
+                imu["axis_map_measurements"] = state["directions"]
     finally:
         sensor.close()
-    if operation != "axes":
-        values = imu.setdefault("calibration", {"schema_version": 1})
-        values.update(
-            measured, measured_at=datetime.now().isoformat(timespec="seconds")
-        )
-        IcmCalibration.load(imu)
+
     config.setdefault("timing", {})["qualified"] = False
+    if wizard:
+        prompt(
+            input_fn,
+            "[4/4] Return to the mechanically level pose. Keep still for initialization and 60s verification.",
+        )
+        report = verify(path, 60.0, output, candidate=config)
+        if not report["passed"]:
+            print("Verification failed. Progress retained. Run wizard again to retry.")
+            return False
+    if path.read_bytes() != original:
+        raise RuntimeError(
+            "The hardware file changed during calibration. No changes saved."
+        )
     save_config(path, config)
-    print(json.dumps(imu, indent=2))
+    if wizard or operation == "accel":
+        progress.unlink(missing_ok=True)
+    if wizard:
+        print(
+            f"Calibration verified and saved to {path}. Motor timing remains unqualified."
+        )
+    else:
+        print(json.dumps(imu, indent=2))
+    return True
 
 
-def verify(path, duration=60.0, output=None):
+def verify(path, duration=60.0, output=None, *, candidate=None):
     """Stationary 50Hz consumer check of the production 200Hz worker, no motors."""
-    config = load_config(path)
+    config = load_config(path) if candidate is None else candidate
     validate_imu_config(config)
     if config.get("imu", {}).get("sensor") != "icm45686":
         raise ValueError("Configure imu.sensor: icm45686 first")
@@ -293,7 +464,20 @@ def verify(path, duration=60.0, output=None):
     )
     output.mkdir(parents=True, exist_ok=False)
     worker = make_imu_worker(config, hardware_imu_mount(config, [1, 0, 0, 0]))
-    rows, errors, rate = [], [], None
+    # Keep a bounded numeric history while the worker runs. Convert it after
+    # shutdown, just like the raw probe that eliminated full GC stalls on Pi.
+    diagnostics = (
+        "sample_count",
+        "max_sample_gap_s",
+        "sample_interval_s",
+        "acceleration_norm_g",
+        "acceleration_error_deg",
+        "accelerometer_ignored",
+        "acceleration_recovery",
+        "angular_rate_recovery",
+    )
+    buffer = np.zeros((int(np.ceil(duration * 50)) + 2, 12 + len(diagnostics)))
+    count, errors, rate = 0, [], None
     print(
         "Hold the mounted robot STILL. Waiting for Fusion's 3-second initialization...",
         flush=True,
@@ -310,7 +494,8 @@ def verify(path, duration=60.0, output=None):
         last = None
         tick = begin
         while time.monotonic() - begin < duration:
-            reading, now = worker.read(), time.monotonic()
+            reading, diag = worker.read(with_diagnostics=True)
+            now = time.monotonic()
             if reading is None:
                 raise RuntimeError("Production IMU reading is missing")
             ages = now - np.asarray([reading.quaternion_time_s, reading.gyro_time_s])
@@ -334,18 +519,22 @@ def verify(path, duration=60.0, output=None):
                 )
             if gyro.shape != (3,) or not np.isfinite(gyro).all():
                 raise RuntimeError("Production IMU gyro is invalid")
-            if last is not None and reading.gyro_time_s <= last:
+            if reading.quaternion_time_s != reading.gyro_time_s or (
+                last is not None and reading.gyro_time_s <= last
+            ):
                 raise RuntimeError("50Hz consumer did not receive a fresh IMU report")
+            if not np.isfinite(diag.get("acceleration_norm_g", np.nan)):
+                raise RuntimeError("Missing finite corrected acceleration norm")
             last = reading.gyro_time_s
-            rows.append(
-                dict(
-                    host_s=now,
-                    sample_s=last,
-                    quaternion_wxyz=quaternion.tolist(),
-                    gyro_torso_rad_s=gyro.tolist(),
-                    diagnostics=dict(worker.diagnostics),
-                )
+            buffer[count] = (
+                now,
+                last,
+                *quaternion,
+                *gyro,
+                *diag.get("residual_gyro_bias_rad_s", (0, 0, 0)),
+                *(diag.get(key, 0) for key in diagnostics),
             )
+            count += 1
             tick += 0.02
             time.sleep(max(0, tick - time.monotonic()))
         rate = (worker.diagnostics["sample_count"] - initial_count) / (
@@ -358,10 +547,38 @@ def verify(path, duration=60.0, output=None):
     finally:
         try:
             worker.close()
+            if getattr(worker, "error", None) and not errors:
+                errors.append(worker.error)
         except Exception as error:
             errors.append("Cleanup failed: " + str(error))
     from wr2.policies.walk import torso_euler
 
+    calibrated = IcmCalibration.load(config["imu"]).calibrated
+    rows = []
+    for entry in buffer[:count]:
+        values = dict(zip(diagnostics, entry[12:].tolist()))
+        values.update(
+            sensor="icm45686",
+            calibrated=calibrated,
+            initialising=False,
+            sample_count=int(values["sample_count"]),
+        )
+        for key in (
+            "accelerometer_ignored",
+            "acceleration_recovery",
+            "angular_rate_recovery",
+        ):
+            values[key] = bool(values[key])
+        values["residual_gyro_bias_rad_s"] = entry[9:12].tolist()
+        rows.append(
+            dict(
+                host_s=float(entry[0]),
+                sample_s=float(entry[1]),
+                quaternion_wxyz=entry[2:6].tolist(),
+                gyro_torso_rad_s=entry[6:9].tolist(),
+                diagnostics=values,
+            )
+        )
     measured = {}
     if not rows:
         errors.append("No initialized IMU observations were captured")
@@ -372,38 +589,42 @@ def verify(path, duration=60.0, output=None):
         gravity = np.asarray(
             [r["diagnostics"].get("acceleration_norm_g", np.nan) for r in rows]
         )
-        if not np.isfinite(gravity).all():
-            errors.append("Missing finite corrected acceleration norm")
-        elif abs(gravity.mean() - 1.0) > 0.02 or gravity.std() > 0.02:
+        if abs(gravity.mean() - 1.0) > 0.02 or gravity.std() > 0.02:
             errors.append("Corrected stationary gravity exceeds 0.02g mean error / STD")
         measured = dict(
             count=len(rows),
+            mean_roll_pitch_deg=np.rad2deg(euler[:, :2].mean(axis=0)).tolist(),
             euler_std_rad=euler.std(axis=0).tolist(),
             yaw_drift_rad=float(euler[-1, 2] - euler[0, 2]),
+            max_observation_age_s=float(np.max(buffer[:count, 0] - buffer[:count, 1])),
             max_sample_gap_s=worker.diagnostics.get("max_sample_gap_s"),
             acquisition_rate_hz=rate,
             gyro_mean_rad_s=np.mean(
                 [r["gyro_torso_rad_s"] for r in rows], axis=0
             ).tolist(),
-            corrected_gravity_norm_mean_g=float(gravity.mean())
-            if np.isfinite(gravity).all()
-            else None,
-            corrected_gravity_norm_std_g=float(gravity.std())
-            if np.isfinite(gravity).all()
-            else None,
+            corrected_gravity_norm_mean_g=float(gravity.mean()),
+            corrected_gravity_norm_std_g=float(gravity.std()),
         )
         if len(rows) < 0.9 * 50 * duration:
             errors.append("Too few 50Hz observations")
-        if np.max(euler.std(axis=0)) > 0.03 or abs(measured["yaw_drift_rad"]) > 0.05:
+        if np.max(euler[:, :2].std(axis=0)) > np.deg2rad(0.5):
+            errors.append("Roll/pitch standard deviation exceeds 0.5 degrees")
+        if (
+            config["imu"].get("level_quat_wxyz") is not None
+            and np.linalg.norm(measured["mean_roll_pitch_deg"]) > 1
+        ):
             errors.append(
-                "Stationary attitude stability/drift exceeds 0.03rad STD / 0.05rad yaw change"
+                "Upright tilt exceeds 1 degree. Recheck the mechanical reference"
             )
-        if np.linalg.norm(measured["gyro_mean_rad_s"]) > 0.02:
-            errors.append("Stationary corrected gyro exceeds 0.02rad/s")
-    if (
-        not IcmCalibration.load(config["imu"]).calibrated
-        or config["imu"].get("axis_map") is None
-    ):
+        if euler[:, 2].std() > 0.03 or abs(measured["yaw_drift_rad"]) > 0.05:
+            errors.append(
+                "Yaw standard deviation exceeds 0.03rad or yaw drift exceeds 0.05rad"
+            )
+        if np.linalg.norm(measured["gyro_mean_rad_s"]) > 0.005:
+            errors.append("Stationary corrected gyro exceeds 0.005rad/s")
+        if not 0 < (measured["max_sample_gap_s"] or 0) <= MAX_SAMPLE_GAP_S:
+            errors.append("Invalid acquisition gap or gap exceeds 50ms")
+    if not calibrated or config["imu"].get("axis_map") is None:
         errors.append("Gyro, accelerometer and mounted robot axes must all be measured")
     result = dict(
         passed=not errors,
@@ -423,16 +644,45 @@ def verify(path, duration=60.0, output=None):
 
 
 def main():
+    from wr2.agents.bno085_test_loop import LoopError
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "operation", choices=("plan", "init", "gyro", "accel", "axes", "verify")
+        "operation",
+        choices=("plan", "init", "gyro", "accel", "level", "axes", "verify", "wizard"),
     )
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument(
+        "--host", help="Launch the interactive wizard from the Mac on wrdev.local"
+    )
+    parser.add_argument(
+        "--restart",
+        action="store_true",
+        help="Start a fresh pose set instead of resuming progress",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show remote deployment without SSH or Git publication",
+    )
     parser.add_argument("--duration", type=float, default=60.0)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if not np.isfinite(args.duration) or args.duration <= 0:
         parser.error("duration must be finite and positive")
+    if args.host and (args.operation != "wizard" or args.config or args.output):
+        parser.error(
+            "--host uses the Pi's physical motors.yml and automatic results directory with wizard"
+        )
+    if args.dry_run and not args.host:
+        parser.error("--dry-run requires wizard --host. Use plan for local inspection")
+    if args.restart and args.operation not in ("wizard", "accel"):
+        parser.error("--restart requires wizard or accel")
+    if args.operation != "verify" and args.duration != 60.0:
+        parser.error(
+            "--duration is for standalone verify. The wizard always verifies for 60s"
+        )
+    args.config = args.config or DEFAULT_CONFIG
 
     def stop(signum, frame):
         raise KeyboardInterrupt(f"Received signal {signum}")
@@ -440,6 +690,12 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, stop)
     try:
+        if args.host:
+            from wr2.tools.icm45686_remote import run_wizard
+
+            raise SystemExit(
+                run_wizard(args.host, restart=args.restart, dry_run=args.dry_run)
+            )
         if args.operation == "plan":
             print(json.dumps(plan(args.config), indent=2))
         elif args.operation == "init":
@@ -447,11 +703,16 @@ def main():
         elif args.operation == "verify":
             if not verify(args.config, args.duration, args.output)["passed"]:
                 raise SystemExit(1)
+        elif args.operation in ("wizard", "accel"):
+            if not calibrate(
+                args.config, args.operation, output=args.output, restart=args.restart
+            ):
+                raise SystemExit(1)
         else:
             calibrate(args.config, args.operation)
     except (KeyboardInterrupt, EOFError):
         parser.exit(130, "ICM-45686 calibration interrupted\n")
-    except (ValueError, RuntimeError) as error:
+    except (ValueError, RuntimeError, OSError, LoopError) as error:
         parser.exit(1, f"ICM-45686: {error}\n")
 
 

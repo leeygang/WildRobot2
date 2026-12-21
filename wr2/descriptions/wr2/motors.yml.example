@@ -44,9 +44,11 @@ motors:
 
 imu:
   sensor: icm45686
-  # Run wr2.tools.calibrate_icm45686 for bias/scales and robot axes.
+  # Run wr2.tools.calibrate_icm45686 wizard for gravity fit, level and direction checks.
   # null uses the model mount for read-only checks; measured axes are required to arm.
   axis_map: null
+  # Fixed tilt correction in the nominal torso frame, applied after axis_map.
+  level_quat_wxyz: null
   calibration:
     schema_version: 1
     gyro_bias_rad_s: null

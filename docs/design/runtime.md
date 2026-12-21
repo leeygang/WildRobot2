@@ -103,8 +103,9 @@ The full trained
 joint range must fit the electrical 0–1000-unit range. Check all 21 mappings,
 including the new hip-yaw, neck and head joints. Measure each zero against the
 corresponding physical joint's model-zero pose. The sensor-to-torso quaternion
-defaults to the bundle/model. A measured `imu.axis_map` in `motors.yml` supplies
-the physical mounting transform after [IMU setup](../hardware/setup_imu.md).
+defaults to the bundle/model. The [mounted calibration wizard](../hardware/icm45686_calibration.md)
+verifies the physical `imu.axis_map` in `motors.yml` and measures a fixed
+`imu.level_quat_wxyz` tilt correction in the nominal torso frame.
 
 Three bus owners operate independently at 115200 baud with a 6/6/9-servo split.
 They round-robin encoders, stagger temperature/voltage/torque-enable reads and

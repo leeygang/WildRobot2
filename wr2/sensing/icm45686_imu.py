@@ -181,10 +181,12 @@ class Icm45686Worker:
                     self.error + "; " + cleanup_error if self.error else cleanup_error
                 )
 
-    def read(self):
+    def read(self, *, with_diagnostics=False):
         if self.error:
             raise RuntimeError("ICM-45686 worker failed: " + self.error)
         with self.lock:
+            if with_diagnostics:
+                return self.latest, self.diagnostics
             return self.latest
 
     def close(self):
