@@ -50,10 +50,11 @@ robot axes or dynamic accuracy. No bench calibration is silently installed.
 ## Run calibration from the Mac
 
 For an individual measurement, use the [one-test menu](icm45686_calibration.md#repeat-one-calibration-with-the-joints-at-zero).
-Support WR2 and select **3** for front-to-back level or **4** for left-to-right
-level. At the servo prompt, keep motor power off and type **s** to skip
-zeroing, or turn on motor power and press **Enter** to hold the 19 leg,
-waist and arm servos at zero. The menu always skips `neck_yaw` and
+Support WR2 securely. For any test, keep motor power off and type **s** at
+the servo prompt to skip zeroing, or turn on motor power and press **Enter**
+to zero the 19 leg, waist and arm servos. Only **3** (front-to-back level)
+and **4** (left-to-right level) hold zero during the measurement.
+The menu always skips `neck_yaw` and
 `head_pitch`. Back at the main menu, press **s** to save and **q** to quit.
 
 Keep the board mounted with printed +Y forward, +X right and +Z up. Review

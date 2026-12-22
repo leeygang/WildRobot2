@@ -5,6 +5,7 @@ import json
 import signal
 import subprocess
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -168,6 +169,40 @@ def test_level_skip_never_needs_servo_setup_or_touches_a_bus(rig, monkeypatch):
     assert captures == [10, 10]
     assert tool.load_config(path)["imu"]["level_quat_wxyz"][2] < 0
     assert all(not b.commands for b in buses.values())
+
+
+@pytest.mark.parametrize(
+    "key, operation",
+    [
+        ("1", "measure_gyro"),
+        ("2", "collect_poses"),
+        ("5", "check_directions"),
+        ("6", "verify"),
+    ],
+)
+def test_skip_runs_selected_imu_test_without_servo_setup(
+    rig, monkeypatch, key, operation
+):
+    path, config, buses = rig
+    config.pop("motors")
+    config.pop("boards")
+    config["imu"].update(axis_map=tool.AXIS_MAP, level_quat_wxyz=[1, 0, 0, 0])
+    path.write_text(yaml.safe_dump(config))
+    before = path.read_bytes()
+    measurement = Mock(return_value={"passed": True} if key == "6" else {})
+    monkeypatch.setattr(tool, operation, measurement)
+    monkeypatch.setattr(
+        servo_zero, "zero_targets", lambda *_: pytest.fail("Checked servos")
+    )
+    monkeypatch.setattr(
+        servo_setup, "open_bus", lambda *_: pytest.fail("Opened servo bus")
+    )
+    commands = [key, "s"]
+    if key in ("1", "6"):
+        commands.append("")  # Confirm the stationary measurement.
+    run_menu(path, [*commands, "q"])
+    measurement.assert_called_once()
+    assert path.read_bytes() == before and all(not b.commands for b in buses.values())
 
 
 def test_skip_applies_to_one_level_capture_only(rig, monkeypatch):
