@@ -801,9 +801,9 @@ def calibration_menu(
             prompt(
                 input_fn,
                 "Support WR2 securely with the limbs free to move. Stop other motor controllers.\n"
-                "Turn on servo power. All joints will move to their calibrated zeros.\n"
+                f"Turn on servo power. {len(targets)} joints will move to zero. Neck and head are skipped.\n"
                 "Keep supporting the robot when torque releases. Press q to return to the menu.",
-                enter="move all servos to zero",
+                enter=f"move {len(targets)} servos to zero",
             )
             if path.read_bytes() != original:
                 raise RuntimeError(
@@ -1114,7 +1114,7 @@ def main():
     parser.add_argument(
         "--one-test",
         action="store_true",
-        help="Show the calibration menu. Each selected test moves all servos to measured zero first.",
+        help="Show the calibration menu. Zero the legs, waist and arms before each test. Skip neck and head.",
     )
     parser.add_argument(
         "--host", help="Launch the interactive wizard from the Mac on wrdev.local"

@@ -69,7 +69,7 @@ def run_wizard(host, *, restart=False, resume=False, dry_run=False, one_test=Fal
     )
     if one_test:
         print(
-            "One-test mode moves all servos to zero before a selected test. Support WR2 securely."
+            "Support WR2 securely. Each test zeros the legs, waist and arms. Neck and head are skipped."
         )
     facts = remote.preflight()
     if not all(facts.get(k) for k in ("git", "repository", "uv", "spi", "access")):
