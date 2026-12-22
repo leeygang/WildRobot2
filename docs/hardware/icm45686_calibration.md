@@ -15,11 +15,17 @@ uv run --extra dev python -m wr2.tools.calibrate_icm45686 wizard --host wrdev.lo
 
 The menu reads the **Pi’s installed** `motors.yml`. It can also use the
 accelerometer fit from a paused wizard after the three check poses pass.
-You do not need to repeat those poses to set a new level. **Leveling can
-run with motor power off.** Powered tests use 19 joints across the legs,
-waist and arms. They skip
-`neck_yaw` and `head_pitch` even if their zeros are set. Their zeros may
-stay unset and those servos can be disconnected.
+You do not need to repeat those poses to set a new level.
+
+**All six tests can run with motor power off.** At the servo prompt, type
+**s** and press Enter to skip zeroing for this test. The wizard bypasses
+servo configuration checks and leaves the servo buses untouched. Press
+**q** to return to the menu. At the main menu, **s** saves changes.
+
+Pressing **Enter** alone at the servo prompt moves 19 joints across the legs,
+waist and arms to zero. The wizard skips `neck_yaw` and `head_pitch` even
+if their zeros are set. Their zeros may stay unset and those servos can be
+disconnected.
 
 | Choose | What happens |
 |---|---|
@@ -51,14 +57,14 @@ other direction and clears the previous motion checks. Both levels must be
 available before choosing **5** or **6**. Saving clears timing qualification
 and leaves servo zeros unchanged.
 
-To **hold calibrated joint zeros** instead, support WR2 with feet unloaded,
+To **hold calibrated joint zeros during leveling**, support WR2 with feet unloaded,
 limbs free and the motor power switch within reach. At the servo prompt,
 turn on motor power and press **Enter**. Wait for **Verified 19 servo zeros**.
 Adjust the support without pushing against a powered joint. The 90-second
 hold includes positioning and recording. Readback checks run before and
 after capture. A failed check discards that measurement.
 
-Options **1, 2, 5 and 6** always zero the servos, then release torque before
+If you choose zeroing for **1, 2, 5 or 6**, the wizard releases torque before
 the IMU test. Keep supporting WR2 and switch motor power off after release.
 Within a test, **q** cancels that step and returns to the menu.
 Ctrl-C interrupts the session. Only **s** installs menu changes. Paused wizard

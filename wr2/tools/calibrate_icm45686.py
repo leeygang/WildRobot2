@@ -1,7 +1,7 @@
 """Measure ICM-45686 calibration and verify the production IMU worker on the Pi.
 
 Use ArduPilot's gravity-magnitude approach and a mechanically leveled torso.
-The optional one-test menu prepares WR2's calibrated joint-zero pose.
+The one-test menu offers optional servo zeroing before each measurement.
 """
 
 import argparse
@@ -892,20 +892,14 @@ def calibration_menu(
             )
             continue
         try:
-            # Offer IMU-only leveling before requiring a servo map or opening any bus.
-            targets = None if leveling else zero_targets(config)
             response = prompt(
                 input_fn,
                 "Support WR2 securely with the limbs free to move. Stop other motor controllers.\n"
-                + (
-                    "To skip zeroing, keep motor power OFF and type s.\n"
-                    if leveling
-                    else ""
-                )
-                + "To move the legs, waist and arms to zero, turn servo power ON and press Enter.\n"
+                "To skip zeroing, keep motor power OFF and type s.\n"
+                "To move the legs, waist and arms to zero, turn servo power ON and press Enter.\n"
                 "Neck and head are skipped. Keep supporting WR2 when torque releases.",
                 enter="move 19 servos to zero",
-                option="s = skip servo zeroing" if leveling else "",
+                option="s = skip servo zeroing",
                 quit_label="return to menu",
             )
             if path.read_bytes() != original:
@@ -918,10 +912,7 @@ def calibration_menu(
                 )
                 hold = nullcontext()
             else:
-                hold = hold_zero(
-                    targets if targets is not None else zero_targets(config),
-                    sleep=sleep,
-                )
+                hold = hold_zero(zero_targets(config), sleep=sleep)
             with hold as check_zero:
                 if leveling:
                     if check_zero is not None:
@@ -941,7 +932,7 @@ def calibration_menu(
             if step == "verify":
                 prompt(
                     input_fn,
-                    "Torque is off. Support WR2 upright, recheck the shoulder level and let go.",
+                    "Confirm motor power is off. Support WR2 upright, recheck the shoulder level and let go.",
                     enter="start the 60-second check",
                 )
                 attempts += 1
@@ -954,9 +945,10 @@ def calibration_menu(
                 )
                 continue
             if not leveling:
-                print(
-                    "Keep WR2 supported. Switch motor power off before moving the torso by hand."
-                )
+                if response != "s":
+                    print(
+                        "Keep WR2 supported. Switch motor power off before moving the torso by hand."
+                    )
                 sensor = factory(candidate["spi"])
                 try:
                     sensor.open()
@@ -1239,7 +1231,7 @@ def main():
     parser.add_argument(
         "--one-test",
         action="store_true",
-        help="Show the calibration menu. Zero the legs, waist and arms before each test. Leveling can skip servo zeroing.",
+        help="Show the calibration menu. Choose whether to zero the legs, waist and arms before each test.",
     )
     parser.add_argument(
         "--host", help="Launch the interactive wizard from the Mac on wrdev.local"
