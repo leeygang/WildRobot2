@@ -1,0 +1,228 @@
+NVIDIA driver diagnostics, UTC 2026-12-21T02:26:20Z
+Running kernel 7.0.0-48-generic (x86_64)
+PRETTY_NAME="Ubuntu 26.04.1 LTS"
+
+$ ls -1 /boot/vmlinuz-7.0.0-43-generic /boot/vmlinuz-7.0.0-44-generic /boot/vmlinuz-7.0.0-48-generic /lib/modules/
+/boot/vmlinuz-7.0.0-43-generic
+/boot/vmlinuz-7.0.0-44-generic
+/boot/vmlinuz-7.0.0-48-generic
+
+/lib/modules/:
+6.14.0-37-generic
+6.17.0-14-generic
+6.17.0-19-generic
+6.17.0-20-generic
+6.17.0-22-generic
+6.17.0-23-generic
+6.17.0-29-generic
+6.17.0-35-generic
+6.17.0-40-generic
+7.0.0-28-generic
+7.0.0-29-generic
+7.0.0-30-generic
+7.0.0-31-generic
+7.0.0-34-generic
+7.0.0-38-generic
+7.0.0-42-generic
+7.0.0-43-generic
+7.0.0-44-generic
+7.0.0-48-generic
+kernel
+
+$ df -h / /boot
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/sdb1       458G  405G   30G  94% /
+/dev/sdb1       458G  405G   30G  94% /
+
+$ mokutil --sb-state
+SecureBoot disabled
+
+$ lspci -nnk
+01:00.0 VGA compatible controller [0300]: NVIDIA Corporation GB205 [GeForce RTX 5070] [10de:2f04] (rev a1)
+	Subsystem: NVIDIA Corporation Device [10de:205a]
+	Kernel modules: nvidiafb, nouveau
+01:00.1 Audio device [0403]: NVIDIA Corporation GB205 High Definition Audio Controller [10de:2f80] (rev a1)
+
+===== Driver state before nvidia-smi =====
+
+$ lsmod
+
+$ cat /proc/driver/nvidia/version
+cat: /proc/driver/nvidia/version: No such file or directory
+[exit 1]
+
+$ ls -l /dev/nvidiactl
+crw-rw-rw- 1 root root 195, 255 Dec 20 18:13 /dev/nvidiactl
+
+$ modinfo -k 7.0.0-48-generic nvidia
+modinfo: ERROR: Module nvidia not found.
+[exit 1]
+
+$ modprobe --dry-run --verbose nvidia
+modprobe: FATAL: Module nvidia not found in directory /lib/modules/7.0.0-48-generic
+[exit 1]
+
+$ modprobe --showconfig
+blacklist nouveau
+alias nouveau off
+
+$ nvidia-smi --query-gpu=name,pci.bus_id,driver_version --format=csv
+NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver. Make sure that the latest NVIDIA driver is installed and running.
+
+[exit 9]
+
+$ ldconfig -p
+	libnvidia-ml.so.1 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1
+	libnvidia-ml.so (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libnvidia-ml.so
+
+===== Packages and kernel build =====
+
+$ dpkg-query -W -f=${db:Status-Abbrev} ${binary:Package} ${Version}\n
+ii  libnvidia-compute-580:amd64 580.178.04-0ubuntu0.26.04.1
+ii  linux-headers-7.0.0-43 7.0.0-43.43
+ii  linux-headers-7.0.0-43-generic 7.0.0-43.43
+ii  linux-headers-7.0.0-44 7.0.0-44.44
+ii  linux-headers-7.0.0-44-generic 7.0.0-44.44
+ii  linux-headers-7.0.0-48 7.0.0-48.48
+ii  linux-headers-7.0.0-48-generic 7.0.0-48.48
+ii  linux-headers-generic 7.0.0-48.48
+ii  linux-headers-generic-hwe-26.04 7.0.0-48.48
+ii  linux-image-7.0.0-43-generic 7.0.0-43.43
+ii  linux-image-7.0.0-44-generic 7.0.0-44.44
+ii  linux-image-7.0.0-48-generic 7.0.0-48.48
+ii  linux-image-generic 7.0.0-48.48
+ii  linux-image-generic-hwe-26.04 7.0.0-48.48
+ii  linux-modules-nvidia-580-open-7.0.0-43-generic 7.0.0-43.43
+ii  linux-modules-nvidia-580-open-7.0.0-44-generic 7.0.0-44.44
+ii  linux-modules-nvidia-580-open-generic-hwe-24.04 7.0.0-44.44
+ii  linux-modules-nvidia-580-open-generic-hwe-26.04 7.0.0-44.44
+ii  nvidia-compute-utils-580 580.178.04-0ubuntu0.26.04.1
+ii  nvidia-driver-580-open 580.178.04-0ubuntu0.26.04.1
+ii  nvidia-firmware-580-580.178.04 580.178.04-0ubuntu0.26.04.1
+ii  nvidia-kernel-common-580 580.178.04-0ubuntu0.26.04.1
+ii  nvidia-kernel-source-580-open 580.178.04-0ubuntu0.26.04.1
+ii  nvidia-utils-580 580.178.04-0ubuntu0.26.04.1
+
+$ ls -ld /lib/modules/7.0.0-48-generic/build /usr/src/linux-headers-7.0.0-48-generic
+lrwxrwxrwx 1 root root   39 Dec  2 01:32 /lib/modules/7.0.0-48-generic/build -> /usr/src/linux-headers-7.0.0-48-generic
+drwxr-xr-x 7 root root 4096 Dec  9 06:15 /usr/src/linux-headers-7.0.0-48-generic
+
+$ dkms status
+timeout: failed to execute process: No such file or directory (os error 2)
+[exit 127]
+
+$ ubuntu-drivers devices
+== /sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0 ==
+modalias : pci:v000010DEd00002F04sv000010DEsd0000205Abc03sc00i00
+vendor   : NVIDIA Corporation
+model    : GB205 [GeForce RTX 5070]
+driver   : nvidia-driver-595 - distro non-free
+driver   : nvidia-driver-580-server-open - distro non-free
+driver   : nvidia-driver-580 - distro non-free
+driver   : nvidia-driver-580-open - distro non-free
+driver   : nvidia-driver-595-server - distro non-free
+driver   : nvidia-driver-595-open - distro non-free
+driver   : nvidia-driver-580-server - distro non-free
+driver   : nvidia-driver-620-open - distro non-free recommended
+driver   : nvidia-driver-595-server-open - distro non-free
+driver   : nvidia-driver-620-server-open - distro non-free
+driver   : xserver-xorg-video-nouveau - distro free builtin
+
+
+===== Recent driver and kernel package changes =====
+2026-11-03 06:05:57 install linux-modules-7.0.0-42-generic:amd64 <none> 7.0.0-42.42
+2026-11-03 06:05:58 install linux-image-7.0.0-42-generic:amd64 <none> 7.0.0-42.42
+2026-11-03 06:05:59 install linux-modules-nvidia-580-open-7.0.0-42-generic:amd64 <none> 7.0.0-42.42
+2026-11-03 06:05:59 upgrade linux-modules-nvidia-580-open-generic-hwe-26.04:amd64 7.0.0-38.38+2 7.0.0-42.42
+2026-11-03 06:05:59 upgrade linux-modules-nvidia-580-open-generic-hwe-24.04:amd64 7.0.0-38.38+2 7.0.0-42.42
+2026-11-03 06:06:32 upgrade linux-image-generic:amd64 7.0.0-38.38 7.0.0-42.42
+2026-11-03 06:06:33 install linux-headers-7.0.0-42:all <none> 7.0.0-42.42
+2026-11-03 06:06:37 install linux-headers-7.0.0-42-generic:amd64 <none> 7.0.0-42.42
+2026-11-03 06:06:38 upgrade linux-headers-generic:amd64 7.0.0-38.38 7.0.0-42.42
+2026-11-03 06:06:39 upgrade linux-image-generic-hwe-26.04:amd64 7.0.0-38.38 7.0.0-42.42
+2026-11-03 06:06:39 upgrade linux-headers-generic-hwe-26.04:amd64 7.0.0-38.38 7.0.0-42.42
+2026-11-03 06:06:44 remove linux-modules-nvidia-580-open-7.0.0-34-generic:amd64 7.0.0-34.34+1 <none>
+2026-11-03 06:06:49 remove linux-modules-7.0.0-34-generic:amd64 7.0.0-34.34 <none>
+2026-11-03 06:06:49 remove linux-image-7.0.0-34-generic:amd64 7.0.0-34.34 <none>
+2026-11-03 06:06:55 remove linux-headers-7.0.0-34-generic:amd64 7.0.0-34.34 <none>
+2026-11-03 06:06:57 remove linux-headers-7.0.0-34:all 7.0.0-34.34 <none>
+2026-11-10 06:57:57 install linux-modules-7.0.0-43-generic:amd64 <none> 7.0.0-43.43
+2026-11-10 06:57:58 install linux-image-7.0.0-43-generic:amd64 <none> 7.0.0-43.43
+2026-11-10 06:57:58 upgrade linux-image-generic:amd64 7.0.0-42.42 7.0.0-43.43
+2026-11-10 06:57:58 install linux-headers-7.0.0-43:all <none> 7.0.0-43.43
+2026-11-10 06:58:01 install linux-headers-7.0.0-43-generic:amd64 <none> 7.0.0-43.43
+2026-11-10 06:58:02 upgrade linux-headers-generic:amd64 7.0.0-42.42 7.0.0-43.43
+2026-11-10 06:58:02 upgrade linux-image-generic-hwe-26.04:amd64 7.0.0-42.42 7.0.0-43.43
+2026-11-10 06:58:02 upgrade linux-headers-generic-hwe-26.04:amd64 7.0.0-42.42 7.0.0-43.43
+2026-11-10 06:58:34 install linux-modules-nvidia-580-open-7.0.0-43-generic:amd64 <none> 7.0.0-43.43
+2026-11-10 06:58:34 upgrade linux-modules-nvidia-580-open-generic-hwe-26.04:amd64 7.0.0-42.42 7.0.0-43.43
+2026-11-10 06:58:35 upgrade linux-modules-nvidia-580-open-generic-hwe-24.04:amd64 7.0.0-42.42 7.0.0-43.43
+2026-11-10 06:59:06 remove linux-headers-7.0.0-42-generic:amd64 7.0.0-42.42 <none>
+2026-11-10 06:59:08 remove linux-modules-nvidia-580-open-7.0.0-42-generic:amd64 7.0.0-42.42 <none>
+2026-11-10 06:59:17 remove linux-modules-7.0.0-42-generic:amd64 7.0.0-42.42 <none>
+2026-11-10 06:59:17 remove linux-image-7.0.0-42-generic:amd64 7.0.0-42.42 <none>
+2026-11-10 06:59:23 remove linux-headers-7.0.0-42:all 7.0.0-42.42 <none>
+2026-11-25 06:27:27 install linux-modules-7.0.0-44-generic:amd64 <none> 7.0.0-44.44
+2026-11-25 06:27:28 install linux-image-7.0.0-44-generic:amd64 <none> 7.0.0-44.44
+2026-11-25 06:27:29 upgrade linux-image-generic:amd64 7.0.0-43.43 7.0.0-44.44
+2026-11-25 06:27:29 install linux-headers-7.0.0-44:all <none> 7.0.0-44.44
+2026-11-25 06:27:31 install linux-headers-7.0.0-44-generic:amd64 <none> 7.0.0-44.44
+2026-11-25 06:27:32 upgrade linux-headers-generic:amd64 7.0.0-43.43 7.0.0-44.44
+2026-11-25 06:27:32 upgrade linux-image-generic-hwe-26.04:amd64 7.0.0-43.43 7.0.0-44.44
+2026-11-25 06:27:32 upgrade linux-headers-generic-hwe-26.04:amd64 7.0.0-43.43 7.0.0-44.44
+2026-11-25 06:28:14 install linux-modules-nvidia-580-open-7.0.0-44-generic:amd64 <none> 7.0.0-44.44
+2026-11-25 06:28:15 upgrade linux-modules-nvidia-580-open-generic-hwe-26.04:amd64 7.0.0-43.43 7.0.0-44.44
+2026-11-25 06:28:15 upgrade linux-modules-nvidia-580-open-generic-hwe-24.04:amd64 7.0.0-43.43 7.0.0-44.44
+2026-11-25 06:28:53 remove linux-modules-nvidia-580-open-7.0.0-38-generic:amd64 7.0.0-38.38+2 <none>
+2026-11-25 06:28:59 remove linux-modules-7.0.0-38-generic:amd64 7.0.0-38.38 <none>
+2026-11-25 06:28:59 remove linux-image-7.0.0-38-generic:amd64 7.0.0-38.38 <none>
+2026-11-25 06:29:07 remove linux-headers-7.0.0-38-generic:amd64 7.0.0-38.38 <none>
+2026-11-25 06:29:07 remove linux-headers-7.0.0-38:all 7.0.0-38.38 <none>
+2026-12-09 06:15:24 install linux-modules-7.0.0-48-generic:amd64 <none> 7.0.0-48.48
+2026-12-09 06:15:30 install linux-image-7.0.0-48-generic:amd64 <none> 7.0.0-48.48
+2026-12-09 06:15:30 upgrade linux-image-generic:amd64 7.0.0-44.44 7.0.0-48.48
+2026-12-09 06:15:30 install linux-headers-7.0.0-48:all <none> 7.0.0-48.48
+2026-12-09 06:15:32 install linux-headers-7.0.0-48-generic:amd64 <none> 7.0.0-48.48
+2026-12-09 06:15:34 upgrade linux-headers-generic:amd64 7.0.0-44.44 7.0.0-48.48
+2026-12-09 06:15:34 upgrade linux-image-generic-hwe-26.04:amd64 7.0.0-44.44 7.0.0-48.48
+2026-12-09 06:15:34 upgrade linux-headers-generic-hwe-26.04:amd64 7.0.0-44.44 7.0.0-48.48
+
+===== Kernel messages for boot -1 =====
+
+$ sudo -n journalctl -k -b -1 --no-pager --no-hostname -o short-monotonic
+[    3.458468] kernel: Linux version 7.0.0-48-generic (buildd@lcy02-amd64-070) (x86_64-linux-gnu-gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, GNU ld (GNU Binutils for Ubuntu) 2.46) #48-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 13:12:37 UTC 2026 (Ubuntu 7.0.0-48.48-generic 7.0.14)
+[    3.459620] kernel: secureboot: Secure boot disabled
+[    3.459744] kernel: secureboot: Secure boot disabled
+[    3.587093] kernel: Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing: 61482aa2830d0ab2ad5af10b7250da9033ddcef0'
+[    3.587102] kernel: Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2017): 242ade75ac4a15e50d50c84b0d45ff3eae707a03'
+[    3.587110] kernel: Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (ESM 2018): 365188c1d374d6b07c3c8f240f8ef722433d6a8b'
+[    3.587117] kernel: Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2019): c0746fd6c5da3ae827864651ad66ae47fe24b3e8'
+[    3.587125] kernel: Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2021 v1): a8d54bbb3825cfb94fa13c9f8a594a195c107b8d'
+[    3.587133] kernel: Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2021 v2): 4cf046892d6fd3c9a5b03f98d845f90851dc6a8c'
+[    3.587140] kernel: Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2021 v3): 100437bb6de6e469b581e61cd66bce3ef4ed53af'
+[    3.587148] kernel: Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (Ubuntu Core 2019): c1d57b8f6b743f23ee41f4f7ee292f06eecadfb9'
+[    4.780021] kernel: input: HDA NVidia HDMI/DP,pcm=3 as /devices/pci0000:00/0000:00:01.0/0000:01:00.1/sound/card1/input12
+[    4.783031] kernel: input: HDA NVidia HDMI/DP,pcm=7 as /devices/pci0000:00/0000:00:01.0/0000:01:00.1/sound/card1/input13
+[    4.784019] kernel: input: HDA NVidia HDMI/DP,pcm=8 as /devices/pci0000:00/0000:00:01.0/0000:01:00.1/sound/card1/input14
+[    4.786013] kernel: input: HDA NVidia HDMI/DP,pcm=9 as /devices/pci0000:00/0000:00:01.0/0000:01:00.1/sound/card1/input15
+
+===== Kernel messages for boot 0 =====
+
+$ sudo -n journalctl -k -b 0 --no-pager --no-hostname -o short-monotonic
+[    3.628841] kernel: Linux version 7.0.0-48-generic (buildd@lcy02-amd64-070) (x86_64-linux-gnu-gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, GNU ld (GNU Binutils for Ubuntu) 2.46) #48-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 13:12:37 UTC 2026 (Ubuntu 7.0.0-48.48-generic 7.0.14)
+[    3.630891] kernel: secureboot: Secure boot disabled
+[    3.631031] kernel: secureboot: Secure boot disabled
+[    3.718483] kernel: Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing: 61482aa2830d0ab2ad5af10b7250da9033ddcef0'
+[    3.718492] kernel: Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2017): 242ade75ac4a15e50d50c84b0d45ff3eae707a03'
+[    3.718499] kernel: Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (ESM 2018): 365188c1d374d6b07c3c8f240f8ef722433d6a8b'
+[    3.718507] kernel: Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2019): c0746fd6c5da3ae827864651ad66ae47fe24b3e8'
+[    3.718517] kernel: Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2021 v1): a8d54bbb3825cfb94fa13c9f8a594a195c107b8d'
+[    3.718525] kernel: Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2021 v2): 4cf046892d6fd3c9a5b03f98d845f90851dc6a8c'
+[    3.718533] kernel: Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2021 v3): 100437bb6de6e469b581e61cd66bce3ef4ed53af'
+[    3.718541] kernel: Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (Ubuntu Core 2019): c1d57b8f6b743f23ee41f4f7ee292f06eecadfb9'
+[    4.918903] kernel: input: HDA NVidia HDMI/DP,pcm=3 as /devices/pci0000:00/0000:00:01.0/0000:01:00.1/sound/card1/input13
+[    4.918924] kernel: input: HDA NVidia HDMI/DP,pcm=7 as /devices/pci0000:00/0000:00:01.0/0000:01:00.1/sound/card1/input14
+[    4.919048] kernel: input: HDA NVidia HDMI/DP,pcm=8 as /devices/pci0000:00/0000:00:01.0/0000:01:00.1/sound/card1/input15
+[    4.919062] kernel: input: HDA NVidia HDMI/DP,pcm=9 as /devices/pci0000:00/0000:00:01.0/0000:01:00.1/sound/card1/input16
+
+===== End of diagnostics =====
