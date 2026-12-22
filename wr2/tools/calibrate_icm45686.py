@@ -844,9 +844,25 @@ def verification_status(config, output):
             *root.glob("[0-9]*_*/summary.json"),
             *root.glob("[0-9]*_*/verify_*/summary.json"),
         ]
-    # The direction check records evidence without changing the IMU transform.
-    imu = config["imu"].copy()
-    imu.pop("axis_map_measurements", None)
+
+    # A fit replayed on a different CPU can differ in the last floating-point
+    # digits. Keep the actual mount, SPI settings and pose data strict.
+    def match_fields(imu):
+        fields = imu.copy()
+        fields.pop("axis_map_measurements", None)
+        calibration = dict(fields.get("calibration") or {})
+        for key in (
+            "accel_bias_m_s2",
+            "accel_scale",
+            "accel_fit_errors_g",
+            "accel_validation_errors_g",
+        ):
+            if isinstance(calibration.get(key), list):
+                calibration[key] = [round(v, 12) for v in calibration[key]]
+        fields["calibration"] = calibration
+        return fields
+
+    imu = match_fields(config["imu"])
     results = {}
     for path in sorted(reports, reverse=True):
         try:
@@ -861,8 +877,7 @@ def verification_status(config, output):
         duration = 60 if check == "stability" else LEVEL_CAPTURE_S
         if not isinstance(report.get("imu"), dict):
             continue
-        report["imu"].pop("axis_map_measurements", None)
-        if report.get("duration_s") == duration and report["imu"] == imu:
+        if report.get("duration_s") == duration and match_fields(report["imu"]) == imu:
             results[check] = report.get("passed") is True
     return results
 
@@ -1370,6 +1385,7 @@ def main():
             *LEVEL_COMMANDS,
             "axes",
             "verify",
+            "verify-forward",
             "wizard",
         ),
     )
@@ -1380,7 +1396,7 @@ def main():
         help="Show the calibration menu. Choose whether to zero the legs, waist and arms before each test.",
     )
     parser.add_argument(
-        "--host", help="Launch the interactive wizard from the Mac on wrdev.local"
+        "--host", help="Launch the wizard or verify-forward on wrdev.local"
     )
     progress = parser.add_mutually_exclusive_group()
     progress.add_argument(
@@ -1403,16 +1419,18 @@ def main():
     args = parser.parse_args()
     if not np.isfinite(args.duration) or args.duration <= 0:
         parser.error("duration must be finite and positive")
-    if args.host and (args.operation != "wizard" or args.config or args.output):
+    if args.host and (
+        args.operation not in ("wizard", "verify-forward") or args.config or args.output
+    ):
         parser.error(
-            "--host uses the Pi's physical motors.yml and automatic results directory with wizard"
+            "--host uses the Pi's physical motors.yml and automatic results directory with wizard or verify-forward"
         )
     if args.one_test and (args.operation != "wizard" or args.restart):
         parser.error(
             "--one-test requires wizard and cannot discard saved progress with --restart"
         )
     if args.dry_run and not args.host:
-        parser.error("--dry-run requires wizard --host. Use plan for local inspection")
+        parser.error("--dry-run requires --host. Use plan for local inspection")
     if (args.resume or args.restart) and args.operation not in ("wizard", "accel"):
         parser.error("--resume and --restart require wizard or accel")
     if args.operation != "verify" and args.duration != 60.0:
@@ -1437,12 +1455,41 @@ def main():
                     one_test=args.one_test,
                     restart=args.restart,
                     dry_run=args.dry_run,
+                    forward_only=args.operation == "verify-forward",
                 )
             )
         if args.operation == "plan":
             print(json.dumps(plan(args.config), indent=2))
         elif args.operation == "init":
             initialize(args.config)
+        elif args.operation == "verify-forward":
+            config = load_config(args.config)
+            imu = config["imu"]
+            if (
+                imu.get("level_quat_wxyz") is None
+                or imu.get("axis_map") != AXIS_MAP
+                or not IcmCalibration.load(imu).calibrated
+            ):
+                raise ValueError(
+                    "Forward verification requires the installed calibration and both level directions"
+                )
+            hardware_imu_mount(config, [1, 0, 0, 0])
+            print("Checking the installed correction only. Keep motor power OFF.")
+            degrees = digital_level_angle(input, "forward", checking=True)
+            report = verify(
+                args.config,
+                LEVEL_CAPTURE_S,
+                args.output,
+                candidate=config,
+                level_check=("forward", degrees),
+            )
+            print(
+                "Forward accuracy passed."
+                if report["passed"]
+                else "Forward accuracy failed."
+            )
+            if not report["passed"]:
+                raise SystemExit(1)
         elif args.operation == "verify":
             if not verify(args.config, args.duration, args.output)["passed"]:
                 raise SystemExit(1)

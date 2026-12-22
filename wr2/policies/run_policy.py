@@ -118,6 +118,7 @@ def run_trial(
     max_steps,
     logger,
     read_only=False,
+    stand_only=False,
     realtime=True,
     preparation_s=None,
     hold_s=None,
@@ -129,6 +130,12 @@ def run_trial(
     c = policy.contract
     if type(max_steps) is not int or max_steps <= 0:
         raise ValueError("max_steps must be a positive, bounded trial length")
+    if stand_only and (
+        read_only or callable(command) or np.any(_vector(command, 3, "command"))
+    ):
+        raise ValueError(
+            "Supported stand requires a fixed zero command and cannot be read-only"
+        )
     preparation_s = (
         2 * c.normalization_scale if preparation_s is None else preparation_s
     )
@@ -136,7 +143,9 @@ def run_trial(
     if not np.isfinite([preparation_s, hold_s]).all() or min(preparation_s, hold_s) < 0:
         raise ValueError("Preparation and hold durations must be nonnegative")
     move_steps = int(np.ceil(preparation_s / c.control_period_s))
-    prepare_steps = move_steps + int(np.ceil(hold_s / c.control_period_s))
+    prepare_steps = move_steps + (
+        0 if stand_only else int(np.ceil(hold_s / c.control_period_s))
+    )
     state = "disabled"
 
     def event(record):
@@ -150,6 +159,7 @@ def run_trial(
         {
             "event": "start",
             "read_only": read_only,
+            "stand_only": stand_only,
             "action_delay_steps": policy.action_delay_steps,
             "contract": c.layout_id,
             "max_steps": max_steps,
@@ -196,7 +206,11 @@ def run_trial(
             after_read = clock()
             values = {}
             if not read_only:
-                if index < prepare_steps:
+                if stand_only or index < prepare_steps:
+                    # Like ToddlerBot StandPolicy, hold home rather than stepping
+                    # a walking actor whose phase advances even at zero speed.
+                    if stand_only and index >= prepare_steps:
+                        state = "stand"
                     fraction = min((index + 1) / max(move_steps, 1), 1.0)
                     target = start_position + fraction * (
                         np.asarray(c.observation_home_rad) - start_position
@@ -210,6 +224,7 @@ def run_trial(
                         np.float32
                     )
                     previous_target = target.copy()
+                    values["target_rad"] = target
                 else:
                     if state != "active":
                         policy.reset()
@@ -282,6 +297,11 @@ def main():
     parser.add_argument("--bundle", type=Path, required=True)
     parser.add_argument("--hardware-config", type=Path)
     parser.add_argument(
+        "--stand-only",
+        action="store_true",
+        help="Interpolate to the supported home pose and hold for --max-steps without walking inference",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Ideal mock I/O; no physical devices or wall-clock pacing",
@@ -313,12 +333,14 @@ def main():
     )
     parser.add_argument("--log", type=Path)
     args = parser.parse_args()
+    if args.stand_only and (args.read_only or any(args.command)):
+        parser.error("--stand-only requires a zero command and cannot be read-only")
     if args.max_steps <= 0:
         parser.error("--max-steps must be positive")
     bundle = PolicyBundle.load(args.bundle)
     delay = args.action_delay_steps
     if delay is None:
-        if not args.dry_run and not args.read_only:
+        if not args.dry_run and not args.read_only and not args.stand_only:
             parser.error(
                 "Choose --action-delay-steps after measuring installed command latency"
             )
@@ -366,6 +388,7 @@ def main():
             max_steps=args.max_steps,
             logger=logger,
             read_only=args.read_only,
+            stand_only=args.stand_only,
             realtime=not args.dry_run,
             **options,
         )

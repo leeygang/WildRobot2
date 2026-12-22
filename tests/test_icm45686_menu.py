@@ -65,8 +65,10 @@ def rig(tmp_path, monkeypatch):
     config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
     for sid, motor in enumerate(config["motors"].values(), 1):
         motor.update(id=sid, zero_unit=0 if sid == 1 else 480 + sid)
-    for name in ("neck_yaw", "head_pitch"):
-        config["motors"][name]["zero_unit"] = None
+    # Exercise older Pi files that still contain the two unused entries.
+    for sid, name in enumerate(("neck_yaw", "head_pitch"), 20):
+        config["motors"][name] = dict(id=sid, zero_unit=None)
+        config["boards"]["upper_body"]["joints"].append(name)
     config["imu"]["calibration"].update(
         gyro_bias_rad_s=[0.001, 0.0, 0.0],
         accel_bias_m_s2=[0.0, 0.0, 0.0],
@@ -182,6 +184,11 @@ def test_menu_reuses_only_matching_stationary_verification(
     previous = tmp_path / "20261222_180000_000000"
     previous.mkdir()
     (previous / "summary.json").write_text(json.dumps(report))
+    config["imu"]["calibration"]["accel_bias_m_s2"][0] += 1.5e-16
+    assert tool.verification_status(config, output) == {"stability": True}
+    config["imu"]["calibration"]["accel_bias_m_s2"][0] = 0.002
+    assert tool.verification_status(config, output) == {}
+    config["imu"]["calibration"]["accel_bias_m_s2"][0] = 0.0
     run_menu(path, ["3", "q", "q"], output)
     assert [status[5] for status in menu_statuses(capsys)] == ["[measured]"] * 2
     monkeypatch.setattr(tool, "capture", lambda *_: level_rows())
@@ -197,6 +204,32 @@ def test_menu_reuses_only_matching_stationary_verification(
     summary.write_text(json.dumps(dict(report, passed=False)))
     run_menu(path, ["q"], output)
     assert menu_statuses(capsys)[-1][5] == "[unmeasured]"
+
+
+def test_direct_forward_check_uses_installed_file_without_servo_access(
+    rig, tmp_path, monkeypatch
+):
+    import sys
+
+    path, config, buses = rig
+    config["imu"].update(axis_map=tool.AXIS_MAP, level_quat_wxyz=[1, 0, 0, 0])
+    path.write_text(yaml.safe_dump(config))
+    before = path.read_bytes()
+    output = tmp_path / "verify"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["calibrate", "verify-forward", "--config", str(path), "--output", str(output)],
+    )
+    monkeypatch.setattr("builtins.input", lambda _: "+1.7")
+    monkeypatch.setattr(tool.signal, "signal", lambda *_: None)
+    verify = Mock(return_value={"passed": True})
+    monkeypatch.setattr(tool, "verify", verify)
+    tool.main()
+    verify.assert_called_once_with(
+        path, 10, output, candidate=config, level_check=("forward", 1.7)
+    )
+    assert before == path.read_bytes() and all(not b.commands for b in buses.values())
 
 
 @pytest.mark.parametrize("first, second", [("3", "4"), ("4", "3")])

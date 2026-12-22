@@ -29,8 +29,6 @@ boards:
     - right_shoulder_pitch
     - right_shoulder_roll
     - right_elbow_pitch
-    - neck_yaw
-    - head_pitch
 motors:
   waist_yaw_drive:
     id: 1
@@ -89,12 +87,6 @@ motors:
   right_ankle_roll:
     id: 25
     zero_unit: 524
-  neck_yaw:
-    id: 2
-    zero_unit: null
-  head_pitch:
-    id: 3
-    zero_unit: null
 spi:
   bus: 0
   device: 0

@@ -9,11 +9,8 @@ import time
 
 import yaml
 
+from wr2.sim.robot import EXTERNAL_JOINTS as UNUSED_JOINTS
 from wr2.tools import servo_setup
-
-
-# Only the torso IMU test uses this subset. The neck and head are unused.
-UNUSED_JOINTS = {"neck_yaw", "head_pitch"}
 
 
 class UnloadError(RuntimeError):

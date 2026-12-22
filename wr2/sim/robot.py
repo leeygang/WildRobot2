@@ -17,6 +17,8 @@ from wr2.sensing.imu import normalize_quaternion_wxyz
 
 
 DESCRIPTION_ROOT = Path(__file__).resolve().parents[1] / "descriptions"
+# These model joints use separate hardware outside the three HTD-45H buses.
+EXTERNAL_JOINTS = frozenset({"neck_yaw", "head_pitch"})
 
 
 def _deep_update(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:

@@ -8,8 +8,9 @@ action/observation contract, and the first flat-ground MJX walking environment
 with ToddlerBot-aligned RSL-RL and Brax PPO backends. The Raspberry Pi runtime
 provides CPU ONNX inference, three USB HTD-45H bus workers and calibrated SPI
 ICM-45686 feedback with six-axis orientation fusion.
-Physical calibration and timing qualification precede supported policy trials;
-see [runtime setup, export and validation](docs/design/runtime.md).
+Physical calibration and timing qualification precede supported policy trials.
+See [runtime setup, export and validation](docs/design/runtime.md) and the
+[Mac commands to verify forward accuracy and collect read-only timing](docs/design/runtime.md#read-only-qualification-and-supported-trials).
 Use [servo setup](docs/hardware/servo_setup.md) to discover a USB board, program
 isolated servo IDs, and move or calibrate selected HTD-45H servos.
 Use the [ICM-45686 SPI board test](docs/hardware/icm45686_board_test.md)

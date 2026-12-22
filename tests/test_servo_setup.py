@@ -826,7 +826,8 @@ def test_copied_motors_example_can_bootstrap_setup(tmp_path):
     )
     config = yaml.safe_load(path.read_text())
     assert config["boards"]["left_leg"]["port"] == "/dev/ttyACM0"
-    assert len(config["motors"]) == 21
+    assert len(config["motors"]) == 19
+    assert {"head_pitch", "neck_yaw"}.isdisjoint(config["motors"])
     assert config["imu"]["sensor"] == "icm45686"
     assert config["spi"]["mode"] == 3 and config["spi"]["baudrate"] == 1000000
     assert not config["timing"]["qualified"]

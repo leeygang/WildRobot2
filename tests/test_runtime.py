@@ -464,6 +464,55 @@ def test_hardware_build_rejects_missing_and_duplicate_mapping(contract, tmp_path
         HardwareBuild.load(path, contract)
 
 
+def test_walking_hardware_uses_only_19_bus_servos(contract, tmp_path):
+    import yaml
+
+    config = make_hardware(contract, direction=-1).config
+    path = tmp_path / "motors.yml"
+    for name in ("neck_yaw", "head_pitch"):
+        config["motors"][name]["zero_unit"] = None
+    config["motors"]["left_shoulder_pitch"]["zero_unit"] = 874
+    config["motors"]["right_shoulder_pitch"]["zero_unit"] = 141
+    for legacy in (True, False):
+        if not legacy:
+            for name in ("neck_yaw", "head_pitch"):
+                config["motors"].pop(name)
+                config["boards"]["upper_body"]["joints"].remove(name)
+        path.write_text(yaml.safe_dump(config))
+        build = HardwareBuild.load(path, contract)
+        assert sorted(map(len, build.boards.values())) == [6, 6, 7]
+        assert {m.name for motors in build.boards.values() for m in motors} == (
+            set(contract.actuator_names) - {"neck_yaw", "head_pitch"}
+        )
+        for motor in build.boards["upper_body"]:
+            index = contract.actuator_names.index(motor.name)
+            assert (
+                0
+                <= motor.safe_units(
+                    contract.observation_home_rad[index],
+                    contract.command_resolution_rad,
+                    contract.lower_rad[index],
+                    contract.upper_rad[index],
+                )
+                <= 1000
+            )
+        # The upper-body range exception must not allow a physically invalid command.
+        shoulder = next(
+            m for m in build.boards["upper_body"] if m.name == "right_shoulder_pitch"
+        )
+        with pytest.raises(ValueError, match="electrical"):
+            shoulder.units(np.deg2rad(-210), contract.command_resolution_rad)
+
+    config["motors"]["right_knee_pitch"]["zero_unit"] = 0
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="right_knee_pitch"):
+        HardwareBuild.load(path, contract)
+    config["motors"].pop("left_ankle_roll")
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="19"):
+        HardwareBuild.load(path, contract)
+
+
 def test_hardware_build_rejects_left_handed_imu_calibration(contract, tmp_path):
     import yaml
 
@@ -566,10 +615,16 @@ def test_global_direction_applies_to_all_commands_and_feedback(
         assert all(motor.direction == direction for motor in worker.motors)
         np.testing.assert_array_equal(worker.position, 500 + direction * 10)
     observation = backend.read()
+    velocities = np.full_like(target, 50 * contract.command_resolution_rad)
+    for name in ("neck_yaw", "head_pitch"):
+        index = contract.actuator_names.index(name)
+        target[index] = contract.observation_home_rad[index]
+        velocities[index] = 0
+    assert len(workers["upper_body"].position) == 7
     np.testing.assert_allclose(observation.joint_position_rad, target, atol=2e-7)
     np.testing.assert_allclose(
         observation.joint_velocity_rad_s,
-        50 * contract.command_resolution_rad,
+        velocities,
         atol=2e-8,
     )
 
@@ -685,6 +740,93 @@ def test_three_bus_runner_starts_and_unloads_all_bus_owners(contract):
         assert not bus.loaded
         assert all(call[1] == workers[role].thread.ident for call in bus.calls)
     assert log.records[-1]["event"] == "disabled"
+
+
+def test_supported_stand_holds_home_without_invoking_walking_policy(contract):
+    actor, backend, log = Actor(), MockBackend(contract), Log()
+    policy = WalkPolicy(contract, actor, action_delay_steps=0)
+    backend.position = np.zeros_like(backend.position)
+    run_trial(
+        policy,
+        backend,
+        [0, 0, 0],
+        max_steps=10,
+        stand_only=True,
+        logger=log,
+        realtime=False,
+    )
+    assert not backend.armed and actor.index == 0
+    stand = [r for r in log.records if r.get("state") == "stand"]
+    assert len(stand) == 10
+    for tick in stand:
+        np.testing.assert_allclose(
+            tick["joint_position_rad"], contract.observation_home_rad, atol=1e-6
+        )
+    with pytest.raises(ValueError, match="stand"):
+        run_trial(
+            policy, backend, [0.05, 0, 0], max_steps=5, stand_only=True, logger=log
+        )
+
+
+def test_read_only_qualification_requires_real_feedback_and_complete_log(
+    contract, tmp_path
+):
+    from wr2.tools.qualify_runtime import summarize
+    import yaml
+
+    config = make_hardware(contract).config
+    config["timing"]["qualified"] = False
+    path = tmp_path / "config.yml"
+    path.write_text(yaml.safe_dump(config))
+    build = HardwareBuild.load(path, contract)
+    log = tmp_path / "ticks.jsonl"
+    rows = [{"event": "start", "read_only": True, "max_steps": 4}]
+    for index in range(4):
+        buses = {}
+        for role, motors in build.boards.items():
+            buses[role] = dict(
+                position_age_s=[0.01] * len(motors),
+                health_age_s=[[0.1, 0.2, 0.3]] * len(motors),
+                write_commands=0,
+                last_submit_s=None,
+            )
+        rows.append(
+            dict(
+                event="tick",
+                index=index,
+                time_s=index * 0.02,
+                observation_time_s=index * 0.02,
+                read_s=0.001,
+                inference_s=0.001,
+                submit_s=0,
+                action=[0] * 12,
+                actor_input=[0] * contract.observation_size,
+                hardware=dict(
+                    buses=buses,
+                    imu_age_s=[0.002, 0.002],
+                    imu=dict(sample_count=500 + 4 * index, max_sample_gap_s=0.006),
+                ),
+            )
+        )
+    rows.extend([dict(event="complete", time_s=0.08), dict(event="disabled")])
+
+    def check(records):
+        log.write_text("".join(json.dumps(r) + "\n" for r in records))
+        return summarize(log, build, contract, steps=4)
+
+    summary = check(rows)
+    assert summary["passed"] and summary["imu_hz"] == pytest.approx(200)
+    assert len(summary["max_position_age_s"]) == 19
+    assert not check(rows[:-1])["passed"]
+    assert not check(rows[:2] + rows[3:])["passed"]
+    rows[2]["hardware"]["buses"]["left_leg"]["write_commands"] = 1
+    assert not check(rows)["passed"]
+    rows[2]["hardware"]["buses"]["left_leg"]["write_commands"] = 0
+    rows[2]["time_s"] += 0.01
+    assert not check(rows)["passed"]
+    rows[2]["time_s"] -= 0.01
+    rows[2]["hardware"]["buses"]["upper_body"]["position_age_s"][0] = 0.5
+    assert not check(rows)["passed"]
 
 
 def test_runner_read_only_and_fault_cleanup(contract):

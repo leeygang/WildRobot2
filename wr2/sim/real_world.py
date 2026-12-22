@@ -12,12 +12,14 @@ from wr2.actuation.servo_worker import ServoCalibration, ServoWorker
 from wr2.sensing.icm45686_imu import (
     MAX_SAMPLE_GAP_S,
     IcmCalibration,
+    Icm45686Worker,
     make_imu_worker,
     sensor_kind,
     validate_imu_config,
 )
 from wr2.sensing.imu import hardware_imu_mount, quaternion_multiply_wxyz
 from wr2.sim.interface import RobotObservation, _vector
+from wr2.sim.robot import EXTERNAL_JOINTS
 
 
 def positive(value, name):
@@ -44,13 +46,19 @@ class HardwareBuild:
                 "Set the shared top-level direction to +1 or -1 after measurement"
             )
         names = contract.actuator_names
-        if set(motors) != set(names) or set(boards) != {
-            "left_leg",
-            "right_leg",
-            "upper_body",
-        }:
+        required = set(names) - EXTERNAL_JOINTS
+        if (
+            len(required) != 19
+            or set(motors) - EXTERNAL_JOINTS != required
+            or set(boards)
+            != {
+                "left_leg",
+                "right_leg",
+                "upper_body",
+            }
+        ):
             raise ValueError(
-                "Hardware build must map all 21 actuators to the three buses"
+                "Hardware build must map all 19 HTD-45H actuators to the three buses"
             )
         expected = {
             "left_leg": {
@@ -64,14 +72,22 @@ class HardwareBuild:
                 if names[i].startswith("right_")
             },
             "upper_body": {
-                name for i, name in enumerate(names) if i not in contract.active_indices
+                name
+                for i, name in enumerate(names)
+                if i not in contract.active_indices and name in required
             },
         }
-        mapped, ids, ports = {}, set(), set()
+        # Legacy Pi files can still list the head. Reserve those IDs but never
+        # create bus entries for them, even if their zeros have been filled in.
+        ids = {
+            motors[name]["id"]
+            for name in EXTERNAL_JOINTS & motors.keys()
+            if type(motors[name].get("id")) is int
+        }
+        mapped, ports = {}, set()
         for role, board in boards.items():
-            if set(board["joints"]) != expected[role] or len(board["joints"]) != len(
-                expected[role]
-            ):
+            joints = [name for name in board["joints"] if name not in EXTERNAL_JOINTS]
+            if set(joints) != expected[role] or len(joints) != len(expected[role]):
                 raise ValueError(f"Incorrect actuator assignment for {role}")
             port = board["port"]
             if (
@@ -84,7 +100,7 @@ class HardwareBuild:
                 )
             ports.add(port)
             entries = []
-            for name in board["joints"]:
+            for name in joints:
                 value = motors[name]
                 if "direction" in value:
                     raise ValueError(
@@ -103,9 +119,23 @@ class HardwareBuild:
                     raise ValueError(f"Missing or invalid zero_unit for {name}")
                 motor = ServoCalibration(name, sid, direction, zero)
                 index = names.index(name)
-                # The whole trained range must be physically reachable.
-                for position in (contract.lower_rad[index], contract.upper_rad[index]):
-                    motor.units(position, contract.command_resolution_rad)
+                lower, upper = contract.lower_rad[index], contract.upper_rad[index]
+                if (
+                    name in ("left_shoulder_pitch", "right_shoulder_pitch")
+                    and index not in contract.active_indices
+                ):
+                    # Walking only interpolates these shoulders from the measured
+                    # pose to home. Check home and every actual target, since the
+                    # CAD endpoints extend past the installed electrical travel.
+                    motor.safe_units(
+                        contract.observation_home_rad[index],
+                        contract.command_resolution_rad,
+                        lower,
+                        upper,
+                    )
+                else:
+                    for position in (lower, upper):
+                        motor.units(position, contract.command_resolution_rad)
                 entries.append(motor)
             mapped[role] = tuple(entries)
         timing = config["timing"]
@@ -172,10 +202,12 @@ class RealWorld:
     def read(self):
         timing, c = self.build.config["timing"], self.contract
         position, velocity = (
-            np.zeros(len(self.actuator_names)),
+            # Keep the trained 21-joint observation layout. The two external
+            # joints contribute zero position error and zero velocity.
+            np.array(c.observation_home_rad, dtype=float),
             np.zeros(len(self.actuator_names)),
         )
-        diagnostics = {"buses": {}}
+        diagnostics = {"buses": {}, "unobserved_joints": sorted(EXTERNAL_JOINTS)}
         for role, worker in self.workers.items():
             state = worker.snapshot()
             now = time.monotonic()
@@ -212,7 +244,12 @@ class RealWorld:
                 "position_age_s": ages,
                 "health_age_s": health_ages,
             }
-        reading = self.imu.read()
+        if isinstance(self.imu, Icm45686Worker):
+            # Pair the ICM sample counter with the timestamp from the same read.
+            reading, imu_diagnostics = self.imu.read(with_diagnostics=True)
+        else:
+            reading = self.imu.read()
+            imu_diagnostics = getattr(self.imu, "diagnostics", {})
         if reading is None:
             raise RuntimeError("Waiting for initialized IMU orientation and gyro reports")
         now = time.monotonic()
@@ -230,7 +267,7 @@ class RealWorld:
         zero = np.asarray([np.cos(self.zero_yaw / 2), 0, 0, -np.sin(self.zero_yaw / 2)])
         quat = quaternion_multiply_wxyz(zero, quat)
         diagnostics["imu_age_s"] = imu_age
-        diagnostics["imu"] = dict(getattr(self.imu, "diagnostics", {}))
+        diagnostics["imu"] = dict(imu_diagnostics)
         self.last_diagnostics = diagnostics
         observation = RobotObservation(
             now,

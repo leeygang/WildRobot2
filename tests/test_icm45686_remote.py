@@ -66,19 +66,25 @@ def test_remote_wizard_uses_pi_config_pins_git_and_reuses_worktree(
         assert command[-3:-1] == ["-t", Pi.target]
         tokens = shlex.split(command[-1])
         assert tokens[0] == "cd" and tokens[1].endswith(sha)
-        assert tokens[2:8] == [
+        assert tokens[2:7] == [
             "&&",
             "exec",
             ".venv/bin/python",
             "-m",
             "wr2.tools.calibrate_icm45686",
-            "wizard",
         ]
         assert tokens[tokens.index("--config") + 1] == str(
             pi / "wr2/descriptions/wr2/motors.yml"
         )
         output = Path(tokens[tokens.index("--output") + 1])
         starts.append(output)
+        if tokens[7] == "verify-forward":
+            assert "--one-test" not in tokens and "--resume" not in tokens
+            output.mkdir(parents=True)
+            (output / "summary.json").write_text('{"check": "forward", "passed": true}')
+            (output / "samples.json").write_text("[]")
+            return SimpleNamespace(returncode=0)
+        assert tokens[7] == "wizard"
         if "--one-test" in tokens:
             assert "--restart" not in tokens
             if "--resume" in tokens:
@@ -130,4 +136,7 @@ def test_remote_wizard_uses_pi_config_pins_git_and_reuses_worktree(
         run = menu / f"verify_{index:03d}"
         assert json.loads((run / "summary.json").read_text())["passed"] is (index == 2)
         assert (run / "samples.json").is_file()
+    assert launcher.run_wizard("wrdev.local", forward_only=True) == 0
+    forward = repo / starts[-1].relative_to(pi)
+    assert json.loads((forward / "summary.json").read_text())["check"] == "forward"
     assert launcher.git(repo, "rev-parse", "HEAD") == sha

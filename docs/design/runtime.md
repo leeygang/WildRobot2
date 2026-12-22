@@ -9,17 +9,18 @@ the existing WildRobot spidev/RPi.GPIO implementation.
 
 ## Export on the training/development machine
 
-The November example below requires its matching November robot description.
-For the [ICM-45686 continuation](wr2_imu_cad_retraining_20261220.md#deployment),
-use the new run directory, its evaluated checkpoint and a new bundle path
-throughout these instructions.
+The [December comparison](wr2_fresh_result_20261221.md) selected the restored
+November weights as the baseline for the December assembly. The Mac already
+has the exported bundle under `results/runtime/wr2_cad20261220_restored40m`.
+To rebuild it on a machine with the training results, choose a new output
+directory if this directory exists.
 
 ```bash
 uv sync --extra training --extra export --extra dev
 uv run --no-sync python -m wr2.tools.export_policy \
-  --run-dir results/wr2_walking/wr2_cad20261127_contact3_continue_seed3 \
-  --checkpoint results/wr2_walking/wr2_cad20261127_contact3_continue_seed3/checkpoints/000040003584 \
-  --output results/runtime/cad20261127_40m
+  --run-dir results/wr2_walking/wr2_cad20261220_from40m_seed3 \
+  --checkpoint results/wr2_walking/wr2_cad20261220_from40m_seed3/initial_params \
+  --output results/runtime/wr2_cad20261220_restored40m
 ```
 
 Select an evaluated intermediate or final checkpoint explicitly. The +40M
@@ -87,7 +88,7 @@ WildRobot Ubuntu setup. Stable USB by-id/by-path names prevent port reordering.
 
 ```bash
 uv sync --locked --python 3.10 --extra runtime
-cp wr2/descriptions/wr2/motors.yml.example wr2/descriptions/wr2/motors.yml
+cp -n wr2/descriptions/wr2/motors.yml.example wr2/descriptions/wr2/motors.yml
 ```
 
 `motors.yml` holds the physical build configuration. Set its shared top-level
@@ -98,16 +99,31 @@ overrides. Each joint record contains its physical `id` and `zero_unit`, the
 absolute raw servo unit at MJCF joint angle 0 radians. The mapping is
 `joint_rad = direction * (raw_unit - zero_unit) * resolution`; there is no
 separate center angle or calibration flag. The loader requires a finite
-`zero_unit` within 0–1000 for every joint and rejects missing/null values.
-The full trained
-joint range must fit the electrical 0–1000-unit range. Check all 21 mappings,
-including the new hip-yaw, neck and head joints. Measure each zero against the
-corresponding physical joint's model-zero pose. The sensor-to-torso quaternion
+`zero_unit` within 0–1000 for every HTD-45H joint. Measure each zero against
+the corresponding physical joint's model-zero pose.
+
+WR2 uses **19 bus servos**. The neck and head use other hardware. Leave
+`neck_yaw` and `head_pitch` out of the HTD-45H configuration. The walking
+backend ignores legacy entries for both, even if calibrated. These joints
+receive no reads, torque changes or targets. The trained 21-position and
+21-velocity arrays still include them at the recorded home pose with zero
+velocity. Keep them stationary at home during trials. Moving them separately
+would invalidate that assumption.
+
+All twelve leg ranges must fit 0–1000 units. On this build the shoulder
+pitch limits extend past electrical travel by 1 unit on the left and 16 on
+the right. Both shoulder pitches are inactive in the policy. For these two
+only, the loader checks that the trained home pose is reachable. Preparation
+interpolates from the measured pose to home, and each commanded target still
+has to pass the joint and electrical checks. No measured zeros are shifted.
+Check physical clearance under support before enabling torque.
+
+The sensor-to-torso quaternion
 defaults to the bundle/model. The [mounted calibration wizard](../hardware/icm45686_calibration.md)
 verifies the physical `imu.axis_map` in `motors.yml` and measures a fixed
 `imu.level_quat_wxyz` tilt correction in the nominal torso frame.
 
-Three bus owners operate independently at 115200 baud with a 6/6/9-servo split.
+Three bus owners operate independently at 115200 baud with a 6/6/7-servo split.
 They round-robin encoders, stagger temperature/voltage/torque-enable reads and
 accept only the latest queued target. Identical targets can skip redundant
 writes; no nonzero deadband changes policy outputs. Encoder velocities use the
@@ -150,14 +166,45 @@ uv run --no-sync python -m wr2.tools.setup_imu
 
 ## Read-only qualification and supported trials
 
-After entering the mappings, collect installed feedback before torque changes:
+### 1. Verify forward accuracy from the Mac
+
+From the repository root, keep motor power **off**, stop competing controllers
+and support the torso near upright. Reposition the support slightly. Use the
+digital level on a [flat shoulder pad](../hardware/icm45686_calibration.md#use-a-single-axis-digital-level)
+with its base pointing from back to front, in absolute degrees.
 
 ```bash
-uv run --no-sync python -m wr2.policies.run_policy \
-  --bundle results/runtime/cad20261127_40m \
-  --hardware-config wr2/descriptions/wr2/motors.yml \
-  --read-only --max-steps 1500
+uv run --extra dev python -m wr2.tools.calibrate_icm45686 verify-forward --host wrdev.local
 ```
+
+Type the angle in degrees, positive for front lower, negative for back
+lower. After Enter, leave WR2 untouched for about 3 seconds of startup and
+10 seconds of measurement. This command reads the Pi's installed correction
+directly and never opens servo devices or saves calibration. Check for
+**Forward accuracy passed** and an error within ±1°. Results return to
+`results/imu/icm45686_calibration/<session>/`.
+
+### 2. Collect read-only timing from the Mac
+
+Keep WR2 secured with the feet unloaded. Power the Pi, IMU and all 19
+servos so they can answer reads. Ensure torque is off, stop other SPI and
+USB controllers and keep a hardware power cutoff accessible. The following
+command never changes servo torque or sends a movement target.
+
+```bash
+uv run --extra dev python -m wr2.tools.qualify_runtime --host wrdev.local
+```
+
+Both Mac commands support `--dry-run` for an offline preview. On a real
+run they publish an isolated revision branch and use a pinned Pi checkout,
+leaving the installed checkout unchanged. The timing launcher copies the
+validated ONNX bundle and takes a snapshot of the Pi's installed
+`motors.yml`. It collects 1,500 ticks at 50 Hz (about 30 seconds after
+startup). It returns the configuration snapshot, manifest, raw ticks and
+`summary.json` under `results/runtime/qualification/<session>/` on the Mac.
+The report checks the 19 encoder ages, health ages, IMU sample rate and
+freshness, inference and loop timing, zero servo target submissions and
+clean shutdown. With the current settings a tick interval over 25 ms fails.
 
 The template's timing limits are provisional measurement limits. Inspect the
 per-joint and separate IMU ages under all three buses operating together, then
@@ -169,23 +216,48 @@ actions are not sent to hardware; it is a timing test, not a balance evaluation.
 They never enable, disable or move servos, including on exit. Fresh valid
 encoder, gyro/quaternion and health samples are required before startup succeeds.
 
-For policy trials, support the robot and keep the physical power-stop accessible.
+### 3. Supported trials on the Pi, only after qualification
+
+**A read-only pass leaves `timing.qualified` false.** It cannot establish
+loaded write latency or physical command delivery. Review those measurements
+on a supported fixture before authorizing motor trials. Use the same
+hardware, calibration and policy revision. Repeat qualification after changes.
+
+At the Pi console, use the two paths printed by the timing launcher for
+`WR2_SOURCE` and `WR2_BUNDLE`. Use the installed file for the reviewed
+timing settings. Have an operator support WR2 throughout, including torque
+release, with the hardware cutoff accessible. Stop on unexpected motion.
+
+```bash
+cd "${WR2_SOURCE:?set the printed Pi checkout path}"
+WR2_CONFIG=/home/leeygang/projects/WildRobot2/wr2/descriptions/wr2/motors.yml
+.venv/bin/python -m wr2.policies.run_policy \
+  --bundle "${WR2_BUNDLE:?set the printed Pi bundle path}" --hardware-config "$WR2_CONFIG" \
+  --stand-only --max-steps 208
+```
+
+Like ToddlerBot's `policies/stand.py`, this interpolates to home and holds it.
+WR2 scales the two-second preparation by 0.8306 and holds for 208 ticks
+(4.16 s). A zero-speed walking command can still cause stepping. Review
+stance, tracking, tilt, joint feedback and shutdown before moving on.
+
+For a separate, supported forward trial, keep the power cutoff accessible.
 Choose the software action delay explicitly after measuring the installed
 transport/actuation latency. TB skips its simulated delay on real hardware; use
 zero if the measured physical latency already supplies the trained delay.
 Avoid adding a second 20 ms delay without evidence.
 
 ```bash
-uv run --no-sync python -m wr2.policies.run_policy \
-  --bundle results/runtime/cad20261127_40m \
-  --hardware-config wr2/descriptions/wr2/motors.yml \
-  --action-delay-steps 0 --max-steps 250 --command 0 0 0
+.venv/bin/python -m wr2.policies.run_policy \
+  --bundle "$WR2_BUNDLE" --hardware-config "$WR2_CONFIG" \
+  --action-delay-steps "${WR2_DELAY:?set measured choice 0 or 1}" \
+  --max-steps 50 --command 0.08306 0 0
 ```
 
-This example uses zero additional delay conditionally on that measurement.
-Preparation is additional to the bounded active trial. First qualify standing;
-then use short supported walking trials within the trained physical command
-range. Fixed command arguments are in m/s, m/s and rad/s.
+The forward command is 0.10 TB m/s scaled to 0.08306 WR2 m/s. The 50 active
+ticks cover about two scaled gait periods. Preparation and holding come
+before that second of motion. This is a bounded supported test with torque
+release at the end. It does not test independent balance or a controlled stop.
 
 The runner owns disabled/prepare/active/fault transitions. Invalid or stale
 feedback, nonfinite actions, operating-voltage violations, temperature at or

@@ -1,0 +1,256 @@
+"""Run the WR2 50 Hz read-only policy check on the Pi and review it on the Mac."""
+
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import shlex
+import subprocess
+
+import numpy as np
+
+from wr2.agents.bno085_test_loop import LoopError, Remote, digest, git, write_json
+from wr2.policies.bundle import PolicyBundle
+from wr2.sensing.icm45686_imu import MAX_SAMPLE_GAP_S, IcmCalibration
+from wr2.sim.real_world import HardwareBuild
+from wr2.tools import icm45686_remote as launcher
+
+
+STEPS = 1500
+DEFAULT_BUNDLE = Path("results/runtime/wr2_cad20261220_restored40m")
+SOURCES = launcher.SOURCES + (
+    "wr2/tools/qualify_runtime.py",
+    "wr2/actuation/servo_worker.py",
+    "wr2/policies/bundle.py",
+    "wr2/policies/run_policy.py",
+    "wr2/sim/interface.py",
+    "wr2/sim/real_world.py",
+    "wr2/descriptions/default.yml",
+    "wr2/descriptions/wr2/robot.yml",
+    "wr2/descriptions/wr2/actuator_order.txt",
+    "wr2/descriptions/wr2/wr2.xml",
+    "wr2/descriptions/wr2/wr2_mjx.xml",
+)
+
+
+def summarize(path, build, contract, steps=STEPS):
+    """Review actual read-only ticks. No command delivery can be qualified here."""
+    limits = build.config["timing"]
+    errors = []
+    with Path(path).open() as stream:
+        rows = [json.loads(line) for line in stream]
+    events = [r["event"] for r in rows]
+    if (
+        events != ["start"] + ["tick"] * steps + ["complete", "disabled"]
+        or rows[0].get("read_only") is not True
+        or rows[0]["max_steps"] != steps
+    ):
+        errors.extend(r["reason"] for r in rows if "reason" in r)
+        errors.append("Missing or incomplete read-only run or shutdown")
+        return dict(passed=False, ticks=events.count("tick"), errors=errors)
+    ticks = rows[1:-2]
+    if any(
+        r["index"] != n
+        or len(r["actor_input"]) != contract.observation_size
+        or len(r["action"]) != len(contract.active_indices)
+        or "target_units" in r["hardware"]
+        for n, r in enumerate(ticks)
+    ):
+        errors.append("Invalid inference sequence or hardware target submitted")
+    periods = np.diff([r["time_s"] for r in rows[1:-1]])
+    deadline = contract.control_period_s + limits["max_cycle_overrun_s"]
+    if not np.all((periods > 0) & (periods <= deadline)):
+        errors.append("Control tick interval exceeded the configured deadline")
+    if not np.isclose(
+        periods.mean(),
+        contract.control_period_s,
+        rtol=0,
+        atol=limits["max_cycle_overrun_s"],
+    ):
+        errors.append("Observed control period does not match the walking policy")
+    positions, health = {}, {}
+    for role, motors in build.boards.items():
+        bus = [r["hardware"]["buses"][role] for r in ticks]
+        if any(b["write_commands"] != 0 or b["last_submit_s"] is not None for b in bus):
+            errors.append(f"Unexpected servo command on {role}")
+        ages = np.asarray([b["position_age_s"] for b in bus])
+        health_ages = np.asarray([b["health_age_s"] for b in bus])
+        if ages.shape != (steps, len(motors)) or health_ages.shape != (
+            steps,
+            len(motors),
+            3,
+        ):
+            errors.append(f"Missing feedback on {role}")
+            continue
+        if not np.all((ages >= 0) & (ages <= limits["max_position_age_s"][role])):
+            errors.append(f"Encoder age exceeded the limit on {role}")
+        if not np.all((health_ages >= 0) & (health_ages <= limits["max_health_age_s"])):
+            errors.append(f"Health age exceeded the limit on {role}")
+        for motor, age in zip(motors, ages.max(axis=0)):
+            positions[motor.name] = float(age)
+        health[role] = float(health_ages.max())
+    ages = np.asarray([r["hardware"]["imu_age_s"] for r in ticks])
+    imu = [r["hardware"]["imu"] for r in ticks]
+    samples = np.array([d["sample_count"] for d in imu])
+    stamps = np.asarray([r["observation_time_s"] for r in ticks]) - ages[:, 0]
+    gap = max(d["max_sample_gap_s"] for d in imu)
+    rate = (
+        float((samples[-1] - samples[0]) / (stamps[-1] - stamps[0]))
+        if stamps[-1] > stamps[0]
+        else 0
+    )
+    if (
+        not 160 <= rate <= 240
+        or not 0 < gap <= MAX_SAMPLE_GAP_S
+        or not np.all(
+            (ages >= 0) & (ages <= min(limits["max_imu_age_s"], MAX_SAMPLE_GAP_S))
+        )
+        or np.any(np.diff(samples) <= 0)
+        or np.any(np.diff(stamps) <= 0)
+    ):
+        errors.append("IMU rate, sample gap or freshness failed")
+    return dict(
+        passed=not errors,
+        errors=errors,
+        ticks=steps,
+        scope="Read-only feedback and inference. Command delivery and physical motion remain unqualified.",
+        loop_hz=float(1 / periods.mean()) if periods.mean() > 0 else 0,
+        max_tick_interval_s=float(periods.max()),
+        max_inference_s=max(r["inference_s"] for r in ticks),
+        max_read_s=max(r["read_s"] for r in ticks),
+        max_position_age_s=positions,
+        max_health_age_s=health,
+        imu_hz=rate,
+        max_imu_age_s=float(ages.max()),
+        max_imu_gap_s=gap,
+    )
+
+
+def run(host, bundle_path, dry_run=False):
+    bundle = PolicyBundle.load(bundle_path)
+    root = launcher.ROOT
+    if git(root, "status", "--porcelain", "--", *SOURCES):
+        raise LoopError("Commit the runtime sources before deployment")
+    sha = git(root, "rev-parse", "HEAD")
+    remote = Remote(host=host)
+    repo = Path(remote.repository)
+    base = Path("results/runtime/qualification")
+    source = repo / base / "source" / sha
+    session = base / datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    local, output = root / session, repo / session
+    installed = repo / "wr2/descriptions/wr2/motors.yml"
+    command = [
+        ".venv/bin/python",
+        "-m",
+        "wr2.policies.run_policy",
+        "--bundle",
+        str(output / "bundle"),
+        "--hardware-config",
+        str(output / "motors.yml"),
+        "--read-only",
+        "--max-steps",
+        str(STEPS),
+        "--log",
+        str(output / "ticks.jsonl"),
+    ]
+    manifest = dict(
+        git_sha=sha,
+        source=str(source),
+        host=host,
+        output=str(output),
+        config=str(installed),
+        command=command,
+        bundle=bundle.manifest,
+        source_hashes={p: digest(root / p) for p in SOURCES},
+    )
+    if dry_run:
+        HardwareBuild.load(root / "wr2/descriptions/wr2/motors.yml", bundle.contract)
+        print(json.dumps(manifest, indent=2))
+        return 0
+    print(
+        f"Read-only run on {remote.target}. Support WR2, power the servos and stop other controllers.",
+        flush=True,
+    )
+    launcher.prepare_pi(remote, local, manifest)
+    # Pin the actual Pi configuration without modifying the installed file.
+    remote.python(
+        "from pathlib import Path; import sys,shutil; out=Path(sys.argv[1]); "
+        "(out/'bundle').mkdir(parents=True); shutil.copyfile(sys.argv[2],out/'motors.yml')",
+        output,
+        installed,
+    )
+    remote.copy(local / "motors.yml", str(output / "motors.yml"), download=True)
+    build = HardwareBuild.load(local / "motors.yml", bundle.contract)
+    imu = build.config["imu"]
+    if (
+        imu.get("sensor") != "icm45686"
+        or not IcmCalibration.load(imu).calibrated
+        or imu.get("level_quat_wxyz") is None
+    ):
+        raise LoopError("Installed ICM calibration is incomplete")
+    for name in (
+        "manifest.json",
+        "policy.onnx",
+        "contract.json",
+        "training_config.yaml",
+        "run_config.json",
+    ):
+        remote.copy(bundle.root / name, str(output / "bundle" / name))
+    print(f"Collecting {STEPS} ticks. Local results in {local}", flush=True)
+    status = subprocess.run(
+        [
+            "ssh",
+            *remote.options,
+            remote.target,
+            "cd " + shlex.quote(str(source)) + " && exec " + shlex.join(command),
+        ]
+    ).returncode
+    if (
+        remote.python(
+            "from pathlib import Path; import sys; print(int(Path(sys.argv[1]).is_file()))",
+            output / "ticks.jsonl",
+        )
+        != "1"
+    ):
+        raise LoopError(
+            "Pi did not produce a timing log. Check the preceding Pi output."
+        )
+    log = local / "ticks.jsonl"
+    remote.copy(log, str(output / "ticks.jsonl"), download=True)
+    result = summarize(log, build, bundle.contract)
+    if status:
+        result["passed"] = False
+        result["errors"].append(f"Pi command exited with status {status}")
+    write_json(local / "summary.json", result)
+    print(json.dumps(result, indent=2))
+    print(f"Pi checkout {source}\nPi bundle {output / 'bundle'}")
+    print(
+        "Review the read-only result before any motion. This command never enables arming."
+    )
+    return 0 if result["passed"] else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="wrdev.local")
+    parser.add_argument("--bundle", type=Path, default=DEFAULT_BUNDLE)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Check the local bundle and mapping without SSH",
+    )
+    args = parser.parse_args()
+    try:
+        raise SystemExit(run(args.host, args.bundle, args.dry_run))
+    except (
+        LoopError,
+        OSError,
+        ValueError,
+        KeyError,
+        subprocess.SubprocessError,
+    ) as exc:
+        parser.exit(1, f"Read-only qualification failed. {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
