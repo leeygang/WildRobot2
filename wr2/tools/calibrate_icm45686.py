@@ -5,6 +5,7 @@ The optional one-test menu prepares WR2's calibrated joint-zero pose.
 """
 
 import argparse
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime
 import hashlib
@@ -25,7 +26,11 @@ from wr2.sensing.icm45686_imu import (
     sensor_kind,
     validate_imu_config,
 )
-from wr2.sensing.imu import hardware_imu_mount, rotate_vector_wxyz
+from wr2.sensing.imu import (
+    hardware_imu_mount,
+    quaternion_conjugate_wxyz,
+    rotate_vector_wxyz,
+)
 from wr2.tools.icm45686_fit import (
     AXIS_MAP,
     CHECK_POSES,
@@ -35,6 +40,7 @@ from wr2.tools.icm45686_fit import (
     duplicate_index,
     fit_accelerometer,
     level_correction,
+    level_reference,
     pose_label,
     pose_suggestions,
 )
@@ -43,6 +49,17 @@ from wr2.tools.setup_imu import infer_axis, MOTIONS
 
 
 POSE_CAPTURE_S = 8
+LEVEL_GUIDE = {
+    "forward": (
+        "Front-to-back level (pitch). Point the level from WR2's back toward its chest.\n"
+        "Adjust the support forward or backward until the bubble is centered."
+    ),
+    "left-right": (
+        "Left-to-right level (roll). Point the level along the line between the shoulders.\n"
+        "Adjust the support sideways until the bubble is centered."
+    ),
+}
+LEVEL_COMMANDS = {f"level-{axis}": axis for axis in LEVEL_GUIDE}
 
 
 def capture(sensor, seconds, clock=time.monotonic, sleep=time.sleep):
@@ -257,6 +274,7 @@ def initialize(path):
     )
     imu.pop("axis_map_measurements", None)
     imu.pop("level_quat_wxyz", None)
+    imu.pop("level_references", None)
     config["spi"] = dict(DEFAULT_SPI)
     timing = config.setdefault("timing", {})
     timing["qualified"] = False
@@ -283,6 +301,7 @@ def plan(path):
         },
         saved_axis_map=imu.get("axis_map"),
         saved_level_quat_wxyz=imu.get("level_quat_wxyz"),
+        saved_level_directions=list(level_references(imu)),
         expected_axis_map=AXIS_MAP,
         procedure=[
             dict(
@@ -293,9 +312,12 @@ def plan(path):
                 command="accel",
                 how=f"Position WR2 first, press Enter, then hold for {POSE_CAPTURE_S}s. Use n for another idea. Collect at least 9 tilts and 3 new checks.",
             ),
-            dict(
-                command="level",
-                how="Stand upright. Level a fixed shoulder pad front to back and side to side. Press Enter and hold still for 10s.",
+            *(
+                dict(
+                    command=command,
+                    how=f"Use the fixed shoulder pad. {LEVEL_GUIDE[axis]} Press Enter and hold still for 10s.",
+                )
+                for command, axis in LEVEL_COMMANDS.items()
             ),
             dict(
                 command="axes",
@@ -313,8 +335,10 @@ class CancelStep(KeyboardInterrupt):
     """Return from an individual test without installing pending measurements."""
 
 
-def prompt(input_fn, message, *, enter="continue", option=""):
-    keys = f"Enter = {enter}" + (f" | {option}" if option else "") + " | q = pause"
+def prompt(input_fn, message, *, enter="continue", option="", quit_label="pause"):
+    keys = (
+        f"Enter = {enter}" + (f" | {option}" if option else "") + f" | q = {quit_label}"
+    )
     while True:
         response = input_fn(f"{message}\n[{keys}] ").strip().lower()
         if response == "q":
@@ -430,29 +454,75 @@ def collect_poses(sensor, bias, state, checkpoint, input_fn):
         )
 
 
-def measure_level(sensor, cal, input_fn, *, check_zero=None):
+def level_references(imu):
+    """Older calibrations leveled both directions in a single upright pose."""
+    if "level_references" in imu:
+        references = imu["level_references"]
+        if (
+            not isinstance(references, dict)
+            or not references.keys() <= LEVEL_GUIDE.keys()
+        ):
+            raise ValueError("Invalid imu.level_references directions")
+        return references.copy()
+    trim = imu.get("level_quat_wxyz")
+    if trim is None:
+        return {}
+    hardware_imu_mount({"imu": imu}, [1, 0, 0, 0])
+    up = rotate_vector_wxyz(quaternion_conjugate_wxyz(trim), [0, 0, 1])
+    return {axis: up.tolist() for axis in LEVEL_GUIDE}
+
+
+def restore_level(imu, state):
+    if "level_references" in state:
+        imu["level_references"] = state["level_references"]
+    if "level" in state:
+        imu.update(axis_map=AXIS_MAP.copy(), level_quat_wxyz=state["level"])
+
+
+def measure_level(sensor, imu, state, axis, input_fn, *, check_zero=None):
+    cal = IcmCalibration.load(imu)
+    references = level_references(imu)
     while True:
         prompt(
             input_fn,
-            "Stand WR2 upright on a firm support. Place a small level on the flat pad\n"
-            "above either shoulder servo, clear of the raised rim. Center the bubble\n"
-            "front to back and side to side. Leave WR2 still for 10 seconds after Enter.",
-            enter="measure level",
+            "Keep WR2 upright. Place a small bubble level on the flat pad above either\n"
+            "shoulder servo, clear of the raised rim.\n"
+            f"{LEVEL_GUIDE[axis]}\n"
+            "Only this direction needs to be level. Keep WR2 still for 10 seconds after Enter.",
+            enter=f"measure {axis} level",
         )
         if check_zero is not None:
             check_zero()
         try:
             mean, _ = stationary(capture(sensor, 10), cal.gyro_bias)
-            trim = level_correction(mean, cal)
-            print(
-                f"Fixed tilt correction {np.rad2deg(2 * np.arctan2(np.linalg.norm(trim[1:]), trim[0])):.2f} degrees."
+            references[axis] = level_reference(mean, cal)
+            trim = (
+                level_correction(references["forward"], references["left-right"])
+                if references.keys() == LEVEL_GUIDE.keys()
+                else None
             )
-            return trim
+            break
         except ValueError as error:
             print(
-                f"Level not saved. {error}. Recheck both directions and try again.",
+                f"Level not saved. {error}. Recheck the {axis} level and try again.",
                 flush=True,
             )
+    if check_zero is not None:
+        check_zero()
+    imu["level_references"] = state["level_references"] = references
+    imu.pop("axis_map_measurements", None)
+    state["directions"].clear()
+    if trim is None:
+        imu["axis_map"] = None
+        imu.pop("level_quat_wxyz", None)
+        state.pop("level", None)
+        print(f"{axis.capitalize()} recorded. The other direction is still needed.")
+    else:
+        imu["axis_map"] = AXIS_MAP.copy()
+        imu["level_quat_wxyz"] = state["level"] = trim
+        print(
+            f"Both directions measured. Fixed tilt correction {np.rad2deg(2 * np.arctan2(np.linalg.norm(trim[1:]), trim[0])):.2f} degrees."
+        )
 
 
 def check_directions(sensor, config, input_fn, measured, checkpoint):
@@ -503,6 +573,7 @@ def apply_fit(imu, fitted):
     values.pop("accel_pose_residual_g", None)
     values.update(fitted)
     imu.pop("level_quat_wxyz", None)
+    imu.pop("level_references", None)
     imu.pop("axis_map_measurements", None)
     imu["axis_map"] = None
 
@@ -637,34 +708,47 @@ def calibrate(
             )
             apply_fit(imu, fitted)
 
-        if wizard or operation in ("level", "axes"):
+        if wizard or operation in ("level", "axes", *LEVEL_COMMANDS):
             cal = IcmCalibration.load(imu)
             if not cal.calibrated:
                 raise ValueError(
                     "Measure gyro and accelerometer before checking mounting"
                 )
-            imu["axis_map"] = AXIS_MAP.copy()
             if wizard or operation == "level":
-                print("\n[2/4] Set the upright reference with a level.")
+                print(
+                    "\n[2/4] Level front to back and left to right in separate recordings."
+                )
                 if (
                     "level" in state
                     and prompt(
                         input_fn,
-                        "The upright reference is saved. Repeating it also repeats the three motions.",
+                        "Both levels are saved. Repeating them also repeats the three motions.",
                         enter="keep saved level",
-                        option="L = level again",
+                        option="L = redo both levels",
                     )
                     == "l"
                 ):
                     state.pop("level")
+                    state.pop("level_references", None)
                     state["directions"].clear()
                     checkpoint()
-                if "level" not in state:
-                    state["level"] = measure_level(sensor, cal, input_fn)
-                    checkpoint()
-                imu["level_quat_wxyz"] = state["level"]
-                imu.pop("axis_map_measurements", None)
+                # The standalone level command always measures a fresh pair.
+                if not wizard:
+                    imu.pop("level_quat_wxyz", None)
+                    imu.pop("level_references", None)
+                restore_level(imu, state)
+                for axis in LEVEL_GUIDE:
+                    if axis not in level_references(imu):
+                        measure_level(sensor, imu, state, axis, input_fn)
+                        checkpoint()
+            elif operation in LEVEL_COMMANDS:
+                measure_level(sensor, imu, state, LEVEL_COMMANDS[operation], input_fn)
             if wizard or operation == "axes":
+                if imu.get("level_references") and imu.get("level_quat_wxyz") is None:
+                    raise ValueError(
+                        "Complete both level directions before checking motions"
+                    )
+                imu["axis_map"] = AXIS_MAP.copy()
                 print(
                     "\n[3/4] Check the three directions. Move only AFTER you see START.\n"
                     "For each turn or tilt, aim for roughly 30–45 degrees. Hold it until STOP."
@@ -713,7 +797,14 @@ def calibration_menu(
     """Run one operator-selected measurement per iteration. Only s installs it."""
     from wr2.tools.servo_zero import UnloadError, hold_zero, zero_targets
 
-    choices = {"1": "gyro", "2": "accel", "3": "level", "4": "axes", "5": "verify"}
+    choices = {
+        "1": "gyro",
+        "2": "accel",
+        "3": "forward",
+        "4": "left-right",
+        "5": "axes",
+        "6": "verify",
+    }
     imu = config["imu"]
     if "gyro" in state:
         imu["calibration"].update(state["gyro"])
@@ -725,29 +816,30 @@ def calibration_menu(
             print(f"Pending fit is unusable. {error} Select 2 to recalibrate.")
         else:
             apply_fit(imu, fitted)
-            if "level" in state:
-                imu.update(axis_map=AXIS_MAP.copy(), level_quat_wxyz=state["level"])
-                if len(state["directions"]) == len(MOTIONS):
-                    imu["axis_map_measurements"] = state["directions"]
+            restore_level(imu, state)
+            if "level" in state and len(state["directions"]) == len(MOTIONS):
+                imu["axis_map_measurements"] = state["directions"]
             print("Using the validated accelerometer fit from the paused wizard.")
 
     dirty = False
     attempts = 0
     while True:
+        references = level_references(config["imu"])
         print(
             "\nICM-45686  |  Choose one test\n"
             "  1  Measure gyro bias\n"
             "  2  Calibrate the accelerometer with multiple tilts\n"
-            "  3  Set the upright reference with a level\n"
-            "  4  Check turn, pitch and roll directions\n"
-            "  5  Verify stationary orientation for 60 seconds\n"
+            f"  3  Level front to back (pitch)   [{'measured' if 'forward' in references else 'needed'}]\n"
+            f"  4  Level left to right (roll)    [{'measured' if 'left-right' in references else 'needed'}]\n"
+            "  5  Check turn, pitch and roll directions\n"
+            "  6  Verify stationary orientation for 60 seconds\n"
             "  s  Save changes and stay here\n"
             "  q  Quit without saving further changes"
         )
         print(
             "Unsaved calibration changes." if dirty else "No new measurements pending."
         )
-        key = input_fn("Select 1–5, s or q: ").strip().lower()
+        key = input_fn("Select 1–6, s or q: ").strip().lower()
         if key == "q":
             print(
                 "Leaving the menu. Unsaved changes discarded."
@@ -784,50 +876,67 @@ def calibration_menu(
 
         # Roll back only this step on cancel, a bad capture, or a servo fault.
         step = choices[key]
+        leveling = step in LEVEL_GUIDE
         candidate, pending = deepcopy(config), deepcopy(state)
         imu = candidate["imu"]
         cal = IcmCalibration.load(imu)
         if step != "gyro" and imu["calibration"].get("gyro_bias_rad_s") is None:
             print("Measure gyro bias with option 1 first.")
             continue
-        if step in ("level", "axes", "verify") and not cal.calibrated:
+        if (leveling or step in ("axes", "verify")) and not cal.calibrated:
             print("Complete the accelerometer fit with option 2 first.")
             continue
-        if step == "verify" and imu.get("level_quat_wxyz") is None:
-            print("Set the upright reference with option 3 first.")
+        if step in ("axes", "verify") and imu.get("level_quat_wxyz") is None:
+            print(
+                "Complete both level directions first. Select the missing option shown above (3 or 4)."
+            )
             continue
         try:
-            targets = zero_targets(config)
-            prompt(
+            # Offer IMU-only leveling before requiring a servo map or opening any bus.
+            targets = None if leveling else zero_targets(config)
+            response = prompt(
                 input_fn,
                 "Support WR2 securely with the limbs free to move. Stop other motor controllers.\n"
-                f"Turn on servo power. {len(targets)} joints will move to zero. Neck and head are skipped.\n"
-                "Keep supporting the robot when torque releases. Press q to return to the menu.",
-                enter=f"move {len(targets)} servos to zero",
+                + (
+                    "To skip zeroing, keep motor power OFF and type s.\n"
+                    if leveling
+                    else ""
+                )
+                + "To move the legs, waist and arms to zero, turn servo power ON and press Enter.\n"
+                "Neck and head are skipped. Keep supporting WR2 when torque releases.",
+                enter="move 19 servos to zero",
+                option="s = skip servo zeroing" if leveling else "",
+                quit_label="return to menu",
             )
             if path.read_bytes() != original:
                 raise RuntimeError(
-                    "Hardware file changed. Reopen the menu before moving servos."
+                    "Hardware file changed. Reopen the menu before continuing."
                 )
-            with hold_zero(targets, sleep=sleep) as check_zero:
-                if step == "level":
-                    print(
-                        "Holding zero for up to 90 seconds. Support the torso throughout and after capture.",
-                        flush=True,
-                    )
-                    imu["axis_map"] = AXIS_MAP.copy()
+            if response == "s":
+                print(
+                    "Servo zeroing skipped. Keep motor power off and support the torso securely."
+                )
+                hold = nullcontext()
+            else:
+                hold = hold_zero(
+                    targets if targets is not None else zero_targets(config),
+                    sleep=sleep,
+                )
+            with hold as check_zero:
+                if leveling:
+                    if check_zero is not None:
+                        print(
+                            "Holding zero for up to 90 seconds. Support the torso throughout and after capture.",
+                            flush=True,
+                        )
                     sensor = factory(candidate["spi"])
                     try:
                         sensor.open()
-                        trim = measure_level(
-                            sensor, cal, input_fn, check_zero=check_zero
+                        measure_level(
+                            sensor, imu, pending, step, input_fn, check_zero=check_zero
                         )
-                        check_zero()
                     finally:
                         sensor.close()
-                    imu["level_quat_wxyz"] = pending["level"] = trim
-                    imu.pop("axis_map_measurements", None)
-                    pending["directions"] = {}
 
             if step == "verify":
                 prompt(
@@ -844,7 +953,7 @@ def calibration_menu(
                     else "Verification failed. Check the messages above."
                 )
                 continue
-            if step != "level":
+            if not leveling:
                 print(
                     "Keep WR2 supported. Switch motor power off before moving the torso by hand."
                 )
@@ -866,6 +975,7 @@ def calibration_menu(
                         )
                         apply_fit(imu, fitted)
                         pending.pop("level", None)
+                        pending.pop("level_references", None)
                         pending["directions"] = {}
                     elif step == "axes":
                         imu["axis_map"] = AXIS_MAP.copy()
@@ -889,9 +999,9 @@ def calibration_menu(
             print(f"Test stopped. {exc}")
             continue
         config, state, dirty = candidate, pending, True
-        if step == "level":
+        if leveling and imu.get("level_quat_wxyz") is not None:
             print(
-                "New level staged. Previous direction checks cleared. Select 4 to repeat them."
+                "New level staged. Previous direction checks cleared. Select 5 to repeat them."
             )
         print("Measurement complete. Press s to save or choose another test.")
 
@@ -902,6 +1012,11 @@ def verify(path, duration=60.0, output=None, *, candidate=None):
     validate_imu_config(config)
     if config.get("imu", {}).get("sensor") != "icm45686":
         raise ValueError("Configure imu.sensor: icm45686 first")
+    if (
+        config["imu"].get("level_references")
+        and config["imu"].get("level_quat_wxyz") is None
+    ):
+        raise ValueError("Complete both level directions before verification")
     output = Path(
         output or f"results/imu/icm45686_runtime_{datetime.now():%Y%m%d_%H%M%S}"
     )
@@ -1108,13 +1223,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "operation",
-        choices=("plan", "init", "gyro", "accel", "level", "axes", "verify", "wizard"),
+        choices=(
+            "plan",
+            "init",
+            "gyro",
+            "accel",
+            "level",
+            *LEVEL_COMMANDS,
+            "axes",
+            "verify",
+            "wizard",
+        ),
     )
     parser.add_argument("--config", type=Path)
     parser.add_argument(
         "--one-test",
         action="store_true",
-        help="Show the calibration menu. Zero the legs, waist and arms before each test. Skip neck and head.",
+        help="Show the calibration menu. Zero the legs, waist and arms before each test. Leveling can skip servo zeroing.",
     )
     parser.add_argument(
         "--host", help="Launch the interactive wizard from the Mac on wrdev.local"

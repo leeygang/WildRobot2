@@ -196,14 +196,49 @@ def fit_accelerometer(means, checks):
     return result
 
 
-def level_correction(mean, calibration):
-    """Shortest rotation from corrected upright specific force to torso +Z."""
+def level_reference(mean, calibration):
+    """Unit specific force in nominal torso coordinates, before mechanical trim."""
     corrected = (mean - calibration.accel_bias) * calibration.accel_scale
     up = rotate_vector_wxyz(axis_map_to_quaternion(AXIS_MAP), corrected) / GRAVITY
     norm = np.linalg.norm(up)
     if not np.isfinite(norm) or abs(norm - 1) > 0.02:
         raise ValueError("Corrected gravity is outside 1g ± 0.02g")
-    x, y, z = up / norm
-    if z < np.cos(np.deg2rad(10)):
-        raise ValueError("Tilt exceeds 10 degrees. Check the level and board mounting")
-    return normalize_quaternion_wxyz([1 + z, y, -x, 0]).tolist()
+    if up[2] / norm < np.cos(np.deg2rad(10)):
+        raise ValueError("Tilt exceeds 10 degrees. Keep WR2 close to upright")
+    return (up / norm).tolist()
+
+
+def level_correction(forward, left_right):
+    """Find one tilt-only mount rotation from two independently leveled poses."""
+    # Either reference may come from a previous session on disk.
+    for reference in (forward, left_right):
+        if (
+            np.shape(reference) != (3,)
+            or not np.isclose(np.linalg.norm(reference), 1.0)
+            or reference[2] < np.cos(np.deg2rad(10))
+        ):
+            raise ValueError(
+                "Expected an upright unit gravity vector within 10 degrees"
+            )
+    # The bubble constrains only torso X in the first pose and Y in the second.
+    # Near upright, each residual is the small correction to that component of
+    # the estimated up vector. Reproject both readings to account for cross-tilt.
+    up = np.array([0.0, 0.0, 1.0])
+    for _ in range(10):
+        x, y, z = up
+        trim = normalize_quaternion_wxyz([1 + z, y, -x, 0])
+        residual = np.array(
+            [
+                rotate_vector_wxyz(trim, forward)[0],
+                rotate_vector_wxyz(trim, left_right)[1],
+            ]
+        )
+        if np.linalg.norm(residual) < 1e-7:
+            if z < np.cos(np.deg2rad(10)):
+                raise ValueError(
+                    "Combined tilt exceeds 10 degrees. Check the board mounting"
+                )
+            return trim.tolist()
+        up[:2] += residual
+        up /= np.linalg.norm(up)
+    raise ValueError("Could not combine the two level readings")

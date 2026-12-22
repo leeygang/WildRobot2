@@ -15,8 +15,9 @@ uv run --extra dev python -m wr2.tools.calibrate_icm45686 wizard --host wrdev.lo
 
 The menu reads the **Pi’s installed** `motors.yml`. It can also use the
 accelerometer fit from a paused wizard after the three check poses pass.
-You do not need to repeat those poses to set a new level.
-The test uses 19 joints across the legs, waist and arms. It skips
+You do not need to repeat those poses to set a new level. **Leveling can
+run with motor power off.** Powered tests use 19 joints across the legs,
+waist and arms. They skip
 `neck_yaw` and `head_pitch` even if their zeros are set. Their zeros may
 stay unset and those servos can be disconnected.
 
@@ -24,40 +25,47 @@ stay unset and those servos can be disconnected.
 |---|---|
 | **1** | Remeasure stationary gyro bias |
 | **2** | Continue an incomplete accelerometer set or measure a new set |
-| **3** | **Remeasure the upright reference while the 19 participating joints hold zero** |
-| **4** | Check left turn, forward pitch and right lean |
-| **5** | Verify the staged calibration for 60 seconds |
+| **3** | Level front to back (pitch). Point the level toward the chest. |
+| **4** | Level left to right (roll). Align the level with the shoulders. |
+| **5** | Check left turn, forward pitch and right lean |
+| **6** | Verify the staged calibration for 60 seconds |
 | **s** | Save the staged measurements to the Pi and return to the menu |
 | **q** | Exit the menu and discard changes since the last save |
 
-To repeat **only leveling** follow these steps.
+To measure **both directions with motor power off**, support the torso
+upright on a firm surface. Leave the Pi and IMU powered.
 
-1. Select **3**. Support the torso securely with feet unloaded, limbs free
-   to move and the motor power switch within reach. Power the servos when
-   prompted. Press Enter to move the 19 joints to their individual calibrated
-   zeros. Opening the menu alone sends no commands.
-2. Wait for **Verified 19 servo zeros**. The servos now hold position.
-   Place a level on a [fixed shoulder pad](#2-level-the-torso-once) and adjust
-   the support until it reads level in both directions. Do not push against a
-   powered joint.
-3. Press Enter again and keep still for the 10-second recording. Keep the
-   torso supported as the servos release. The hold expires after 90 seconds
-   including positioning and capture. A failed check returns to the menu
-   without accepting that measurement.
-4. Press **s**, then **q**. Alternatively, select **4** or **5** to check the
-   result before saving. A new level clears the previous direction checks.
-   Saving clears installed timing qualification. It never changes the servo zeros.
+1. Choose **3**. At the servo prompt, type **s** and press Enter to skip
+   zeroing. The wizard leaves the servo buses untouched.
+2. Place the bubble level on a [fixed shoulder pad](#2-level-the-torso-in-two-directions)
+   front to back. Adjust the support until the bubble is centered. Press
+   Enter at the measurement prompt and keep still for **10 seconds**.
+3. Back at the menu, choose **4**, then **s** at the servo prompt again.
+   Turn the level a quarter turn so it runs left to right. Center the bubble,
+   press Enter and keep still for **10 seconds**.
+4. At the **main menu**, **s** saves changes to the Pi. Press **q** to exit.
 
-Each selected test first moves to calibrated zero. The level step holds torque
-through the measurement and checks readback before and after capture. The
-other steps release torque after zeroing, before stationary IMU measurements
-or manual rotations. Keep supporting WR2 and switch motor power off after
-release. Within a test, **q** cancels that step and returns to the menu.
+You can measure either direction first, save one and finish later, or repeat
+just one. A previous combined level counts for both. A new reading keeps the
+other direction and clears the previous motion checks. Both levels must be
+available before choosing **5** or **6**. Saving clears timing qualification
+and leaves servo zeros unchanged.
+
+To **hold calibrated joint zeros** instead, support WR2 with feet unloaded,
+limbs free and the motor power switch within reach. At the servo prompt,
+turn on motor power and press **Enter**. Wait for **Verified 19 servo zeros**.
+Adjust the support without pushing against a powered joint. The 90-second
+hold includes positioning and recording. Readback checks run before and
+after capture. A failed check discards that measurement.
+
+Options **1, 2, 5 and 6** always zero the servos, then release torque before
+the IMU test. Keep supporting WR2 and switch motor power off after release.
+Within a test, **q** cancels that step and returns to the menu.
 Ctrl-C interrupts the session. Only **s** installs menu changes. Paused wizard
 poses stay available. Repeated verification reports are collected on the Mac
 in separate `verify_001`, `verify_002`, … folders when the menu exits.
 
-All three USB buses must be mapped and the 19 participating `zero_unit` values
+For powered tests, all three USB buses must be mapped and the 19 participating `zero_unit` values
 measured. The menu lists missing required zeros and blocks motion if any are unset. Use
 [servo setup option 4](servo_setup.md#calibrate-the-unit-for-joint-zero) to
 measure them. The menu uses the existing HTD-45H setup speed, position mode,
@@ -92,7 +100,7 @@ open docs/hardware/wr2_basic_poses.png docs/hardware/wr2_diagonal_poses.png docs
 |---|---|---|
 | Gyro, only if missing | Rest WR2 on a firm surface and let go | Leave it still for 20 seconds |
 | 1. Collect tilts | Put WR2 in the suggested pose or another new tilt | Hold for 8 seconds until **DONE** |
-| 2. Set upright | Center a level on a fixed shoulder pad in both directions | Keep WR2 still for 10 seconds |
+| 2. Set upright | Center the bubble front to back, then left to right at the next prompt | Keep WR2 still for 10 seconds per direction |
 | 3. Check movement | Start upright, ready to move the whole torso | Wait for **START**, move once, then hold until **STOP** |
 | 4. Verify | Return to level on a firm support and let go | Wait about 3 seconds for startup and 60 seconds for the test |
 
@@ -169,18 +177,23 @@ suggestion. If a fit pose needs replacing, the wizard keeps the other fit
 poses and requests fresh checks. A failed check set can be repeated with
 the same fit.
 
-## 2. Level the torso once
+## 2. Level the torso in two directions
 
 ![Top view of the two level shoulder surfaces](wr2_torso_level_reference.png)
 
 The [MuJoCo torso mesh](../../wr2/descriptions/wr2/wr2.xml) places both
 turquoise faces at Z = 96 mm in the torso frame. Use one of these fixed
-faces, clear of the raised rim, and cross-check the other. Level it
-front-to-back and side-to-side. Press Enter and hold still for 10 s.
+faces, clear of the raised rim. Keep the torso close to upright throughout.
+Center the bubble only in the requested direction for each recording.
+Press Enter once the bubble settles. Keep still for 10 seconds, then wait
+for the next prompt before rotating the level.
 
 The wizard applies the accelerometer fit and the nominal board mapping
-`["+Y", "-X", "+Z"]`. It computes the shortest rotation that brings the
-corrected upright specific force to torso +Z. The fixed tilt correction
+`["+Y", "-X", "+Z"]`. It saves the two unit gravity readings in
+`imu.level_references`. The front-to-back reading constrains torso X and
+the left-to-right reading constrains torso Y. The wizard finds one tilt
+that makes each of those components zero in its respective pose.
+The fixed tilt correction
 `imu.level_quat_wxyz` is applied after the axis map to **both** acceleration and
 angular velocity, before Fusion. The runtime keeps real roll and pitch on startup.
 Gravity cannot determine yaw. The board arrows establish nominal yaw and the
@@ -246,7 +259,8 @@ Six accepted poses lead to fit pose 7. After nine fit poses the next prompt
 is **Pose 10 (check 1 of 3)**. A failed verification keeps the accepted
 poses, leveling and direction checks and leaves the installed file unchanged.
 Successful installation clears the pending checkpoint.
-Enter `L` at the resume prompt to redo leveling and direction checks.
+If interrupted between levels, resume to measure the remaining direction.
+Enter `L` at the resume prompt to redo both levels and direction checks.
 Use `--restart` with the full wizard only when you intend to discard the
 pending run, for example after replacing or remounting the IMU.
 
@@ -261,7 +275,8 @@ The Mac stores the run manifest and downloads the final `summary.json` and
 `samples.json` under `results/imu/icm45686_calibration/<session>/`. The
 summary contains the candidate IMU data, gravity, drift and timing results.
 The same files remain on the Pi. Standalone Pi commands (`gyro`, `accel`,
-`level`, `axes`) save their own successful stages directly.
+`level-forward`, `level-left-right`, `axes`) save their own successful stages
+directly. The original `level` command measures both in sequence.
 
 ## Acceptance criteria and references
 

@@ -69,7 +69,8 @@ def run_wizard(host, *, restart=False, resume=False, dry_run=False, one_test=Fal
     )
     if one_test:
         print(
-            "Support WR2 securely. Each test zeros the legs, waist and arms. Neck and head are skipped."
+            "Support WR2 securely. Leveling offers s to skip servo zeroing with motor power off.\n"
+            "Other tests zero the legs, waist and arms. Neck and head are skipped."
         )
     facts = remote.preflight()
     if not all(facts.get(k) for k in ("git", "repository", "uv", "spi", "access")):

@@ -50,10 +50,11 @@ robot axes or dynamic accuracy. No bench calibration is silently installed.
 ## Run calibration from the Mac
 
 For an individual measurement, use the [one-test menu](icm45686_calibration.md#repeat-one-calibration-with-the-joints-at-zero).
-This mode moves the 19 leg, waist and arm servos to their measured zeros.
-It skips `neck_yaw` and `head_pitch` throughout the test. Support WR2 and
-select **3** to hold that pose while measuring the upright reference. Press
-**s** to save and **q** to quit.
+Support WR2 and select **3** for front-to-back level or **4** for left-to-right
+level. At the servo prompt, keep motor power off and type **s** to skip
+zeroing, or turn on motor power and press **Enter** to hold the 19 leg,
+waist and arm servos at zero. The menu always skips `neck_yaw` and
+`head_pitch`. Back at the main menu, press **s** to save and **q** to quit.
 
 Keep the board mounted with printed +Y forward, +X right and +Z up. Review
 the [illustrated wizard guide](icm45686_calibration.md) and run
@@ -64,7 +65,7 @@ uv run --extra dev python -m wr2.tools.calibrate_icm45686 wizard --host wrdev.lo
 
 The wizard reuses the Pi's saved gyro bias, fits accelerometer bias and scale
 from approximate stationary poses, and checks three independent positions.
-A mechanically level capture supplies the residual tilt after the fixed
+Two independent level captures supply the residual tilt after the fixed
 `["+Y", "-X", "+Z"]` axis map. Three directed rotations confirm the mounting.
 The hardware adapter composes the tilt with the axis map before Fusion.
 The model's nominal IMU site and the policy's torso-frame contract stay fixed.

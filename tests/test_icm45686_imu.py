@@ -541,7 +541,8 @@ def test_plan_is_read_only_and_does_not_open_hardware(tmp_path, monkeypatch):
     assert [step["command"] for step in result["procedure"]] == [
         "gyro",
         "accel",
-        "level",
+        "level-forward",
+        "level-left-right",
         "axes",
         "verify",
     ]
@@ -612,7 +613,8 @@ def test_mounted_level_composes_once_and_preserves_relative_yaw():
     cal = IcmCalibration(
         np.zeros(3), np.array([0.1, -0.12, 0.13]), np.array([1.01, 1.02, 0.99]), True
     )
-    level = tool.level_correction(up / cal.accel_scale + cal.accel_bias, cal)
+    reference = tool.level_reference(up / cal.accel_scale + cal.accel_bias, cal)
+    level = tool.level_correction(reference, reference)
     config = {"imu": {"axis_map": ["+Y", "-X", "+Z"], "level_quat_wxyz": level}}
     mount = hardware_imu_mount(config, [1, 0, 0, 0])
     np.testing.assert_allclose(
@@ -622,7 +624,12 @@ def test_mounted_level_composes_once_and_preserves_relative_yaw():
     assert rotate_vector_wxyz(mount, [0, 1, 0])[0] > 0.99
     assert rotate_vector_wxyz(mount, [1, 0, 0])[1] < -0.99
     with pytest.raises(ValueError, match="10 degrees"):
-        tool.level_correction(np.array([0.0, GRAVITY, 0.0]), calibrated())
+        tool.level_reference(np.array([0.0, GRAVITY, 0.0]), calibrated())
+    with pytest.raises(ValueError, match="10 degrees"):
+        # Each tilt is under the limit, but their combined correction exceeds it.
+        tool.level_correction(
+            [0.14, 0, np.sqrt(1 - 0.14**2)], [0, 0.14, np.sqrt(1 - 0.14**2)]
+        )
     for invalid in ([1, 0, 0, 0.3], [0, 1, 0, 0], [0, 0, 0, 0], [1, np.nan, 0, 0]):
         config["imu"]["level_quat_wxyz"] = invalid
         with pytest.raises(ValueError, match="level_quat_wxyz"):
@@ -817,7 +824,7 @@ def test_wizard_retries_motion_and_duplicates_resumes_and_only_installs_after_ve
     for pose in poses[1:]:
         captures.append(window(pose, 8))
     upright = np.array([0.2, 0.75, np.sqrt(GRAVITY**2 - 0.2**2 - 0.75**2)])
-    captures.append(window(upright, 10))
+    captures.extend([window(upright, 10), window(upright, 10)])
     for motion in ([0, 0, -0.25], [0, 0, 0.25], [-0.23, 0, 0], [0, 0.29, 0]):
         captures.extend([window(upright, 1), window(upright, 3, motion)])
 
@@ -825,7 +832,7 @@ def test_wizard_retries_motion_and_duplicates_resumes_and_only_installs_after_ve
 
     def capture(sensor, seconds):
         nonlocal interrupted
-        if len(captures) == 14 and not interrupted:
+        if len(captures) == 9 and not interrupted:
             interrupted = True
             raise KeyboardInterrupt
         out = captures.pop(0)
@@ -856,6 +863,8 @@ def test_wizard_retries_motion_and_duplicates_resumes_and_only_installs_after_ve
     with pytest.raises(KeyboardInterrupt):
         run()
     assert sensor.closed and path.read_bytes() == original
+    progress = json.loads((tmp_path / ".motors.yml.icm45686-progress.json").read_text())
+    assert list(progress["level_references"]) == ["forward"] and "level" not in progress
     assert not run() and path.read_bytes() == original
     assert run(resume=True) and not captures
     saved = tool.load_config(path)
