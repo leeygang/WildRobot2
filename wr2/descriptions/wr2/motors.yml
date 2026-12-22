@@ -34,7 +34,7 @@ boards:
 motors:
   waist_yaw_drive:
     id: 1
-    zero_unit: 500 
+    zero_unit: 500
   left_shoulder_pitch:
     id: 30
     zero_unit: 874
@@ -52,7 +52,7 @@ motors:
     zero_unit: 508
   left_hip_yaw:
     id: 12
-    zero_unit: null
+    zero_unit: 488
   left_knee_pitch:
     id: 13
     zero_unit: 495
@@ -70,7 +70,7 @@ motors:
     zero_unit: 139
   right_elbow_pitch:
     id: 42
-    zero_unit: null
+    zero_unit: 503
   right_hip_pitch:
     id: 20
     zero_unit: 491
