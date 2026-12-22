@@ -63,6 +63,8 @@ def rig(tmp_path, monkeypatch):
     config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
     for sid, motor in enumerate(config["motors"].values(), 1):
         motor.update(id=sid, zero_unit=0 if sid == 1 else 480 + sid)
+    for name in ("neck_yaw", "head_pitch"):
+        config["motors"][name]["zero_unit"] = None
     config["imu"]["calibration"].update(
         gyro_bias_rad_s=[0.001, 0.0, 0.0],
         accel_bias_m_s2=[0.0, 0.0, 0.0],
@@ -74,7 +76,11 @@ def rig(tmp_path, monkeypatch):
         port = f"/dev/fake_bus{i}"
         board["port"] = port
         buses[port] = Bus(
-            {config["motors"][name]["id"]: 510 for name in board["joints"]}
+            {
+                config["motors"][name]["id"]: 510
+                for name in board["joints"]
+                if name not in ("neck_yaw", "head_pitch")
+            }
         )
     path = tmp_path / "motors.yml"
     path.write_text(yaml.safe_dump(config, sort_keys=False))
@@ -151,15 +157,34 @@ def test_failed_level_after_drift_is_not_staged(rig, monkeypatch, capsys):
     assert path.read_bytes() == original and all(not b.enabled for b in buses.values())
 
 
-def test_relevel_holds_every_measured_zero_and_saves_only_on_s(rig, monkeypatch):
+@pytest.mark.parametrize("unused", ["unset", "calibrated", "absent"])
+def test_relevel_only_addresses_19_joints_and_saves_only_on_s(rig, monkeypatch, unused):
     path, config, buses = rig
+    upper = config["boards"]["upper_body"]
+    for name in ("neck_yaw", "head_pitch"):
+        if unused == "absent":
+            config["motors"].pop(name)
+            upper["joints"].remove(name)
+        elif unused == "calibrated":
+            config["motors"][name]["zero_unit"] = 500
+    path.write_text(yaml.safe_dump(config, sort_keys=False))
     before = path.read_bytes()
+    bus = buses[upper["port"]]
+
+    def read_id(sid):
+        assert sid in bus.pos, "Attempted to contact the head or neck"
+        return sid
+
+    bus.read_id = read_id
 
     def capture(sensor, seconds):
         assert seconds == 10 and path.read_bytes() == before
+        assert sum(len(b.enabled) for b in buses.values()) == 19
         for board in config["boards"].values():
             bus = buses[board["port"]]
             for joint in board["joints"]:
+                if joint in ("neck_yaw", "head_pitch"):
+                    continue
                 motor = config["motors"][joint]
                 assert motor["id"] in bus.enabled
                 assert bus.pos[motor["id"]] == motor["zero_unit"]
@@ -173,6 +198,9 @@ def test_relevel_holds_every_measured_zero_and_saves_only_on_s(rig, monkeypatch)
         yield ""
         yield ""
         assert all(b.closed and not b.enabled for b in buses.values())
+        assert all(
+            command[1] in b.pos for b in buses.values() for command in b.commands
+        )
         assert path.read_bytes() == before
         yield "s"
         saved = tool.load_config(path)
@@ -308,15 +336,17 @@ def test_menu_quit_does_not_save_or_leave_torque_on(rig, monkeypatch, commands):
 
 
 @pytest.mark.parametrize(
-    "failure", ["unset", "duplicate", "port", "late_health", "missing_id"]
+    "failure", ["unset", "duplicate", "unused_id", "port", "late_health", "missing_id"]
 )
 def test_all_buses_must_pass_before_first_write(rig, failure, capsys):
     path, config, buses = rig
     last = buses["/dev/fake_bus2"]
     if failure == "unset":
-        config["motors"]["head_pitch"]["zero_unit"] = None
+        config["motors"]["right_elbow_pitch"]["zero_unit"] = None
     elif failure == "duplicate":
-        config["motors"]["head_pitch"]["id"] = 1
+        config["motors"]["right_elbow_pitch"]["id"] = 1
+    elif failure == "unused_id":
+        config["motors"]["right_elbow_pitch"]["id"] = config["motors"]["neck_yaw"]["id"]
     elif failure == "port":
         config["boards"]["upper_body"]["port"] = "/dev/fake_bus0"
     elif failure == "late_health":

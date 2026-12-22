@@ -12,6 +12,10 @@ import yaml
 from wr2.tools import servo_setup
 
 
+# Only the torso IMU test uses this subset. The neck and head are unused.
+UNUSED_JOINTS = {"neck_yaw", "head_pitch"}
+
+
 class UnloadError(RuntimeError):
     """A joint may still be powered. Stop the session instead of moving again."""
 
@@ -21,16 +25,27 @@ def _hold_timeout(signum, frame):
 
 
 def zero_targets(config):
-    """Validate all three buses and all zero references before any hardware I/O."""
+    """Validate the 19 participating joints before any hardware I/O."""
     template = yaml.safe_load(servo_setup.TEMPLATE.read_text())
     motors, boards = config.get("motors", {}), config.get("boards", {})
-    if set(motors) != set(template["motors"]) or set(boards) != set(template["boards"]):
-        raise ValueError("Map all 21 WR2 joints to the three servo boards first.")
-    targets, ids, ports, missing = [], set(), set(), []
+    required = set(template["motors"]) - UNUSED_JOINTS
+    if set(motors) - UNUSED_JOINTS != required or set(boards) != set(
+        template["boards"]
+    ):
+        raise ValueError(
+            "Map the 19 leg, waist and arm joints to the three servo boards first."
+        )
+    # An active joint must never address an unused servo via a duplicate ID.
+    ids = {
+        motors[name]["id"]
+        for name in UNUSED_JOINTS & motors.keys()
+        if type(motors[name].get("id")) is int
+    }
+    targets, ports, missing = [], set(), []
     for role, board in boards.items():
-        if sorted(board.get("joints", [])) != sorted(
-            template["boards"][role]["joints"]
-        ):
+        joints = [name for name in board.get("joints", []) if name not in UNUSED_JOINTS]
+        expected = set(template["boards"][role]["joints"]) - UNUSED_JOINTS
+        if len(joints) != len(expected) or set(joints) != expected:
             raise ValueError(f"Check the joint assignments for {role}")
         port = board.get("port")
         if (
@@ -40,7 +55,7 @@ def zero_targets(config):
         ):
             raise ValueError(f"Set a distinct USB servo port for {role}")
         ports.add(Path(port).resolve())
-        for name in board["joints"]:
+        for name in joints:
             motor = motors[name]
             sid, zero = motor.get("id"), motor.get("zero_unit")
             if type(sid) is not int or not 0 <= sid <= 253 or sid in ids:
@@ -132,7 +147,7 @@ def hold_zero(targets, *, bus_factory=None, sleep=time.sleep):
                 [(bus, sid, target) for bus, _, sid, target, _, _ in moves], sleep
             )
             print(
-                "All servo zeros verified. Keep WR2 supported until torque is released.",
+                f"Verified {len(moves)} servo zeros. Keep WR2 supported until torque is released.",
                 flush=True,
             )
             # The interactive Pi command runs on the main thread. Never leave

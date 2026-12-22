@@ -16,12 +16,15 @@ uv run --extra dev python -m wr2.tools.calibrate_icm45686 wizard --host wrdev.lo
 The menu reads the **Pi’s installed** `motors.yml`. It can also use the
 accelerometer fit from a paused wizard after the three check poses pass.
 You do not need to repeat those poses to set a new level.
+The test uses 19 joints across the legs, waist and arms. It skips
+`neck_yaw` and `head_pitch` even if their zeros are set. Their zeros may
+stay unset and those servos can be disconnected.
 
 | Choose | What happens |
 |---|---|
 | **1** | Remeasure stationary gyro bias |
 | **2** | Continue an incomplete accelerometer set or measure a new set |
-| **3** | **Remeasure the upright reference while all joints hold zero** |
+| **3** | **Remeasure the upright reference while the 19 participating joints hold zero** |
 | **4** | Check left turn, forward pitch and right lean |
 | **5** | Verify the staged calibration for 60 seconds |
 | **s** | Save the staged measurements to the Pi and return to the menu |
@@ -31,9 +34,9 @@ To repeat **only leveling** follow these steps.
 
 1. Select **3**. Support the torso securely with feet unloaded, limbs free
    to move and the motor power switch within reach. Power the servos when
-   prompted. Press Enter to move all 21 joints to their individual calibrated
+   prompted. Press Enter to move the 19 joints to their individual calibrated
    zeros. Opening the menu alone sends no commands.
-2. Wait for **All servo zeros verified**. The servos now hold position.
+2. Wait for **Verified 19 servo zeros**. The servos now hold position.
    Place a level on a [fixed shoulder pad](#2-level-the-torso-once) and adjust
    the support until it reads level in both directions. Do not push against a
    powered joint.
@@ -54,11 +57,11 @@ Ctrl-C interrupts the session. Only **s** installs menu changes. Paused wizard
 poses stay available. Repeated verification reports are collected on the Mac
 in separate `verify_001`, `verify_002`, … folders when the menu exits.
 
-All three USB buses must be mapped and all 21 `zero_unit` values measured.
-The menu lists missing zeros and blocks motion if any are unset. Use
+All three USB buses must be mapped and the 19 participating `zero_unit` values
+measured. The menu lists missing required zeros and blocks motion if any are unset. Use
 [servo setup option 4](servo_setup.md#calibrate-the-unit-for-joint-zero) to
 measure them. The menu uses the existing HTD-45H setup speed, position mode,
-health and angle-limit checks. After the move, all joints must be within
+health and angle-limit checks. After the move, the 19 joints must be within
 five encoder units for three consecutive sweeps. The menu uses the same
 [settling window and three verification retries](servo_setup.md#calibrate-the-unit-for-joint-zero)
 as servo setup. Drift checks before and after the level capture still fail

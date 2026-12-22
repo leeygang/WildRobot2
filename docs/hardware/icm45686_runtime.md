@@ -50,10 +50,10 @@ robot axes or dynamic accuracy. No bench calibration is silently installed.
 ## Run calibration from the Mac
 
 For an individual measurement, use the [one-test menu](icm45686_calibration.md#repeat-one-calibration-with-the-joints-at-zero).
-This mode moves all mapped servos to their measured zeros before each test.
-Option **3** holds that pose while measuring the upright reference. Press
-**s** to save and **q** to quit. This requires a supported robot with all
-21 servo zeros measured.
+This mode moves the 19 leg, waist and arm servos to their measured zeros.
+It skips `neck_yaw` and `head_pitch` throughout the test. Support WR2 and
+select **3** to hold that pose while measuring the upright reference. Press
+**s** to save and **q** to quit.
 
 Keep the board mounted with printed +Y forward, +X right and +Z up. Review
 the [illustrated wizard guide](icm45686_calibration.md) and run
