@@ -276,12 +276,92 @@ def test_pose_and_retries_wait_for_confirmation_before_sampling(monkeypatch, cap
             confirm,
         )
     output = capsys.readouterr().out
-    assert output.count("matches saved fit pose 1 (upright)") == 1
+    assert output.count("too close to pose 1 (upright)") == 1
     assert output.count("Pose not saved") == 1
-    assert "Accepted fit pose 2 (back)" in output
+    assert "Accepted pose 2 (back)" in output
     assert "net rotation rate" in output and "limit 1°/s" in output
     assert reads == [8, 8, 8]
     np.testing.assert_allclose(state["fit"], [upright, on_back])
+
+
+def test_duplicate_lean_at_pose_11_offers_a_flat_roll_or_another_tilt(
+    monkeypatch, capsys
+):
+    def pose(x, y, z):
+        direction = np.array([x, y, z], dtype=float)
+        return (direction * GRAVITY / np.linalg.norm(direction)).tolist()
+
+    first_ten = [
+        pose(*v)
+        for v in (
+            (0, 0, 1),
+            (0, 1, 0),
+            (0, -1, 0),
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 0, -1),
+            (0, 1, 1),
+            (0, -1, 1),
+            (-1, 0, 1),
+            (1, 0, 1),
+        )
+    ]
+    state = dict(fit=first_ten[:9], checks=first_ten[9:])
+    attempts = []
+    prompts = []
+
+    def capture(sensor, seconds):
+        attempts.append(seconds)
+        return pose_capture(first_ten[-1])
+
+    def confirm(message):
+        prompts.append(message)
+        assert "Pose 11 (check 2 of 3)" in message
+        assert "n = another pose" in message
+        if len(prompts) == 1:
+            return ""
+        if "G · Roll left from the front" in message:
+            return "q"
+        assert len(prompts) <= 5
+        return "n"
+
+    monkeypatch.setattr(tool, "capture", capture)
+    with pytest.raises(KeyboardInterrupt):
+        tool.collect_poses(
+            None,
+            np.zeros(3),
+            state,
+            lambda: pytest.fail("Saved without a new pose"),
+            confirm,
+        )
+    assert attempts == [8]
+    assert "too close to pose 10 (C · Lean left)" in capsys.readouterr().out
+    assert "chest DOWN" in prompts[-1] and "RIGHT shoulder and hip" in prompts[-1]
+    assert "head and waist at the same height" in prompts[-1]
+    assert state["fit"] + state["checks"] == first_ten
+
+
+@pytest.mark.parametrize(
+    "tilt,letter",
+    [
+        ((0, 1, 1), "A"),
+        ((0, -1, 1), "B"),
+        ((1, 0, 1), "C"),
+        ((-1, 0, 1), "D"),
+        ((1, 1, 0), "E"),
+        ((-1, 1, 0), "F"),
+        ((1, -1, 0), "G"),
+        ((-1, -1, 0), "H"),
+    ],
+)
+def test_illustrated_pose_matches_sensor_axes_and_disappears_once_saved(tilt, letter):
+    measured = np.asarray(tilt) * GRAVITY / np.sqrt(2)
+    # Slight error in positioning should still identify the same physical pose.
+    measured += [0.08, -0.1, 0.03]
+    assert tool.pose_label(measured).startswith(letter + " · ")
+    assert not any(
+        h.startswith(letter + " · ") for h in tool.pose_suggestions([measured])
+    )
 
 
 def test_calibration_migration_preserves_motors_and_requires_measurements(tmp_path):
@@ -733,7 +813,7 @@ def test_wizard_retries_motion_and_duplicates_resumes_and_only_installs_after_ve
     assert not list(tmp_path.glob("*.icm45686-progress.json"))
     messages = capsys.readouterr().out
     assert (
-        "matches saved fit pose 1 (left side)" in messages
+        "too close to pose 1 (left side)" in messages
         and "expected +Z" in messages
         and "Resuming" in messages
     )

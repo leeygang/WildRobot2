@@ -15,30 +15,79 @@ from wr2.sensing.imu import (
 AXIS_MAP = ["+Y", "-X", "+Z"]
 FIT_POSES = 9
 CHECK_POSES = 3
-POSE_HINTS = (
-    ("upright", 2, 1, "Stand WR2 upright with its head above its waist."),
-    ("back", 1, 1, "Lay WR2 on its back with its chest facing the ceiling."),
-    ("front", 1, -1, "Support WR2 chest down, keeping weight off the camera."),
-    ("left side", 0, 1, "Rest WR2 on its left side with its right shoulder up."),
-    ("right side", 0, -1, "Rest WR2 on its right side with its left shoulder up."),
-    (
-        "head below waist",
-        2,
-        -1,
-        "Prop the waist up so the shoulders are well below it. Keep weight off the head.",
+# Each key points up in the installed sensor frame. The letters match the
+# illustrations, independent of the order in which poses are accepted.
+BASIC_POSES = {
+    (0, 0, 1): (
+        "upright",
+        "Stand WR2 upright. Support the waist with the head directly above it.\nKeep the two shoulders at the same height.",
     ),
-)
+    (0, 1, 0): (
+        "back",
+        "Lay WR2 on its back with its chest facing the ceiling.\nKeep the head and waist at roughly the same height.",
+    ),
+    (0, -1, 0): (
+        "front",
+        "Lay WR2 horizontally, chest down. Support the chest and waist.\nKeep the camera clear of the table.",
+    ),
+    (1, 0, 0): (
+        "left side",
+        "Lay WR2 on its LEFT side. Support the left shoulder and hip.\nThe right shoulder should be directly above the left.",
+    ),
+    (-1, 0, 0): (
+        "right side",
+        "Lay WR2 on its RIGHT side. Support the right shoulder and hip.\nThe left shoulder should be directly above the right.",
+    ),
+    (0, 0, -1): (
+        "head below waist",
+        "Start on WR2's back. Raise the waist so the shoulders are well below it.\nAim for a steep slope. Support the torso and keep weight off the head.",
+    ),
+}
+DIAGONALS = {
+    (0, 1, 1): (
+        "A · Lean back",
+        "Start on the back, chest up. Lift both shoulders together.\nProp the upper back halfway to sitting up. Keep the waist low.",
+    ),
+    (0, -1, 1): (
+        "B · Lean forward",
+        "Start upright. Tip the whole torso halfway forward.\nSupport the chest above the waist, facing diagonally down.",
+    ),
+    (1, 0, 1): (
+        "C · Lean left",
+        "Start upright. Keep the waist low and tip the head and shoulders LEFT.\nStop halfway to lying on the left side. The head stays above the waist.",
+    ),
+    (-1, 0, 1): (
+        "D · Lean right",
+        "Start upright. Keep the waist low and tip the head and shoulders RIGHT.\nStop halfway to lying on the right side. The head stays above the waist.",
+    ),
+    (1, 1, 0): (
+        "E · Roll left from the back",
+        "Start flat on the back, chest UP. Keep head and waist at the same height.\nLift the RIGHT shoulder and hip together. Stop halfway onto the LEFT side.",
+    ),
+    (-1, 1, 0): (
+        "F · Roll right from the back",
+        "Start flat on the back, chest UP. Keep head and waist at the same height.\nLift the LEFT shoulder and hip together. Stop halfway onto the RIGHT side.",
+    ),
+    (1, -1, 0): (
+        "G · Roll left from the front",
+        "Start flat on the front, chest DOWN. Keep head and waist at the same height.\nLift the RIGHT shoulder and hip together. Stop halfway onto the LEFT side.",
+    ),
+    (-1, -1, 0): (
+        "H · Roll right from the front",
+        "Start flat on the front, chest DOWN. Keep head and waist at the same height.\nLift the LEFT shoulder and hip together. Stop halfway onto the RIGHT side.",
+    ),
+}
 
 
 class PoseError(ValueError):
     """A bad gravity fit can be retried without dropping every position."""
 
-    def __init__(self, group, errors):
+    def __init__(self, group, errors, offset):
         self.group = group
         self.index = int(errors.argmax())
         super().__init__(
-            f"Gravity {group} failed. Mean error {errors.mean():.4f}g, "
-            f"worst pose {self.index + 1} at {errors.max():.4f}g"
+            f"Gravity {group} failed. Pose {offset + self.index + 1} had the largest error "
+            f"({errors.max():.4f}g, limit 0.02g). Mean error {errors.mean():.4f}g (limit 0.01g)."
         )
 
 
@@ -61,54 +110,48 @@ def duplicate_index(mean, previous):
 
 
 def pose_label(mean):
-    """Describe a measured pose using the two most upward sensor directions."""
+    """Give the closest recognizable pose, including front vs back rolls."""
     up = directions([mean])[0]
-    scores = sorted(
-        ((sign * up[axis], label) for label, axis, sign, _ in POSE_HINTS), reverse=True
-    )
-    if scores[0][0] >= np.cos(np.deg2rad(25)):
-        return scores[0][1]
-    return f"between {scores[0][1]} and {scores[1][1]}"
+    poses = BASIC_POSES | DIAGONALS
+    closest = max(poses, key=lambda v: up @ v / np.linalg.norm(v))
+    return poses[closest][0]
+
+
+def pose_suggestions(means):
+    """Suggest missing sides first, followed by distinct unused diagonals."""
+    unit = directions(means)
+    missing = [
+        hint for v, (_, hint) in BASIC_POSES.items() if not np.any(unit @ v >= 0.55)
+    ]
+    diagonals = []
+    for v, (name, hint) in DIAGONALS.items():
+        nearest = np.max(unit @ v / np.sqrt(2), initial=-1.0)
+        if nearest < np.cos(np.deg2rad(25)):
+            diagonals.append((nearest, f"{name}\n{hint}"))
+    suggestions = missing + [hint for _, hint in sorted(diagonals)]
+    if len(suggestions) < 2:
+        # Offer a different tilt even when most illustrated diagonals are occupied.
+        for side, x in (("left", 1), ("right", -1)):
+            for lean, y in (("forward", -1), ("backward", 1)):
+                if np.max(unit @ [x, y, 1] / np.sqrt(3)) < np.cos(np.deg2rad(20)):
+                    suggestions.append(
+                        f"From upright, lean {lean} and toward WR2's {side} at the same time.\nKeep the head above the waist and brace the torso."
+                    )
+    return suggestions or [
+        "Choose a new diagonal tilt at least 20 degrees from every saved pose."
+    ]
 
 
 def coverage_hint(means):
     """Use broad directional coverage and a well-conditioned six-parameter fit."""
     unit = directions(means)
-    for _, axis, sign, hint in POSE_HINTS:
-        if not np.any(sign * unit[:, axis] >= 0.55):
-            return hint
-    if len(unit) < FIT_POSES or np.linalg.cond(np.column_stack((unit, unit**2))) > 20:
-        return diagonal_hint(means)
+    if (
+        len(unit) < FIT_POSES
+        or any(not np.any(unit @ v >= 0.55) for v in BASIC_POSES)
+        or np.linalg.cond(np.column_stack((unit, unit**2))) > 20
+    ):
+        return pose_suggestions(means)[0]
     return None
-
-
-def diagonal_hint(means):
-    """Suggest the least-covered combination of two supported torso faces."""
-    unit = directions(means)
-    choices = []
-    for i, (a, axis, sign, _) in enumerate(POSE_HINTS[:-1]):
-        for b, other, direction, _ in POSE_HINTS[i + 1 : -1]:
-            if axis == other:
-                continue
-            score = np.max(
-                (unit[:, axis] * sign + unit[:, other] * direction) / np.sqrt(2)
-            )
-            if axis == 2 and b == "back":
-                hint = "Lay WR2 on its back. Prop both shoulders up together, halfway to sitting upright."
-            elif axis == 2 and b == "front":
-                hint = "From upright, lean WR2 halfway forward. Support its chest and keep the camera clear."
-            elif axis == 2:
-                hint = f"Keep the waist low. Lean WR2 halfway onto its {b} and support the torso."
-            else:
-                raised = "right" if b == "left side" else "left"
-                hint = f"Start on WR2's {a}. Lift its {raised} side and prop it halfway onto its {b}."
-            choices.append((score, hint))
-    score, hint = min(choices)
-    return (
-        hint
-        if score < np.cos(np.deg2rad(25))
-        else "From upright, lean WR2 both forward and sideways. Prop it at that tilt."
-    )
 
 
 def fit_accelerometer(means, checks):
@@ -147,7 +190,7 @@ def fit_accelerometer(means, checks):
         calibrated = (np.asarray(group) / GRAVITY - bias) * scale
         errors = abs(np.linalg.norm(calibrated, axis=1) - 1)
         if errors.mean() > 0.01 or errors.max() > 0.02:
-            raise PoseError(name, errors)
+            raise PoseError(name, errors, 0 if name == "fit" else len(means))
         result[f"accel_{name}_means_m_s2"] = np.asarray(group).tolist()
         result[f"accel_{name}_errors_g"] = errors.tolist()
     return result

@@ -1,83 +1,105 @@
-# Calibrate the fixed WR2 ICM-45686
+# Calibrate the ICM-45686 on WR2
 
-Use this procedure for the torso with **ICM +Y forward, +X right and +Z up**.
-Leave the IMU mounted. Support the robot with motor power off, keep the Pi and
-IMU powered, and stop other SPI users. For the accelerometer poses you can
-hold WR2 with your elbows braced or prop up the torso. Use a firm support
-and a small level for the mechanical reference.
+Keep the board fixed on the torso. Leave the Pi and IMU powered, switch off
+motor power, and stop other SPI users. The printed arrows on this installation
+point +Y forward, +X right and +Z up. **Left and right always mean the
+robot’s own sides.** If you stand behind WR2, your left matches its left.
 
-## Run from the Mac
+## Start or resume from the Mac
 
-In Terminal at the root of the updated repository, run
+From the repository root, run the following command to **continue a paused run**.
+It uses the Pi’s saved progress, including measurements from earlier wizard versions.
 
 ```bash
-uv run --extra dev python -m wr2.tools.calibrate_icm45686 wizard --host wrdev.local
+uv run --extra dev python -m wr2.tools.calibrate_icm45686 wizard --host wrdev.local --resume
 ```
 
-The Mac deploys the committed revision on an `imu-loop/icm-cal-…` branch into
-a separate Pi worktree and runs the prompts over SSH. The active Pi checkout
-stays on its existing revision. The wizard uses the **Pi's installed configuration**
-at `/home/leeygang/projects/WildRobot2/wr2/descriptions/wr2/motors.yml`. It
-reuses its measured gyro bias. A Mac checkout can show null calibration values
-even when the Pi has a saved bias. A missing bias triggers a stationary 10 s
-warm-up and 10 s measurement. Do not run `init` on an already configured ICM.
+For a first run, omit `--resume`. To see the pictures alongside the wizard,
+open a second Terminal in the same folder and run
 
-Add `--dry-run` to preview the checkout and paths without publishing or connecting.
-The local `plan` operation reads only the local YAML. On the Pi you can use
-`wizard --config /absolute/path/to/motors.yml` with the updated runtime extra.
+```bash
+open docs/hardware/wr2_basic_poses.png docs/hardware/wr2_diagonal_poses.png docs/hardware/wr2_torso_level_reference.png
+```
 
-## 1. Rest the torso in different poses
+| Step | Before pressing Enter | After pressing Enter |
+|---|---|---|
+| Gyro, only if missing | Rest WR2 on a firm surface and let go | Leave it still for 20 seconds |
+| 1. Collect tilts | Put WR2 in the suggested pose or another new tilt | Hold for 8 seconds until **DONE** |
+| 2. Set upright | Center a level on a fixed shoulder pad in both directions | Keep WR2 still for 10 seconds |
+| 3. Check movement | Start upright, ready to move the whole torso | Wait for **START**, move once, then hold until **STOP** |
+| 4. Verify | Return to level on a firm support and let go | Wait about 3 seconds for startup and 60 seconds for the test |
 
-**Read the next instruction, position WR2, then press Enter for that pose.**
-Take as long as you need to move and support the torso. The wizard waits
-for confirmation before every pose and retry. After Enter, keep the same
-approximate tilt for **eight seconds**, until **DONE**. Small hand tremors
-are OK. If you shift briefly, settle back into the pose and keep holding.
-The wizard selects the steadiest continuous 2–3 seconds and reports the
-interval it used. If no interval passes, it shows the limiting measurement
-and its threshold. Brace your forearms, let the torso settle and press Enter
-to retry. A failed attempt preserves your other poses. Type `q` to pause.
+The wizard reuses your saved gyro bias. No need to run `init`. The entire
+sequence uses the IMU only. The Mac launches the prompts over SSH.
 
-**After upright, lay WR2 on its back with its chest facing the ceiling.**
-Keep the head and waist roughly level with each other. Leave the torso resting
-there until the wizard says **DONE**. After **Accepted**, move to the next pose.
+## 1. Collect different tilts
 
-“Already covered” in older versions means the current tilt matches a saved
-pose. The wizard now names the closest saved pose and suggests a new position.
-Turning the robot in place leaves gravity pointing the same way. Tip or roll
-the whole torso instead. For a diagonal, start with WR2 on its back, roll it
-partway onto one side and use a support to keep it there.
+**Position WR2 first, then press Enter.** There is no countdown while you
+decide how to hold it. Brace your elbows or use a firm wedge. Small tremors
+are OK. If you shift, settle back into the same tilt. The wizard uses the
+steadiest continuous 2–3 seconds of the eight-second recording.
 
-| Torso position | Sensor direction roughly up |
+| Key at the pose prompt | What happens |
 |---|---|
-| Upright | +Z |
-| On its back, face toward the ceiling | +Y |
-| On its front, face toward the floor | −Y |
-| Resting on its left side | +X |
-| Resting on its right side | −X |
-| Head lower than waist on a support | −Z component |
+| **Enter** | Record the pose you are holding |
+| **n**, then Enter | Show another suggestion for this same step when available. No recording starts |
+| **q**, then Enter | Pause and keep all accepted positions |
 
-For downward coverage, tilt past horizontal so the head is lower than the
-waist. A supported downward diagonal can work. Avoid placing weight on the
-head, camera or cables. For extra poses, prop the torso between two sides,
-such as halfway between its back and left side.
+When you see **DONE**, relax. **Accepted** means the pose was saved. Read
+the next instruction before moving again. You can go straight to a new
+position without standing the robot up each time.
 
-### Diagonal poses after the first six
+### Basic positions
 
-Use the pictures as examples. The wizard suggests a tilt according to your
-saved poses, so the order can vary. For A, start with WR2 on its back and
-raise both shoulders together. For E, raise the right side only, leaving
-the left shoulder lower. Pause on the support without measuring an angle.
-Press Enter for each new tilt, including the three check poses.
+Change which side of the torso faces the ceiling. Walking WR2 around the
+table or turning it left and right while it stays upright gives the same
+gravity reading. For example, after upright, lay WR2 on its back with
+the chest facing the ceiling and the head level with the waist.
 
-![Six example torso tilts with green supports and chest direction marked in orange](wr2_diagonal_poses.png)
+![Six supported torso positions showing which side faces up and where to place supports](wr2_basic_poses.png)
 
-The wizard fits three sensor biases and three scale factors from **at least
-nine** distinct stationary means. It uses only the magnitude of the corrected
-acceleration. The next **three new orientations** test the fitted values.
-They never participate in the fit. If a fit pose is suspect, you can replace
-it and take new independent checks. A failed validation can be repeated as a
-complete set of three without changing the fit.
+For **head below waist**, start on the back. Support the shoulders on a
+low cushion and lift the waist until the torso slopes steeply down toward
+the head. Keep the head and camera clear. Full inversion is unnecessary.
+
+### Extra tilts and check poses
+
+The **number** counts saved positions. The **letter** identifies a picture.
+There is no fixed order for A–H. Use any position that gives a new tilt.
+You do not need to measure a precise angle. Halfway between two positions is
+usually a useful starting point.
+
+- **A–D, leans.** End with the head higher than the waist.
+- **E–F, rolls from the back.** Lie flat with the chest up. Raise one shoulder
+  and the hip on that same side together. Keep the head level with the waist.
+- **G–H, rolls from the front.** Start with the chest down, keeping weight off
+  the camera. Raise one shoulder and hip together. Keep the head level with the waist.
+
+![Eight diagonal poses with support points, shoulder heights and chest directions](wr2_diagonal_poses.png)
+
+### If a pose repeats
+
+**“Steady, but too close to pose 10 (C · Lean left)”** means your hold
+was steady enough. The tilt was within 20° of a saved one. Press **n**
+and Enter for another suggestion or return to the starting position in
+the current prompt. Only a new tilt can advance the count.
+
+For example, to change from **C** to **G**, first lay WR2 fully horizontal,
+chest down. Lift its **right shoulder and right hip together** until the
+torso is halfway onto its left side. The chest should face diagonally down.
+Check that the head is still level with the waist. Now press Enter.
+
+**“No steady interval”** means the wizard could not find two steady seconds.
+Support more of the torso, brace your forearms, and retry the same tilt.
+A timing gap message concerns the data stream. Resume the run before
+retrying that step. Accepted poses stay saved.
+
+The wizard uses at least nine positions to calculate the accelerometer
+correction and three new ones to check it. **Pose 10 (check 1 of 3)** is
+normal progress. If the fit needs another direction, follow the extra
+suggestion. If a fit pose needs replacing, the wizard keeps the other fit
+poses and requests fresh checks. A failed check set can be repeated with
+the same fit.
 
 ## 2. Level the torso once
 
@@ -98,19 +120,19 @@ next step verifies directions.
 
 ## 3. Verify the three motion directions
 
-Return upright before each motion. Press Enter and stay still through the
-one-second baseline. After **START**, rotate once, then hold until **STOP**.
-Take about 30–45° as a guide. Do not return during the three-second capture.
+**The order changes here. Press Enter while upright, then wait for START.**
+Hold the torso still for one second. At START, move the entire torso once,
+roughly 30–45°. Hold the new position until STOP, then return upright.
+The movement and hold share one three-second interval.
 
-| Motion | Expected dominant gyro axis | Positive torso axis |
-|---|---|---|
-| Turn left, counterclockwise seen from above | +Z | Z |
-| Pitch nose down | −X | Y |
-| Roll right, right side down | +Y | X |
+| When the wizard says START | How to move |
+|---|---|
+| 1. Turn left | Turn the chest toward WR2’s left as if facing someone. Keep the shoulders level. From above, this is counterclockwise. |
+| 2. Tip forward | Lower both shoulders together toward the floor. Keep them at the same height. |
+| 3. Lean right | Lower the right shoulder and keep the chest facing forward. |
 
-The direction check uses integrated gyro vectors and actual receipt intervals.
-A reversed, too-small or ambiguous movement repeats just that step. This does
-not measure gyro sensitivity. Factory gyro scale is retained.
+A small, reversed or unclear movement repeats just that step. Do not return
+upright until STOP. Sensor readings should follow +Z, −X and +Y respectively.
 
 ## 4. Return to level and verify
 
@@ -128,12 +150,9 @@ with the physical configuration before qualifying motor timing or walking.
 
 ## Pause, resume and results
 
-Press Ctrl-C while collecting or enter `q` at a prompt. To continue from
-the last accepted measurement, run this on the Mac from the repository root.
-
-```bash
-uv run --extra dev python -m wr2.tools.calibrate_icm45686 wizard --host wrdev.local --resume
-```
+Press Ctrl-C during a recording or enter `q` at a pose prompt. The launcher
+prints a command for continuing from your Mac. Use the [resume command](#start-or-resume-from-the-mac)
+with the same Pi and installed configuration.
 
 The Pi reads `.motors.yml.icm45686-progress.json` beside its installed config
 even when a new Git revision is deployed. With `--resume`, a missing checkpoint,
@@ -147,14 +166,18 @@ Enter `L` at the resume prompt to redo leveling and direction checks.
 Use `--restart` to discard the pending run, for example after moving the IMU
 or changing hardware. A changed configuration prevents reuse of stale progress.
 
-The Mac stores the run manifest and downloads `summary.json` and
-`samples.json` from completed verification under
-`results/imu/icm45686_calibration/<session>/`. The summary includes the
-candidate IMU data, orientation stability, corrected gravity, residual
-gyro, drift and timing. The Pi stores the same verification files under its
-project's results directory. Standalone Pi operations (`gyro`, `accel`,
-`level`, `axes`) save individual successful stages directly. Use the wizard
-for the full staged procedure.
+The Mac creates a separate Git worktree on the Pi and runs the wizard
+against `/home/leeygang/projects/WildRobot2/wr2/descriptions/wr2/motors.yml`.
+This keeps the measured gyro bias and servo mappings in the installed file.
+A local `plan` reads the local YAML, which can still have empty values.
+Add `--dry-run` to the Mac wizard command to preview the deployment without
+publishing or connecting.
+
+The Mac stores the run manifest and downloads the final `summary.json` and
+`samples.json` under `results/imu/icm45686_calibration/<session>/`. The
+summary contains the candidate IMU data, gravity, drift and timing results.
+The same files remain on the Pi. Standalone Pi commands (`gyro`, `accel`,
+`level`, `axes`) save their own successful stages directly.
 
 ## Acceptance criteria and references
 
