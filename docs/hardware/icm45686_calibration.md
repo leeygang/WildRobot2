@@ -221,16 +221,31 @@ prints a command for continuing from your Mac. Use the [resume command](#start-o
 with the same Pi and installed configuration.
 
 The Pi reads `.motors.yml.icm45686-progress.json` beside its installed config
-even when a new Git revision is deployed. With `--resume`, a missing checkpoint,
-an empty pose list or a changed config stops the wizard before opening SPI.
+even when a new Git revision is deployed. **Changing servo zeros between
+sessions preserves your IMU progress.** The wizard compares the parsed
+`imu` and `spi` sections. Motor mappings, bus assignments, timing and YAML
+formatting can change between sessions. Powered tests always validate the
+current servo settings before motion.
+
+Older checkpoints stored a checksum of the entire file. If that file has
+changed, the wizard looks up the exact original version of `motors.yml` in
+local Git history and compares its IMU and SPI settings. If the original
+version is unavailable, restore the original file or its Git history to
+verify compatibility. Opening the menu and quitting keeps both files intact.
+The next checkpoint write or menu save stores the sensor settings directly.
+
+With `--resume`, missing progress, an empty pose list or incompatible sensor
+settings stop the wizard before opening SPI. If you edit the hardware file
+while the menu is open, reopen the menu before moving servos or saving so
+the wizard can load those edits.
 Without either flag the wizard resumes available progress or starts a new run.
 Six accepted poses lead to fit pose 7. After nine fit poses the next prompt
 is **Pose 10 (check 1 of 3)**. A failed verification keeps the accepted
 poses, leveling and direction checks and leaves the installed file unchanged.
 Successful installation clears the pending checkpoint.
 Enter `L` at the resume prompt to redo leveling and direction checks.
-Use `--restart` to discard the pending run, for example after moving the IMU
-or changing hardware. A changed configuration prevents reuse of stale progress.
+Use `--restart` with the full wizard only when you intend to discard the
+pending run, for example after replacing or remounting the IMU.
 
 The Mac creates a separate Git worktree on the Pi and runs the wizard
 against `/home/leeygang/projects/WildRobot2/wr2/descriptions/wr2/motors.yml`.

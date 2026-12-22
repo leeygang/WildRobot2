@@ -629,7 +629,9 @@ def test_mounted_level_composes_once_and_preserves_relative_yaw():
             hardware_imu_mount(config, [1, 0, 0, 0])
 
 
-@pytest.mark.parametrize("problem", ["missing", "empty", "stale", "invalid"])
+@pytest.mark.parametrize(
+    "problem", ["missing", "empty", "stale", "invalid", "unknown_origin"]
+)
 def test_strict_resume_never_starts_over_or_overwrites_progress(tmp_path, problem):
     path = tmp_path / "motors.yml"
     path.write_text(
@@ -651,12 +653,16 @@ def test_strict_resume_never_starts_over_or_overwrites_progress(tmp_path, proble
     )
     if problem == "stale":
         saved["config_sha256"] = "old"
+    if problem == "unknown_origin":
+        saved["config_sha256"] = "a" * 64
+        saved["fit"] = [[0, 0, GRAVITY]]
     if problem == "invalid":
         del saved["directions"]
     if problem != "missing":
         progress.write_text(json.dumps(saved))
     with pytest.raises(
-        ValueError, match="No pending|No pose|config changed|Invalid calibration"
+        ValueError,
+        match="No pending|No pose|Cannot verify the original|Invalid calibration",
     ):
         tool.calibrate(
             path,
@@ -669,6 +675,56 @@ def test_strict_resume_never_starts_over_or_overwrites_progress(tmp_path, proble
         assert not progress.exists()
     else:
         assert json.loads(progress.read_text()) == saved
+
+
+@pytest.mark.parametrize("change", ["motors", "imu", "spi"])
+def test_resume_uses_installed_sensor_settings_only(tmp_path, monkeypatch, change):
+    path = tmp_path / "motors.yml"
+    config = {
+        "schema_version": 1,
+        "motors": {"waist_yaw_drive": {"id": 1, "zero_unit": None}},
+        "spi": dict(DEFAULT_SPI),
+        "imu": {
+            "sensor": "icm45686",
+            "calibration": {"gyro_bias_rad_s": [0.001, 0, 0]},
+        },
+    }
+    path.write_text(yaml.safe_dump(config, sort_keys=False))
+    sensor = SimpleNamespace(open=lambda: None, close=lambda: None)
+    monkeypatch.setattr(tool, "capture", lambda *_: pose_capture([0, 0, GRAVITY]))
+    replies = iter(["", "q"])
+    with pytest.raises(KeyboardInterrupt):
+        tool.calibrate(
+            path, "wizard", factory=lambda _: sensor, input_fn=lambda _: next(replies)
+        )
+    progress = tmp_path / ".motors.yml.icm45686-progress.json"
+    assert len(json.loads(progress.read_text())["fit"]) == 1
+    if change == "motors":
+        config["motors"]["waist_yaw_drive"]["zero_unit"] = 500
+        config["timing"] = {"qualified": False}
+    elif change == "imu":
+        config["imu"]["calibration"]["gyro_bias_rad_s"][0] = 0.002
+    else:
+        config["spi"]["baudrate"] = 500000
+    path.write_text("# reordered file\n" + yaml.safe_dump(config, sort_keys=True))
+    before = path.read_bytes(), progress.read_bytes()
+    if change == "motors":
+
+        def pause(prompt):
+            assert "Next fit pose 2" in prompt
+            return "q"
+
+        with pytest.raises(KeyboardInterrupt):
+            tool.calibrate(
+                path, "wizard", resume=True, factory=lambda _: sensor, input_fn=pause
+            )
+    else:
+        field = "imu.calibration" if change == "imu" else "spi.baudrate"
+        with pytest.raises(ValueError, match=field):
+            tool.calibrate(
+                path, "wizard", resume=True, factory=lambda _: pytest.fail("Opened SPI")
+            )
+    assert (path.read_bytes(), progress.read_bytes()) == before
 
 
 @pytest.mark.parametrize("operation", ["accel", "wizard"])
