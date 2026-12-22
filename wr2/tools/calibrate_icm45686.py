@@ -791,6 +791,32 @@ def calibrate(
     return True
 
 
+def last_stationary_check_passed(config, output):
+    """Match the latest 60s report to the current IMU and SPI settings."""
+    if output is None:
+        reports = Path("results/imu").glob("icm45686_runtime_*/summary.json")
+    else:
+        # The Mac launcher gives each Pi session a timestamped output directory.
+        root = Path(output).parent
+        reports = [
+            *root.glob("[0-9]*_*/summary.json"),
+            *root.glob("[0-9]*_*/verify_*/summary.json"),
+        ]
+    for path in sorted(reports, reverse=True):
+        try:
+            report = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(report, dict)
+            and report.get("duration_s") == 60
+            and report.get("imu") == config["imu"]
+            and report.get("spi") == config["spi"]
+        ):
+            return report.get("passed") is True
+    return False
+
+
 def calibration_menu(
     path, original, config, progress, state, factory, input_fn, sleep, output
 ):
@@ -798,12 +824,12 @@ def calibration_menu(
     from wr2.tools.servo_zero import UnloadError, hold_zero, zero_targets
 
     choices = {
-        "1": "gyro",
-        "2": "accel",
-        "3": "forward",
-        "4": "left-right",
-        "5": "axes",
-        "6": "verify",
+        "1": ("gyro", "Measure gyro bias"),
+        "2": ("accel", "Calibrate the accelerometer with multiple tilts"),
+        "3": ("forward", "Level front to back (pitch)"),
+        "4": ("left-right", "Level left to right (roll)"),
+        "5": ("axes", "Check turn, pitch and roll directions"),
+        "6": ("verify", "Verify stationary orientation for 60 seconds"),
     }
     imu = config["imu"]
     if "gyro" in state:
@@ -823,18 +849,27 @@ def calibration_menu(
 
     dirty = False
     attempts = 0
+    verified = last_stationary_check_passed(config, output)
     while True:
-        references = level_references(config["imu"])
+        imu = config["imu"]
+        values = imu["calibration"]
+        references = level_references(imu)
+        directions = imu.get("axis_map_measurements") or {}
+        measured = {
+            "gyro": values.get("gyro_bias_rad_s") is not None,
+            "accel": values.get("accel_bias_m_s2") is not None
+            and values.get("accel_scale") is not None,
+            "forward": "forward" in references,
+            "left-right": "left-right" in references,
+            "axes": all(directions.get(name) is not None for name, _ in MOTIONS),
+            "verify": verified,
+        }
+        print("\nICM-45686  |  Choose one test")
+        for key, (step, title) in choices.items():
+            status = "measured" if measured[step] else "unmeasured"
+            print(f"  {key}  {title:<48} [{status}]")
         print(
-            "\nICM-45686  |  Choose one test\n"
-            "  1  Measure gyro bias\n"
-            "  2  Calibrate the accelerometer with multiple tilts\n"
-            f"  3  Level front to back (pitch)   [{'measured' if 'forward' in references else 'needed'}]\n"
-            f"  4  Level left to right (roll)    [{'measured' if 'left-right' in references else 'needed'}]\n"
-            "  5  Check turn, pitch and roll directions\n"
-            "  6  Verify stationary orientation for 60 seconds\n"
-            "  s  Save changes and stay here\n"
-            "  q  Quit without saving further changes"
+            "  s  Save changes and stay here\n  q  Quit without saving further changes"
         )
         print(
             "Unsaved calibration changes." if dirty else "No new measurements pending."
@@ -875,7 +910,7 @@ def calibration_menu(
             continue
 
         # Roll back only this step on cancel, a bad capture, or a servo fault.
-        step = choices[key]
+        step, _ = choices[key]
         leveling = step in LEVEL_GUIDE
         candidate, pending = deepcopy(config), deepcopy(state)
         imu = candidate["imu"]
@@ -937,10 +972,12 @@ def calibration_menu(
                 )
                 attempts += 1
                 folder = Path(output) / f"verify_{attempts:03d}" if output else None
+                verified = False
                 report = verify(path, 60.0, folder, candidate=candidate)
+                verified = report["passed"]
                 print(
                     "Verification passed."
-                    if report["passed"]
+                    if verified
                     else "Verification failed. Check the messages above."
                 )
                 continue
@@ -991,6 +1028,7 @@ def calibration_menu(
             print(f"Test stopped. {exc}")
             continue
         config, state, dirty = candidate, pending, True
+        verified = False
         if leveling and imu.get("level_quat_wxyz") is not None:
             print(
                 "New level staged. Previous direction checks cleared. Select 5 to repeat them."

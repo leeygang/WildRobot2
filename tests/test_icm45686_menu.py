@@ -110,6 +110,95 @@ def level_rows():
     )
 
 
+def menu_statuses(capsys):
+    menus = capsys.readouterr().out.split("ICM-45686  |  Choose one test\n")[1:]
+    return [[line.split()[-1] for line in menu.splitlines()[:6]] for menu in menus]
+
+
+def test_menu_marks_only_completed_measurements(rig, monkeypatch, capsys):
+    path, config, _ = rig
+    measured, missing = "[measured]", "[unmeasured]"
+    config["imu"]["calibration"].update(gyro_bias_rad_s=None, accel_scale=None)
+    path.write_text(yaml.safe_dump(config))
+    run_menu(path, ["q"])
+    assert menu_statuses(capsys) == [[missing] * 6]
+
+    config["imu"]["calibration"].update(
+        gyro_bias_rad_s=[0, 0, 0], accel_scale=[1, 1, 1]
+    )
+    path.write_text(yaml.safe_dump(config))
+    monkeypatch.setattr(tool, "capture", lambda *_: level_rows())
+    run_menu(path, ["4", "s", "", "s", "q"])
+    assert menu_statuses(capsys)[-1] == [
+        measured,
+        measured,
+        missing,
+        measured,
+        missing,
+        missing,
+    ]
+    run_menu(path, ["3", "s", "", "q"])
+    assert menu_statuses(capsys)[-1] == [measured] * 4 + [missing] * 2
+
+
+def test_menu_refreshes_direction_and_verification_status(rig, monkeypatch, capsys):
+    path, config, _ = rig
+    measured, missing = "[measured]", "[unmeasured]"
+    config["imu"].update(
+        axis_map=tool.AXIS_MAP,
+        level_quat_wxyz=[1, 0, 0, 0],
+        axis_map_measurements={"body_z": [0, 0, 1], "body_y": [-1, 0, 0]},
+    )
+    path.write_text(yaml.safe_dump(config))
+    original = path.read_bytes()
+    monkeypatch.setattr(tool, "capture", lambda *_: level_rows())
+    monkeypatch.setattr(
+        tool, "verify", Mock(side_effect=[{"passed": True}, {"passed": False}])
+    )
+
+    def directions(sensor, candidate, input_fn, measured, checkpoint):
+        measured.update(body_z=[0, 0, 1], body_y=[-1, 0, 0], body_x=[0, 1, 0])
+
+    monkeypatch.setattr(tool, "check_directions", directions)
+    run_menu(path, ["5", "s", "6", "s", "", "6", "s", "", "3", "s", "", "q"])
+    assert [status[-2:] for status in menu_statuses(capsys)] == [
+        [missing, missing],
+        [measured, missing],
+        [measured, measured],
+        [measured, missing],
+        [missing, missing],
+    ]
+    assert path.read_bytes() == original
+
+
+def test_menu_reuses_only_matching_stationary_verification(
+    rig, monkeypatch, capsys, tmp_path
+):
+    path, config, _ = rig
+    config["imu"].update(axis_map=tool.AXIS_MAP, level_quat_wxyz=[1, 0, 0, 0])
+    path.write_text(yaml.safe_dump(config))
+    output = tmp_path / "20261222_190000_000000"
+    report = dict(passed=True, duration_s=60, imu=config["imu"], spi=config["spi"])
+    previous = tmp_path / "20261222_180000_000000"
+    previous.mkdir()
+    (previous / "summary.json").write_text(json.dumps(report))
+    run_menu(path, ["3", "q", "q"], output)
+    assert [status[5] for status in menu_statuses(capsys)] == ["[measured]"] * 2
+    monkeypatch.setattr(tool, "capture", lambda *_: level_rows())
+    run_menu(path, ["3", "s", "", "q"], output)
+    assert menu_statuses(capsys)[-1][5] == "[unmeasured]"
+    latest = tmp_path / "20261222_183000_000000" / "verify_001"
+    latest.mkdir(parents=True)
+    summary = latest / "summary.json"
+    for change in ({"duration_s": 10}, {"imu": {}}, {"spi": {}}):
+        summary.write_text(json.dumps(dict(report, passed=False, **change)))
+        run_menu(path, ["q"], output)
+        assert menu_statuses(capsys)[-1][5] == "[measured]"
+    summary.write_text(json.dumps(dict(report, passed=False)))
+    run_menu(path, ["q"], output)
+    assert menu_statuses(capsys)[-1][5] == "[unmeasured]"
+
+
 @pytest.mark.parametrize("first, second", [("3", "4"), ("4", "3")])
 def test_independent_levels_save_and_resume_in_either_order(
     rig, monkeypatch, first, second, capsys
