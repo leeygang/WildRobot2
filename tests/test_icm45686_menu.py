@@ -3,6 +3,7 @@
 import hashlib
 import json
 import signal
+import subprocess
 from types import SimpleNamespace
 
 import numpy as np
@@ -215,6 +216,7 @@ def test_zero_move_waits_for_all_joints_together_without_repeating_commands(rig)
 def test_menu_reuses_wizard_poses_and_preserves_them_across_save(rig, monkeypatch):
     path, config, buses = rig
     config["imu"]["calibration"].update(accel_bias_m_s2=None, accel_scale=None)
+    config["motors"]["left_hip_yaw"]["zero_unit"] = None
     path.write_text(yaml.safe_dump(config))
     poses = np.array(
         [
@@ -243,6 +245,25 @@ def test_menu_reuses_wizard_poses_and_preserves_them_across_save(rig, monkeypatc
         directions={"body_z": [0, 0, 1]},
     )
     progress.write_text(json.dumps(state))
+
+    # The original Pi checkpoint stored just a checksum of the full YAML.
+    # Recover its exact inputs from history after two servo-only revisions.
+    def git(*args):
+        subprocess.run(["git", *args], cwd=path.parent, check=True, capture_output=True)
+
+    git("init", "-q")
+    git("config", "user.email", "calibration@example.com")
+    git("config", "user.name", "Calibration")
+    git("add", path.name)
+    git("commit", "-qm", "Initial capture")
+    for value in (487, 488):
+        config["motors"]["left_hip_yaw"]["zero_unit"] = value
+        path.write_text(yaml.safe_dump(config))
+        git("commit", "-qam", "Calibrate a servo")
+    before = path.read_bytes(), progress.read_bytes()
+    assert run_menu(path, ["q"])
+    assert (path.read_bytes(), progress.read_bytes()) == before
+    assert all(not b.commands for b in buses.values())
     monkeypatch.setattr(tool, "capture", lambda *_: level_rows())
     assert run_menu(path, ["3", "", "", "s", "q"])
     saved = tool.load_config(path)
@@ -251,7 +272,26 @@ def test_menu_reuses_wizard_poses_and_preserves_them_across_save(rig, monkeypatc
     assert pending["level"] == saved["imu"]["level_quat_wxyz"] != state["level"]
     assert pending["directions"] == {}
     assert pending["config_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert saved["motors"] == config["motors"]
+    assert pending["capture_inputs"]["imu"] == saved["imu"]
     np.testing.assert_allclose(saved["imu"]["calibration"]["accel_scale"], 1)
+
+
+def test_active_menu_does_not_overwrite_a_concurrent_servo_edit(rig, monkeypatch):
+    path, config, _ = rig
+    monkeypatch.setattr(tool, "capture", lambda *_: level_rows())
+
+    def answers():
+        yield "3"
+        yield ""
+        yield ""
+        config["motors"]["right_elbow_pitch"]["zero_unit"] = 503
+        path.write_text(yaml.safe_dump(config))
+        yield "s"
+
+    with pytest.raises(RuntimeError, match="Hardware file changed"):
+        run_menu(path, answers())
+    assert tool.load_config(path) == config
 
 
 @pytest.mark.parametrize(

@@ -11,6 +11,7 @@ import hashlib
 import json
 from pathlib import Path
 import signal
+import subprocess
 import time
 
 import numpy as np
@@ -171,6 +172,73 @@ def load_config(path):
     if not isinstance(config, dict) or config.get("schema_version") != 1:
         raise ValueError("Unsupported hardware configuration schema")
     return config
+
+
+def checkpoint_inputs(config):
+    """Snapshot the installed sensor settings before staging new measurements."""
+    return {section: deepcopy(config[section]) for section in ("imu", "spi")}
+
+
+def previous_inputs(path, digest):
+    """Recover a legacy checkpoint's inputs only from its exact original YAML."""
+    try:
+        revisions = subprocess.check_output(
+            ["git", "rev-list", "HEAD", "--", path.name],
+            cwd=path.parent,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        for rev in revisions.splitlines():
+            blob = subprocess.run(
+                ["git", "cat-file", "blob", f"{rev}:./{path.name}"],
+                cwd=path.parent,
+                capture_output=True,
+            )
+            if (
+                blob.returncode == 0
+                and hashlib.sha256(blob.stdout).hexdigest() == digest
+            ):
+                return checkpoint_inputs(yaml.safe_load(blob.stdout))
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    raise ValueError(
+        "Cannot verify the original IMU settings for this older checkpoint. "
+        f"The matching {path.name} was not found in local Git history. "
+        "Keep the saved poses and restore the original configuration or its Git history before resuming."
+    )
+
+
+def check_progress_inputs(path, saved, current):
+    """Allow unrelated changes between sessions, including recalibrated servo zeros."""
+    previous = saved.get("capture_inputs")
+    if previous is None:
+        if saved["config_sha256"] == current["config_sha256"]:
+            return
+        previous = previous_inputs(path, saved["config_sha256"])
+    if not isinstance(previous, dict):
+        raise ValueError("Invalid calibration progress. Saved data left intact.")
+    changed = []
+    for section, settings in current["capture_inputs"].items():
+        old = previous.get(section)
+        if not isinstance(old, dict):
+            raise ValueError(
+                f"Invalid calibration progress. Missing {section} settings."
+            )
+        changed.extend(
+            f"{section}.{key}"
+            for key in sorted(old.keys() | settings.keys())
+            if key not in old or key not in settings or old[key] != settings[key]
+        )
+    if changed:
+        raise ValueError(
+            f"Cannot reuse the saved poses because {path.name} changed in {', '.join(changed)}.\n"
+            "Your poses are intact. Restore the previous sensor settings to resume. "
+            "Use the full wizard with --restart only to discard the poses."
+        )
+    if saved["config_sha256"] != current["config_sha256"]:
+        print(
+            "IMU and SPI settings match. Keeping saved poses and using the current servo settings."
+        )
 
 
 def initialize(path):
@@ -463,12 +531,11 @@ def calibrate(
         )
     validate_imu_config(config)
     imu = config["imu"]
-    values = imu.get("calibration") or {"schema_version": 1}
-    imu["calibration"] = values
     wizard = operation == "wizard"
     progress = path.with_name("." + path.name + ".icm45686-progress.json")
     state = dict(
         config_sha256=hashlib.sha256(original).hexdigest(),
+        capture_inputs=checkpoint_inputs(config),
         fit=[],
         checks=[],
         directions={},
@@ -486,13 +553,9 @@ def calibrate(
         saved = json.loads(progress.read_text())
         if (
             not isinstance(saved, dict)
-            or saved.get("config_sha256") != state["config_sha256"]
-        ):
-            raise ValueError(
-                "Hardware config changed since the last capture. Inspect it and use --restart to start fresh."
-            )
-        if (
-            not isinstance(saved.get("fit"), list)
+            or not isinstance(saved.get("config_sha256"), str)
+            or len(saved["config_sha256"]) != 64
+            or not isinstance(saved.get("fit"), list)
             or not isinstance(saved.get("checks"), list)
             or len(saved["checks"]) > CHECK_POSES
             or not isinstance(saved.get("directions"), dict)
@@ -504,7 +567,14 @@ def calibrate(
             raise ValueError(
                 "No pose has been accepted yet. Omit --resume to begin at pose 1."
             )
-        state = saved
+        check_progress_inputs(path, saved, state)
+        # Upgrade on the next normal checkpoint write. Merely opening the
+        # menu and quitting must leave both installed files untouched.
+        state = dict(
+            saved,
+            capture_inputs=state["capture_inputs"],
+            config_sha256=state["config_sha256"],
+        )
         print(
             f"Resuming with {len(state['fit']) + len(state['checks'])} saved poses "
             f"({len(state['fit'])} fit, {len(state['checks'])} check).\n"
@@ -513,6 +583,8 @@ def calibrate(
             flush=True,
         )
 
+    values = imu.get("calibration") or {"schema_version": 1}
+    imu["calibration"] = values
     if one_test:
         return calibration_menu(
             path, original, config, progress, state, factory, input_fn, sleep, output
@@ -701,6 +773,7 @@ def calibration_menu(
                 from wr2.agents.bno085_test_loop import write_json
 
                 state["config_sha256"] = hashlib.sha256(original).hexdigest()
+                state["capture_inputs"] = checkpoint_inputs(config)
                 state.pop("gyro", None)
                 write_json(progress, state)
             print("IMU changes saved. Motor timing remains unqualified.")
@@ -817,7 +890,9 @@ def calibration_menu(
             continue
         config, state, dirty = candidate, pending, True
         if step == "level":
-            print("New level staged. Previous direction checks cleared. Select 4 to repeat them.")
+            print(
+                "New level staged. Previous direction checks cleared. Select 4 to repeat them."
+            )
         print("Measurement complete. Press s to save or choose another test.")
 
 
