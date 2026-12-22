@@ -49,6 +49,12 @@ robot axes or dynamic accuracy. No bench calibration is silently installed.
 
 ## Run calibration from the Mac
 
+For an individual measurement, use the [one-test menu](icm45686_calibration.md#repeat-one-calibration-with-the-joints-at-zero).
+This mode moves all mapped servos to their measured zeros before each test.
+Option **3** holds that pose while measuring the upright reference. Press
+**s** to save and **q** to quit. This requires a supported robot with all
+21 servo zeros measured.
+
 Keep the board mounted with printed +Y forward, +X right and +Z up. Review
 the [illustrated wizard guide](icm45686_calibration.md) and run
 
@@ -63,7 +69,7 @@ A mechanically level capture supplies the residual tilt after the fixed
 The hardware adapter composes the tilt with the axis map before Fusion.
 The model's nominal IMU site and the policy's torso-frame contract stay fixed.
 
-The wizard verifies the candidate with the production IMU worker for 60 s
+The full IMU-only wizard verifies the candidate with the production IMU worker for 60 s
 before updating the physical build file. Other steps, including full
 [read-only timing checks](../design/runtime.md#read-only-qualification-and-supported-trials)
 with three servo buses and ONNX inference, still precede supported trials.

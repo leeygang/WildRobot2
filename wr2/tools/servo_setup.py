@@ -237,7 +237,7 @@ def change_id(bus, current_id, new_id, sleep_fn):
     return new_id
 
 
-def prepare_position_move(bus, servo_id, target):
+def prepare_position_move(bus, servo_id, target, *, verbose=True):
     if type(target) is not int or not 0 <= target <= MAX_UNIT:
         raise ValueError("Position must be an integer from 0 to 1000")
     if bus.read_id(servo_id) != servo_id:
@@ -274,26 +274,32 @@ def prepare_position_move(bus, servo_id, target):
             abs(target - current) * TRAVEL_DEG / MAX_UNIT / MOVE_SPEED_DEG_S * 1000
         ),
     )
-    print(f"Position range: 0–1000 = 0–240°; configured limits: {limits}.")
-    print(f"Move servo {servo_id}: {current} -> {target} units over {duration_ms} ms.")
+    if verbose:
+        print(f"Position range: 0–1000 = 0–240°; configured limits: {limits}.")
+        print(
+            f"Move servo {servo_id}: {current} -> {target} units over {duration_ms} ms."
+        )
     return current, duration_ms
 
 
-def apply_position_move(bus, servo_id, target, current, duration_ms, sleep_fn):
-    if bus.read_loaded(servo_id) is not True:
+def load_at_position(bus, servo_id, current):
+    loaded = bus.read_loaded(servo_id)
+    if loaded is None:
+        raise RuntimeError(f"Cannot read torque state of servo {servo_id}")
+    if not loaded:
         bus.move(servo_id, current, 500)
         bus.set_loaded(servo_id, True)
     if bus.read_loaded(servo_id) is not True:
         raise RuntimeError("Could not verify torque enable")
+
+
+def apply_position_move(bus, servo_id, target, current, duration_ms, sleep_fn):
+    load_at_position(bus, servo_id, current)
     bus.move(servo_id, target, duration_ms)
     sleep_fn(duration_ms / 1000 + 0.25)
     measured = bus.read_position(servo_id)
     loaded = bus.read_loaded(servo_id)
-    if (
-        measured is None
-        or abs(measured - target) > 5
-        or loaded is not True
-    ):
+    if measured is None or abs(measured - target) > 5 or loaded is not True:
         samples = [measured]
         diagnostics = {
             "servo_id": servo_id,

@@ -50,6 +50,10 @@ def test_remote_wizard_uses_pi_config_pins_git_and_reuses_worktree(
             return sha
 
         def python(self, script, path):
+            if "verify_*/summary.json" in script:
+                return " ".join(
+                    p.parent.name for p in Path(path).glob("verify_*/summary.json")
+                )
             return str(int(Path(path).is_file()))
 
         def copy(self, local, remote, download):
@@ -75,6 +79,17 @@ def test_remote_wizard_uses_pi_config_pins_git_and_reuses_worktree(
         )
         output = Path(tokens[tokens.index("--output") + 1])
         starts.append(output)
+        if "--one-test" in tokens:
+            assert "--restart" not in tokens
+            if "--resume" in tokens:
+                for index in (1, 2):
+                    run = output / f"verify_{index:03d}"
+                    run.mkdir(parents=True)
+                    (run / "summary.json").write_text(
+                        json.dumps({"passed": index == 2})
+                    )
+                    (run / "samples.json").write_text("[]")
+            return SimpleNamespace(returncode=0)
         if len(starts) == 1:
             assert "--resume" not in tokens
             return SimpleNamespace(returncode=130)
@@ -95,4 +110,13 @@ def test_remote_wizard_uses_pi_config_pins_git_and_reuses_worktree(
     assert json.loads((result / "manifest.json").read_text())["resume"] is True
     assert json.loads((result / "summary.json").read_text())["passed"]
     assert (result / "samples.json").exists()
+    # Quitting the menu without running verification is successful.
+    assert launcher.run_wizard("wrdev.local", one_test=True) == 0
+    assert launcher.run_wizard("wrdev.local", one_test=True, resume=True) == 0
+    menu = repo / starts[-1].relative_to(pi)
+    assert json.loads((menu / "manifest.json").read_text())["one_test"]
+    for index in (1, 2):
+        run = menu / f"verify_{index:03d}"
+        assert json.loads((run / "summary.json").read_text())["passed"] is (index == 2)
+        assert (run / "samples.json").is_file()
     assert launcher.git(repo, "rev-parse", "HEAD") == sha

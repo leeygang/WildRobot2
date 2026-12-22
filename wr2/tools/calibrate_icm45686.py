@@ -1,10 +1,11 @@
 """Measure ICM-45686 calibration and verify the production IMU worker on the Pi.
 
 Use ArduPilot's gravity-magnitude approach and a mechanically leveled torso.
-The wizard never opens a servo device.
+The optional one-test menu prepares WR2's calibrated joint-zero pose.
 """
 
 import argparse
+from copy import deepcopy
 from datetime import datetime
 import hashlib
 import json
@@ -240,12 +241,16 @@ def plan(path):
     )
 
 
+class CancelStep(KeyboardInterrupt):
+    """Return from an individual test without installing pending measurements."""
+
+
 def prompt(input_fn, message, *, enter="continue", option=""):
     keys = f"Enter = {enter}" + (f" | {option}" if option else "") + " | q = pause"
     while True:
         response = input_fn(f"{message}\n[{keys}] ").strip().lower()
         if response == "q":
-            raise KeyboardInterrupt
+            raise CancelStep
         if not response or (option and response == option[0].lower()):
             return response
         print("Use one of the keys shown below.")
@@ -357,7 +362,7 @@ def collect_poses(sensor, bias, state, checkpoint, input_fn):
         )
 
 
-def measure_level(sensor, cal, input_fn):
+def measure_level(sensor, cal, input_fn, *, check_zero=None):
     while True:
         prompt(
             input_fn,
@@ -366,6 +371,8 @@ def measure_level(sensor, cal, input_fn):
             "front to back and side to side. Leave WR2 still for 10 seconds after Enter.",
             enter="measure level",
         )
+        if check_zero is not None:
+            check_zero()
         try:
             mean, _ = stationary(capture(sensor, 10), cal.gyro_bias)
             trim = level_correction(mean, cal)
@@ -422,6 +429,16 @@ def check_directions(sensor, config, input_fn, measured, checkpoint):
         checkpoint()
 
 
+def apply_fit(imu, fitted):
+    values = imu["calibration"]
+    values.pop("accel_pose_means_m_s2", None)
+    values.pop("accel_pose_residual_g", None)
+    values.update(fitted)
+    imu.pop("level_quat_wxyz", None)
+    imu.pop("axis_map_measurements", None)
+    imu["axis_map"] = None
+
+
 def calibrate(
     path,
     operation,
@@ -432,6 +449,7 @@ def calibrate(
     output=None,
     restart=False,
     resume=False,
+    one_test=False,
 ):
     """Stage wizard measurements beside the Pi config. Only passing candidates are installed."""
     from wr2.agents.bno085_test_loop import write_json
@@ -495,6 +513,11 @@ def calibrate(
             flush=True,
         )
 
+    if one_test:
+        return calibration_menu(
+            path, original, config, progress, state, factory, input_fn, sleep, output
+        )
+
     def checkpoint():
         if wizard or operation == "accel":
             write_json(progress, state)
@@ -540,12 +563,7 @@ def calibrate(
             fitted = collect_poses(
                 sensor, IcmCalibration.load(imu).gyro_bias, state, checkpoint, input_fn
             )
-            values.pop("accel_pose_means_m_s2", None)
-            values.pop("accel_pose_residual_g", None)
-            values.update(fitted)
-            imu.pop("level_quat_wxyz", None)
-            imu.pop("axis_map_measurements", None)
-            imu["axis_map"] = None
+            apply_fit(imu, fitted)
 
         if wizard or operation in ("level", "axes"):
             cal = IcmCalibration.load(imu)
@@ -615,6 +633,192 @@ def calibrate(
     else:
         print(json.dumps(imu, indent=2))
     return True
+
+
+def calibration_menu(
+    path, original, config, progress, state, factory, input_fn, sleep, output
+):
+    """Run one operator-selected measurement per iteration. Only s installs it."""
+    from wr2.tools.servo_zero import UnloadError, hold_zero, zero_targets
+
+    choices = {"1": "gyro", "2": "accel", "3": "level", "4": "axes", "5": "verify"}
+    imu = config["imu"]
+    if "gyro" in state:
+        imu["calibration"].update(state["gyro"])
+    if len(state["checks"]) == CHECK_POSES:
+        # A paused wizard can have a validated fit but no installed calibration yet.
+        try:
+            fitted = fit_accelerometer(state["fit"], state["checks"])
+        except ValueError as error:
+            print(f"Pending fit is unusable. {error} Select 2 to recalibrate.")
+        else:
+            apply_fit(imu, fitted)
+            if "level" in state:
+                imu.update(axis_map=AXIS_MAP.copy(), level_quat_wxyz=state["level"])
+                if len(state["directions"]) == len(MOTIONS):
+                    imu["axis_map_measurements"] = state["directions"]
+            print("Using the validated accelerometer fit from the paused wizard.")
+
+    dirty = False
+    attempts = 0
+    while True:
+        print(
+            "\nICM-45686  |  Choose one test\n"
+            "  1  Measure gyro bias\n"
+            "  2  Calibrate the accelerometer with multiple tilts\n"
+            "  3  Set the upright reference with a level\n"
+            "  4  Check turn, pitch and roll directions\n"
+            "  5  Verify stationary orientation for 60 seconds\n"
+            "  s  Save changes and stay here\n"
+            "  q  Quit without saving further changes"
+        )
+        print(
+            "Unsaved calibration changes." if dirty else "No new measurements pending."
+        )
+        key = input_fn("Select 1–5, s or q: ").strip().lower()
+        if key == "q":
+            print(
+                "Leaving the menu. Unsaved changes discarded."
+                if dirty
+                else "Leaving the menu."
+            )
+            return True
+        if key == "s":
+            if not dirty:
+                print("Nothing new to save.")
+                continue
+            if path.read_bytes() != original:
+                raise RuntimeError(
+                    "Hardware file changed. No changes saved. Reopen the menu."
+                )
+            validate_imu_config(config)
+            hardware_imu_mount(config, [1, 0, 0, 0])
+            config.setdefault("timing", {})["qualified"] = False
+            save_config(path, config)
+            original = path.read_bytes()
+            dirty = False
+            if progress.exists():
+                from wr2.agents.bno085_test_loop import write_json
+
+                state["config_sha256"] = hashlib.sha256(original).hexdigest()
+                state.pop("gyro", None)
+                write_json(progress, state)
+            print("IMU changes saved. Motor timing remains unqualified.")
+            continue
+        if key not in choices:
+            print("Choose a number, s to save or q to quit.")
+            continue
+
+        # Roll back only this step on cancel, a bad capture, or a servo fault.
+        step = choices[key]
+        candidate, pending = deepcopy(config), deepcopy(state)
+        imu = candidate["imu"]
+        cal = IcmCalibration.load(imu)
+        if step != "gyro" and imu["calibration"].get("gyro_bias_rad_s") is None:
+            print("Measure gyro bias with option 1 first.")
+            continue
+        if step in ("level", "axes", "verify") and not cal.calibrated:
+            print("Complete the accelerometer fit with option 2 first.")
+            continue
+        if step == "verify" and imu.get("level_quat_wxyz") is None:
+            print("Set the upright reference with option 3 first.")
+            continue
+        try:
+            targets = zero_targets(config)
+            prompt(
+                input_fn,
+                "Support WR2 securely with the limbs free to move. Stop other motor controllers.\n"
+                "Turn on servo power. All joints will move to their calibrated zeros.\n"
+                "Keep supporting the robot when torque releases. Press q to return to the menu.",
+                enter="move all servos to zero",
+            )
+            if path.read_bytes() != original:
+                raise RuntimeError(
+                    "Hardware file changed. Reopen the menu before moving servos."
+                )
+            with hold_zero(targets, sleep=sleep) as check_zero:
+                if step == "level":
+                    print(
+                        "Holding zero for up to 90 seconds. Support the torso throughout and after capture.",
+                        flush=True,
+                    )
+                    imu["axis_map"] = AXIS_MAP.copy()
+                    sensor = factory(candidate["spi"])
+                    try:
+                        sensor.open()
+                        trim = measure_level(
+                            sensor, cal, input_fn, check_zero=check_zero
+                        )
+                        check_zero()
+                    finally:
+                        sensor.close()
+                    imu["level_quat_wxyz"] = pending["level"] = trim
+                    imu.pop("axis_map_measurements", None)
+                    pending["directions"] = {}
+
+            if step == "verify":
+                prompt(
+                    input_fn,
+                    "Torque is off. Support WR2 upright, recheck the shoulder level and let go.",
+                    enter="start the 60-second check",
+                )
+                attempts += 1
+                folder = Path(output) / f"verify_{attempts:03d}" if output else None
+                report = verify(path, 60.0, folder, candidate=candidate)
+                print(
+                    "Verification passed."
+                    if report["passed"]
+                    else "Verification failed. Check the messages above."
+                )
+                continue
+            if step != "level":
+                print(
+                    "Keep WR2 supported. Switch motor power off before moving the torso by hand."
+                )
+                sensor = factory(candidate["spi"])
+                try:
+                    sensor.open()
+                    if step == "gyro":
+                        prompt(
+                            input_fn,
+                            "Rest the torso on a firm support. Leave it still for 20 seconds.",
+                            enter="measure gyro bias",
+                        )
+                        imu["calibration"].update(measure_gyro(sensor, sleep))
+                    elif step == "accel":
+                        if len(pending["checks"]) == CHECK_POSES:
+                            pending["fit"], pending["checks"] = [], []
+                        fitted = collect_poses(
+                            sensor, cal.gyro_bias, pending, lambda: None, input_fn
+                        )
+                        apply_fit(imu, fitted)
+                        pending.pop("level", None)
+                        pending["directions"] = {}
+                    elif step == "axes":
+                        imu["axis_map"] = AXIS_MAP.copy()
+                        pending["directions"] = {}
+                        check_directions(
+                            sensor,
+                            candidate,
+                            input_fn,
+                            pending["directions"],
+                            lambda: None,
+                        )
+                        imu["axis_map_measurements"] = pending["directions"]
+                finally:
+                    sensor.close()
+        except CancelStep:
+            print("Test cancelled. Earlier measurements retained.")
+            continue
+        except UnloadError:
+            raise
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(f"Test stopped. {exc}")
+            continue
+        config, state, dirty = candidate, pending, True
+        if step == "level":
+            print("New level staged. Previous direction checks cleared. Select 4 to repeat them.")
+        print("Measurement complete. Press s to save or choose another test.")
 
 
 def verify(path, duration=60.0, output=None, *, candidate=None):
@@ -833,6 +1037,11 @@ def main():
     )
     parser.add_argument("--config", type=Path)
     parser.add_argument(
+        "--one-test",
+        action="store_true",
+        help="Show the calibration menu. Each selected test moves all servos to measured zero first.",
+    )
+    parser.add_argument(
         "--host", help="Launch the interactive wizard from the Mac on wrdev.local"
     )
     progress = parser.add_mutually_exclusive_group()
@@ -860,6 +1069,10 @@ def main():
         parser.error(
             "--host uses the Pi's physical motors.yml and automatic results directory with wizard"
         )
+    if args.one_test and (args.operation != "wizard" or args.restart):
+        parser.error(
+            "--one-test requires wizard and cannot discard saved progress with --restart"
+        )
     if args.dry_run and not args.host:
         parser.error("--dry-run requires wizard --host. Use plan for local inspection")
     if (args.resume or args.restart) and args.operation not in ("wizard", "accel"):
@@ -883,6 +1096,7 @@ def main():
                 run_wizard(
                     args.host,
                     resume=args.resume,
+                    one_test=args.one_test,
                     restart=args.restart,
                     dry_run=args.dry_run,
                 )
@@ -901,11 +1115,14 @@ def main():
                 output=args.output,
                 restart=args.restart,
                 resume=args.resume,
+                one_test=args.one_test,
             ):
                 raise SystemExit(1)
         else:
             calibrate(args.config, args.operation)
     except (KeyboardInterrupt, EOFError):
+        if args.one_test:
+            parser.exit(130, "Menu interrupted. Unsaved changes discarded.\n")
         if args.operation in ("wizard", "accel"):
             parser.exit(
                 130,

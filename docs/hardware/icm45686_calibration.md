@@ -1,9 +1,70 @@
 # Calibrate the ICM-45686 on WR2
 
-Keep the board fixed on the torso. Leave the Pi and IMU powered, switch off
-motor power, and stop other SPI users. The printed arrows on this installation
+Keep the board fixed on the torso. Leave the Pi and IMU powered. Start with
+motor power off and stop other SPI and servo controllers. The printed arrows on this installation
 point +Y forward, +X right and +Z up. **Left and right always mean the
 robot’s own sides.** If you stand behind WR2, your left matches its left.
+
+## Repeat one calibration with the joints at zero
+
+From the Mac repository root, open the menu with
+
+```bash
+uv run --extra dev python -m wr2.tools.calibrate_icm45686 wizard --host wrdev.local --one-test
+```
+
+The menu reads the **Pi’s installed** `motors.yml`. It can also use the
+accelerometer fit from a paused wizard after the three check poses pass.
+You do not need to repeat those poses to set a new level.
+
+| Choose | What happens |
+|---|---|
+| **1** | Remeasure stationary gyro bias |
+| **2** | Continue an incomplete accelerometer set or measure a new set |
+| **3** | **Remeasure the upright reference while all joints hold zero** |
+| **4** | Check left turn, forward pitch and right lean |
+| **5** | Verify the staged calibration for 60 seconds |
+| **s** | Save the staged measurements to the Pi and return to the menu |
+| **q** | Exit the menu and discard changes since the last save |
+
+To repeat **only leveling** follow these steps.
+
+1. Select **3**. Support the torso securely with feet unloaded, limbs free
+   to move and the motor power switch within reach. Power the servos when
+   prompted. Press Enter to move all 21 joints to their individual calibrated
+   zeros. Opening the menu alone sends no commands.
+2. Wait for **All servo zeros verified**. The servos now hold position.
+   Place a level on a [fixed shoulder pad](#2-level-the-torso-once) and adjust
+   the support until it reads level in both directions. Do not push against a
+   powered joint.
+3. Press Enter again and keep still for the 10-second recording. Keep the
+   torso supported as the servos release. The hold expires after 90 seconds
+   including positioning and capture. A failed check returns to the menu
+   without accepting that measurement.
+4. Press **s**, then **q**. Alternatively, select **4** or **5** to check the
+   result before saving. A new level clears the previous direction checks.
+   Saving clears installed timing qualification. It never changes the servo zeros.
+
+Each selected test first moves to calibrated zero. The level step holds torque
+through the measurement and checks readback before and after capture. The
+other steps release torque after zeroing, before stationary IMU measurements
+or manual rotations. Keep supporting WR2 and switch motor power off after
+release. Within a test, **q** cancels that step and returns to the menu.
+Ctrl-C interrupts the session. Only **s** installs menu changes. Paused wizard
+poses stay available. Repeated verification reports are collected on the Mac
+in separate `verify_001`, `verify_002`, … folders when the menu exits.
+
+All three USB buses must be mapped and all 21 `zero_unit` values measured.
+The menu lists missing zeros and blocks motion if any are unset. Use
+[servo setup option 4](servo_setup.md#calibrate-the-unit-for-joint-zero) to
+measure them. The menu uses the existing HTD-45H setup speed, position mode,
+health and angle-limit checks. It verifies every joint within five encoder
+units. If release cannot be verified, cut motor power.
+
+ToddlerBot's `tools/calibrate_zero.py` stores joint zero positions separately
+from IMU alignment. WR2 follows the same separation. During leveling it sends
+the stored HTD-45H raw positions with a shared travel duration based on the
+slowest move at 20°/s. The external level supplies the upright reference.
 
 ## Start or resume from the Mac
 
@@ -29,8 +90,9 @@ open docs/hardware/wr2_basic_poses.png docs/hardware/wr2_diagonal_poses.png docs
 | 3. Check movement | Start upright, ready to move the whole torso | Wait for **START**, move once, then hold until **STOP** |
 | 4. Verify | Return to level on a firm support and let go | Wait about 3 seconds for startup and 60 seconds for the test |
 
-The wizard reuses your saved gyro bias. No need to run `init`. The entire
-sequence uses the IMU only. The Mac launches the prompts over SSH.
+The ordinary wizard reuses your saved gyro bias. No need to run `init`.
+Without `--one-test` it uses the IMU only. Leave motor power off in this mode.
+The Mac launches the prompts over SSH.
 
 ## 1. Collect different tilts
 
@@ -139,9 +201,10 @@ upright until STOP. Sensor readings should follow +Z, −X and +Y respectively.
 Recheck the same physical surface with the level. Press Enter and keep the
 torso still for Fusion initialization and the following 60 seconds. The
 production worker samples at 200 Hz while the consumer reads at 50 Hz.
-Only a successful run installs the staged calibration atomically. Other
-hardware settings and the saved gyro capture are preserved. The wizard
-clears `timing.qualified` and never opens a motor device.
+The full IMU-only wizard installs its staged calibration atomically after
+a successful verification. It preserves other hardware settings and the
+saved gyro capture and clears `timing.qualified`. In the one-test menu,
+verification tests staged values and only **s** installs them.
 
 **Use this updated runtime revision for deployment.** Earlier revisions
 do not read the new leveling quaternion. Calibration does not update an

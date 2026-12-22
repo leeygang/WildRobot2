@@ -1,0 +1,300 @@
+"""Exercise the interactive menu with three simulated USB buses and an IMU."""
+
+import hashlib
+import json
+import signal
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import yaml
+
+from wr2.sensing.icm45686 import GRAVITY
+from wr2.tools import calibrate_icm45686 as tool
+from wr2.tools import servo_setup, servo_zero
+
+
+class Bus:
+    def __init__(self, positions):
+        self.pos = positions
+        self.enabled = set()
+        self.commands = []
+        self.closed = False
+
+    def read_id(self, sid):
+        return sid if sid in self.pos else None
+
+    def read_position(self, sid):
+        return self.pos[sid]
+
+    def read_angle_limits(self, sid):
+        return (0, 1000)
+
+    def read_motor_mode(self, sid):
+        return (0, 0)
+
+    def read_voltage_v(self, sid):
+        return 11.1
+
+    def read_temperature_c(self, sid):
+        return 27
+
+    def read_loaded(self, sid):
+        return sid in self.enabled
+
+    def set_loaded(self, sid, enabled):
+        self.commands.append(("load", sid, enabled))
+        if enabled:
+            self.enabled.add(sid)
+        else:
+            self.enabled.discard(sid)
+
+    def move(self, sid, target, duration):
+        self.commands.append(("move", sid, target, duration))
+        self.pos[sid] = target
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch):
+    config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
+    for sid, motor in enumerate(config["motors"].values(), 1):
+        motor.update(id=sid, zero_unit=0 if sid == 1 else 480 + sid)
+    config["imu"]["calibration"].update(
+        gyro_bias_rad_s=[0.001, 0.0, 0.0],
+        accel_bias_m_s2=[0.0, 0.0, 0.0],
+        accel_scale=[1.0, 1.0, 1.0],
+    )
+    config["timing"]["qualified"] = True
+    buses = {}
+    for i, board in enumerate(config["boards"].values()):
+        port = f"/dev/fake_bus{i}"
+        board["port"] = port
+        buses[port] = Bus(
+            {config["motors"][name]["id"]: 510 for name in board["joints"]}
+        )
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config, sort_keys=False))
+    monkeypatch.setattr(servo_setup, "open_bus", buses.__getitem__)
+    return path, config, buses
+
+
+def run_menu(path, commands, output=None):
+    replies = iter(commands)
+    sensor = SimpleNamespace(open=lambda: None, close=lambda: None)
+    return tool.calibrate(
+        path,
+        "wizard",
+        one_test=True,
+        output=output,
+        input_fn=lambda _: next(replies),
+        factory=lambda _: sensor,
+        sleep=lambda _: None,
+    )
+
+
+def level_rows():
+    return np.tile(
+        [0, 0, 0.4, np.sqrt(GRAVITY**2 - 0.4**2), 0.001, 0, 0, 25], (2000, 1)
+    )
+
+
+def test_menu_uses_staged_level_and_quit_preserves_last_save(
+    rig, monkeypatch, tmp_path
+):
+    path, _, buses = rig
+    original = path.read_bytes()
+    calls = []
+
+    def verify(config_path, duration, output, *, candidate):
+        assert all(not bus.enabled for bus in buses.values())
+        calls.append(output.name)
+        assert candidate["imu"]["level_quat_wxyz"][2] < 0
+        assert config_path.read_bytes() == original
+        return {"passed": True}
+
+    monkeypatch.setattr(tool, "verify", verify)
+    offsets = iter([0.4, -0.4])
+
+    def capture(sensor, seconds):
+        rows = level_rows()
+        rows[:, 2] = next(offsets)
+        return rows
+
+    monkeypatch.setattr(tool, "capture", capture)
+    run_menu(
+        path, ["3", "", "", "5", "", "", "5", "", "", "s", "3", "", "", "q"], tmp_path
+    )
+    assert calls == ["verify_001", "verify_002"]
+    assert tool.load_config(path)["imu"]["level_quat_wxyz"][2] < 0
+    assert all(not b.enabled for b in buses.values())
+    for b in buses.values():
+        for sid in b.pos:
+            assert b.commands.count(("load", sid, True)) == 4
+            assert b.commands.count(("load", sid, False)) == 4
+
+
+def test_failed_level_after_drift_is_not_staged(rig, monkeypatch, capsys):
+    path, _, buses = rig
+    original = path.read_bytes()
+
+    def capture(sensor, seconds):
+        buses["/dev/fake_bus2"].pos[1] += 20
+        return level_rows()
+
+    monkeypatch.setattr(tool, "capture", capture)
+    run_menu(path, ["3", "", "", "s", "q"])
+    assert "did not hold zero" in capsys.readouterr().out
+    assert path.read_bytes() == original and all(not b.enabled for b in buses.values())
+
+
+def test_relevel_holds_every_measured_zero_and_saves_only_on_s(rig, monkeypatch):
+    path, config, buses = rig
+    before = path.read_bytes()
+
+    def capture(sensor, seconds):
+        assert seconds == 10 and path.read_bytes() == before
+        for board in config["boards"].values():
+            bus = buses[board["port"]]
+            for joint in board["joints"]:
+                motor = config["motors"][joint]
+                assert motor["id"] in bus.enabled
+                assert bus.pos[motor["id"]] == motor["zero_unit"]
+        return level_rows()
+
+    monkeypatch.setattr(tool, "capture", capture)
+
+    def commands():
+        yield "3"
+        assert all(not b.commands for b in buses.values())
+        yield ""
+        yield ""
+        assert all(b.closed and not b.enabled for b in buses.values())
+        assert path.read_bytes() == before
+        yield "s"
+        saved = tool.load_config(path)
+        assert saved["imu"]["axis_map"] == ["+Y", "-X", "+Z"]
+        assert saved["imu"]["level_quat_wxyz"][2] < 0
+        assert saved["imu"]["calibration"] == config["imu"]["calibration"]
+        assert (
+            saved["motors"] == config["motors"] and saved["boards"] == config["boards"]
+        )
+        assert not saved["timing"]["qualified"]
+        yield "q"
+
+    assert run_menu(path, commands())
+
+
+def test_menu_reuses_wizard_poses_and_preserves_them_across_save(rig, monkeypatch):
+    path, config, buses = rig
+    config["imu"]["calibration"].update(accel_bias_m_s2=None, accel_scale=None)
+    path.write_text(yaml.safe_dump(config))
+    poses = np.array(
+        [
+            [1, 0, 0],
+            [-1, 0, 0],
+            [0, 1, 0],
+            [0, -1, 0],
+            [0, 0, 1],
+            [0, 0, -1],
+            [1, 1, 0],
+            [-1, 1, 0],
+            [0, 1, 1],
+            [0, -1, 1],
+            [1, 0, 1],
+            [-1, 0, 1],
+        ],
+        float,
+    )
+    poses *= GRAVITY / np.linalg.norm(poses, axis=1, keepdims=True)
+    progress = path.with_name(".motors.yml.icm45686-progress.json")
+    state = dict(
+        config_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        fit=poses[:9].tolist(),
+        checks=poses[9:].tolist(),
+        level=[1, 0, 0, 0],
+        directions={"body_z": [0, 0, 1]},
+    )
+    progress.write_text(json.dumps(state))
+    monkeypatch.setattr(tool, "capture", lambda *_: level_rows())
+    assert run_menu(path, ["3", "", "", "s", "q"])
+    saved = tool.load_config(path)
+    pending = json.loads(progress.read_text())
+    assert pending["fit"] == state["fit"] and pending["checks"] == state["checks"]
+    assert pending["level"] == saved["imu"]["level_quat_wxyz"] != state["level"]
+    assert pending["directions"] == {}
+    assert pending["config_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    np.testing.assert_allclose(saved["imu"]["calibration"]["accel_scale"], 1)
+
+
+@pytest.mark.parametrize(
+    "commands", [["q"], ["3", "q", "q"], ["3", "", "q", "q"], ["3", "", "", "q"]]
+)
+def test_menu_quit_does_not_save_or_leave_torque_on(rig, monkeypatch, commands):
+    path, config, buses = rig
+    before = path.read_bytes()
+    monkeypatch.setattr(tool, "capture", lambda *_: level_rows())
+    run_menu(path, commands)
+    assert path.read_bytes() == before and all(not b.enabled for b in buses.values())
+    if "" not in commands:
+        assert all(not b.commands for b in buses.values())
+
+
+@pytest.mark.parametrize(
+    "failure", ["unset", "duplicate", "port", "late_health", "missing_id"]
+)
+def test_all_buses_must_pass_before_first_write(rig, failure, capsys):
+    path, config, buses = rig
+    last = buses["/dev/fake_bus2"]
+    if failure == "unset":
+        config["motors"]["head_pitch"]["zero_unit"] = None
+    elif failure == "duplicate":
+        config["motors"]["head_pitch"]["id"] = 1
+    elif failure == "port":
+        config["boards"]["upper_body"]["port"] = "/dev/fake_bus0"
+    elif failure == "late_health":
+        last.read_temperature_c = lambda sid: 80
+    else:
+        last.pos.clear()
+    path.write_text(yaml.safe_dump(config, sort_keys=False))
+    run_menu(path, ["3", "", "q"])
+    assert all(not b.commands for b in buses.values())
+    assert "Test stopped" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "failure", ["partial_load", "drift", "interrupt", "timeout", "unload"]
+)
+def test_zero_pose_cleanup_on_fault(rig, failure):
+    _, config, buses = rig
+    last = buses["/dev/fake_bus2"]
+    setter = last.set_loaded
+
+    def load(sid, enabled):
+        setter(sid, enabled)
+        if enabled and failure == "partial_load":
+            raise RuntimeError("load failed")
+        if not enabled and failure == "unload":
+            raise OSError("bus disconnected")
+
+    last.set_loaded = load
+    expected = {
+        "interrupt": KeyboardInterrupt,
+        "timeout": TimeoutError,
+        "unload": servo_zero.UnloadError,
+    }
+    with pytest.raises(expected.get(failure, RuntimeError)):
+        with servo_zero.hold_zero(
+            servo_zero.zero_targets(config), sleep=lambda _: None
+        ) as check:
+            if failure == "drift":
+                last.pos[1] += 10
+                check()
+            elif failure == "interrupt":
+                raise KeyboardInterrupt
+            elif failure == "timeout":
+                signal.raise_signal(signal.SIGALRM)
+    assert all(b.closed and not b.enabled for b in buses.values())
+    assert signal.alarm(0) == 0
