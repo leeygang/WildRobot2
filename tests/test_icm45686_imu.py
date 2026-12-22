@@ -606,6 +606,20 @@ def test_calibration_capture_keeps_numeric_values_and_rejects_long_gaps():
         )
 
 
+def test_digital_level_recovers_mount_with_nonzero_and_cross_axis_tilt():
+    trim = np.array([np.sqrt(1 - 0.02**2 - 0.03**2), -0.02, 0.03, 0])
+    inverse = quaternion_conjugate_wxyz(trim)
+    forward, sideways = np.sin(np.deg2rad([3.4, -2.7]))
+    refs = []
+    for x, y, angle in [(-forward, 0.07, 3.4), (0.09, sideways, -2.7)]:
+        up = rotate_vector_wxyz(inverse, [x, y, np.sqrt(1 - x**2 - y**2)])
+        refs.append({"up": up.tolist(), "reference_deg": angle})
+    np.testing.assert_allclose(tool.level_correction(*refs), trim, atol=1e-6)
+    # A legacy reference represents a physically horizontal measurement.
+    lateral = rotate_vector_wxyz(inverse, [0, 0, 1])
+    np.testing.assert_allclose(tool.level_correction(refs[0], lateral), trim, atol=1e-6)
+
+
 def test_mounted_level_composes_once_and_preserves_relative_yaw():
     from wr2.sensing.imu import hardware_imu_mount
 
@@ -840,10 +854,12 @@ def test_wizard_retries_motion_and_duplicates_resumes_and_only_installs_after_ve
         return out
 
     monkeypatch.setattr(tool, "capture", capture)
-    statuses = iter([False, True])
+    statuses = iter([False, True, False, True, True, True])
+    checks = []
 
-    def verify(path, duration, output, *, candidate):
-        assert duration == 60 and path.read_bytes() == original and sensor.closed
+    def verify(path, duration, output, *, candidate, level_check=None):
+        checks.append((duration, level_check))
+        assert path.read_bytes() == original and sensor.closed
         assert candidate["imu"]["axis_map"] == ["+Y", "-X", "+Z"]
         assert len(candidate["imu"]["axis_map_measurements"]) == 3
         assert candidate["imu"]["level_quat_wxyz"][1] != 0
@@ -856,7 +872,7 @@ def test_wizard_retries_motion_and_duplicates_resumes_and_only_installs_after_ve
             path,
             "wizard",
             factory=lambda _: sensor,
-            input_fn=lambda _: "",
+            input_fn=lambda question: "0" if "Signed degrees" in question else "",
             resume=resume,
         )
 
@@ -866,7 +882,16 @@ def test_wizard_retries_motion_and_duplicates_resumes_and_only_installs_after_ve
     progress = json.loads((tmp_path / ".motors.yml.icm45686-progress.json").read_text())
     assert list(progress["level_references"]) == ["forward"] and "level" not in progress
     assert not run() and path.read_bytes() == original
+    assert not run(resume=True) and path.read_bytes() == original
     assert run(resume=True) and not captures
+    assert checks == [
+        (60, None),
+        (60, None),
+        (10, ("forward", 0)),
+        (60, None),
+        (10, ("forward", 0)),
+        (10, ("left-right", 0)),
+    ]
     saved = tool.load_config(path)
     new = saved["imu"]["calibration"]
     np.testing.assert_allclose(new["accel_bias_m_s2"], bias, atol=1e-8)
@@ -895,7 +920,7 @@ def test_wizard_retries_motion_and_duplicates_resumes_and_only_installs_after_ve
         "gravity_wrong",
         "gravity_missing",
         "residual_bias",
-        "bad_level",
+        "tilt_change",
         "worker_gap",
         "shutdown_error",
     ],
@@ -954,7 +979,7 @@ def test_production_verify_preserves_failure_artifacts_and_closes_worker(
         )
         if fault == "residual_bias":
             gyro[0] = 0.007
-        if fault == "bad_level":
+        if fault == "tilt_change" and bad:
             quat = np.asarray([np.cos(0.04), np.sin(0.04), 0.0, 0.0])
         quat_time = (
             clock.now - 0.06 if fault == "quaternion_stale" and bad else clock.now
@@ -982,6 +1007,74 @@ def test_production_verify_preserves_failure_artifacts_and_closes_worker(
         assert "ICM stream stalled" in report["errors"]
     elif fault is not None:
         assert report["errors"]
+
+
+@pytest.mark.parametrize(
+    "check, passed",
+    [
+        (None, True),
+        (("forward", +5.0), True),
+        (("left-right", -6.0), True),
+        (("forward", -5.0), False),
+        (("left-right", -4.8), False),
+    ],
+)
+def test_verification_compares_only_the_digital_level_axis(
+    tmp_path, monkeypatch, check, passed
+):
+    from wr2.sensing.imu import ImuReading
+
+    # A steady torso inclined 5 degrees front-down and 6 degrees left-down.
+    x, y = np.sin(np.deg2rad([-5, -6]))
+    up = np.array([x, y, np.sqrt(1 - x * x - y * y)])
+    quat = tool.level_correction(up, up)
+    config = {
+        "schema_version": 1,
+        "spi": dict(DEFAULT_SPI),
+        "imu": dict(
+            sensor="icm45686",
+            axis_map=tool.AXIS_MAP,
+            level_quat_wxyz=[1, 0, 0, 0],
+            calibration=dict(
+                gyro_bias_rad_s=[0] * 3, accel_bias_m_s2=[0] * 3, accel_scale=[1] * 3
+            ),
+        ),
+    }
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(tool.time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(
+        tool.time, "sleep", lambda dt: setattr(clock, "now", clock.now + dt)
+    )
+    diag = dict(sample_count=0, max_sample_gap_s=0.005, acceleration_norm_g=1.0)
+
+    def read(*, with_diagnostics=False):
+        diag["sample_count"] += 4
+        reading = ImuReading(quat, np.zeros(3), clock.now, clock.now)
+        return (reading, diag) if with_diagnostics else reading
+
+    worker = SimpleNamespace(
+        start=lambda: None, close=lambda: None, read=read, diagnostics=diag
+    )
+    monkeypatch.setattr(tool, "make_imu_worker", lambda *_: worker)
+    output = tmp_path / "20261222_130000_000000"
+    report = tool.verify(
+        tmp_path / "motors.yml",
+        10 if check else 60,
+        output,
+        candidate=config,
+        level_check=check,
+    )
+    assert report["passed"] is passed
+    name = check[0] if check else "stability"
+    assert tool.verification_status(config, tmp_path / "next") == {name: passed}
+    if check:
+        expected = 5 if name == "forward" else -6
+        assert report["metrics"]["inclination_deg"] == pytest.approx(expected, abs=1e-4)
+        assert report["metrics"]["error_deg"] == pytest.approx(
+            expected - check[1], abs=1e-4
+        )
+    else:
+        assert "error_deg" not in report["metrics"]
 
 
 @pytest.mark.parametrize("interruption", [KeyboardInterrupt, EOFError])

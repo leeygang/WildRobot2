@@ -97,6 +97,13 @@ def test_remote_wizard_uses_pi_config_pins_git_and_reuses_worktree(
         output.mkdir(parents=True)
         (output / "summary.json").write_text(json.dumps({"passed": True}))
         (output / "samples.json").write_text("[]")
+        for index, axis in enumerate(("forward", "left-right"), 1):
+            check = output / f"verify_{index:03d}"
+            check.mkdir()
+            (check / "summary.json").write_text(
+                json.dumps({"check": axis, "passed": True})
+            )
+            (check / "samples.json").write_text("[]")
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(launcher, "Remote", lambda host: Pi())
@@ -110,6 +117,10 @@ def test_remote_wizard_uses_pi_config_pins_git_and_reuses_worktree(
     assert json.loads((result / "manifest.json").read_text())["resume"] is True
     assert json.loads((result / "summary.json").read_text())["passed"]
     assert (result / "samples.json").exists()
+    for index, axis in enumerate(("forward", "left-right"), 1):
+        check = result / f"verify_{index:03d}"
+        assert json.loads((check / "summary.json").read_text())["check"] == axis
+        assert (check / "samples.json").is_file()
     # Quitting the menu without running verification is successful.
     assert launcher.run_wizard("wrdev.local", one_test=True) == 0
     assert launcher.run_wizard("wrdev.local", one_test=True, resume=True) == 0

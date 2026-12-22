@@ -52,8 +52,10 @@ robot axes or dynamic accuracy. No bench calibration is silently installed.
 For an individual measurement, use the [one-test menu](icm45686_calibration.md#repeat-one-calibration-with-the-joints-at-zero).
 Support WR2 securely. For any test, keep motor power off and type **s** at
 the servo prompt to skip zeroing, or turn on motor power and press **Enter**
-to zero the 19 leg, waist and arm servos. Only **3** (front-to-back level)
-and **4** (left-to-right level) hold zero during the measurement.
+to zero the 19 leg, waist and arm servos. Under **3** (front to back)
+or **4** (left to right), choose **1** to calibrate with a signed digital
+level reading or **2** to verify against a fresh reading. Only calibration
+holds zero during the measurement. **6** checks stability without a level.
 The menu always skips `neck_yaw` and
 `head_pitch`. Back at the main menu, press **s** to save and **q** to quit.
 
@@ -71,8 +73,9 @@ Two independent level captures supply the residual tilt after the fixed
 The hardware adapter composes the tilt with the axis map before Fusion.
 The model's nominal IMU site and the policy's torso-frame contract stay fixed.
 
-The full IMU-only wizard verifies the candidate with the production IMU worker for 60 s
-before updating the physical build file. Other steps, including full
+The full IMU-only wizard verifies the candidate with the production IMU worker
+for 60 s of stability and 10 s per axis of accuracy before updating the
+physical build file. Other steps, including full
 [read-only timing checks](../design/runtime.md#read-only-qualification-and-supported-trials)
 with three servo buses and ONNX inference, still precede supported trials.
 

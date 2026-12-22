@@ -121,25 +121,25 @@ def run_wizard(host, *, restart=False, resume=False, dry_run=False, one_test=Fal
     status = subprocess.run(
         ["ssh", *remote.options, "-t", remote.target, command]
     ).returncode
+    if status in (0, 1, 130):
+        runs = remote.python(
+            "from pathlib import Path; import sys; "
+            "print(' '.join(p.parent.name for p in Path(sys.argv[1]).glob('verify_*/summary.json')))",
+            output,
+        )
+        for name in runs.split():
+            if not name.startswith("verify_") or not name[7:].isdigit():
+                raise LoopError("Unexpected verification folder")
+            (local / name).mkdir()
+            for artifact in ("summary.json", "samples.json"):
+                remote.copy(
+                    local / name / artifact,
+                    str(output / name / artifact),
+                    download=True,
+                )
+        if runs:
+            print(f"Verification files saved to {local}")
     if one_test:
-        if status in (0, 1, 130):
-            runs = remote.python(
-                "from pathlib import Path; import sys; "
-                "print(' '.join(p.parent.name for p in Path(sys.argv[1]).glob('verify_*/summary.json')))",
-                output,
-            )
-            for name in runs.split():
-                if not name.startswith("verify_") or not name[7:].isdigit():
-                    raise LoopError("Unexpected verification folder")
-                (local / name).mkdir()
-                for artifact in ("summary.json", "samples.json"):
-                    remote.copy(
-                        local / name / artifact,
-                        str(output / name / artifact),
-                        download=True,
-                    )
-            if runs:
-                print(f"Verification files saved to {local}")
         return status
     if (
         status in (0, 1)

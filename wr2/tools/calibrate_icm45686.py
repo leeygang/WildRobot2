@@ -1,6 +1,6 @@
 """Measure ICM-45686 calibration and verify the production IMU worker on the Pi.
 
-Use ArduPilot's gravity-magnitude approach and a mechanically leveled torso.
+Use ArduPilot's gravity-magnitude approach and a digital level on the torso.
 The one-test menu offers optional servo zeroing before each measurement.
 """
 
@@ -40,6 +40,7 @@ from wr2.tools.icm45686_fit import (
     duplicate_index,
     fit_accelerometer,
     level_correction,
+    level_observation,
     level_reference,
     pose_label,
     pose_suggestions,
@@ -49,14 +50,19 @@ from wr2.tools.setup_imu import infer_axis, MOTIONS
 
 
 POSE_CAPTURE_S = 8
+LEVEL_CAPTURE_S = 10
+STABILITY_GUIDE = (
+    "Rest WR2 near upright on a firm support and let go. A small tilt is fine. No level needed.\n"
+    "Leave it untouched for about 3 seconds of startup and 60 seconds of testing."
+)
 LEVEL_GUIDE = {
     "forward": (
-        "Front-to-back level (pitch). Point the level from WR2's back toward its chest.\n"
-        "Adjust the support forward or backward until the bubble is centered."
+        "Front to back. Point the level from WR2's back toward its chest.\n"
+        "Use + if the FRONT is lower, - if the BACK is lower."
     ),
     "left-right": (
-        "Left-to-right level (roll). Point the level along the line between the shoulders.\n"
-        "Adjust the support sideways until the bubble is centered."
+        "Left to right. Align the level with the line between WR2's shoulders.\n"
+        "Use + if WR2's RIGHT is lower, - if WR2's LEFT is lower."
     ),
 }
 LEVEL_COMMANDS = {f"level-{axis}": axis for axis in LEVEL_GUIDE}
@@ -315,7 +321,7 @@ def plan(path):
             *(
                 dict(
                     command=command,
-                    how=f"Use the fixed shoulder pad. {LEVEL_GUIDE[axis]} Press Enter and hold still for 10s.",
+                    how=f"Use a digital level in absolute degrees on a fixed shoulder pad. {LEVEL_GUIDE[axis]} Enter signed degrees and hold still for 10s.",
                 )
                 for command, axis in LEVEL_COMMANDS.items()
             ),
@@ -325,7 +331,7 @@ def plan(path):
             ),
             dict(
                 command="verify",
-                how="Recheck the level shoulder pad. Press Enter and leave WR2 still for startup and a 60s check.",
+                how="Leave WR2 still on a firm support for startup and a 60s stability check. No level needed. The full wizard also verifies each direction against a fresh digital level reading.",
             ),
         ],
     )
@@ -479,23 +485,48 @@ def restore_level(imu, state):
         imu.update(axis_map=AXIS_MAP.copy(), level_quat_wxyz=state["level"])
 
 
+def digital_level_angle(input_fn, axis, *, checking=False):
+    if checking:
+        print(
+            "Accuracy check only. Reposition the support slightly and take a NEW reading.\n"
+            "Allow about 3 seconds for IMU startup before recording."
+        )
+    print(
+        "Support WR2 near upright. Place the digital level on a fixed shoulder pad, clear of the rim.\n"
+        "Use absolute degrees. Do not press ZERO on WR2. A small tilt is fine.\n"
+        f"{LEVEL_GUIDE[axis]}\n"
+        f"Wait for a steady reading. After Enter, leave WR2 untouched until the {LEVEL_CAPTURE_S}s recording ends."
+    )
+    while True:
+        answer = input_fn(
+            "Signed degrees (e.g. +2.3, -1.5, 0) or q to cancel: "
+        ).strip()
+        if answer.lower() == "q":
+            raise CancelStep
+        try:
+            degrees = float(answer)
+            if -10 <= degrees <= 10:
+                return degrees
+        except ValueError:
+            pass
+        print(
+            "Enter a number between -10 and +10 degrees. Use 0 only for a horizontal reading."
+        )
+
+
 def measure_level(sensor, imu, state, axis, input_fn, *, check_zero=None):
     cal = IcmCalibration.load(imu)
     references = level_references(imu)
     while True:
-        prompt(
-            input_fn,
-            "Keep WR2 upright. Place a small bubble level on the flat pad above either\n"
-            "shoulder servo, clear of the raised rim.\n"
-            f"{LEVEL_GUIDE[axis]}\n"
-            "Only this direction needs to be level. Keep WR2 still for 10 seconds after Enter.",
-            enter=f"measure {axis} level",
-        )
+        degrees = digital_level_angle(input_fn, axis)
         if check_zero is not None:
             check_zero()
         try:
-            mean, _ = stationary(capture(sensor, 10), cal.gyro_bias)
-            references[axis] = level_reference(mean, cal)
+            print(f"Recording {axis} at {degrees:+g}°...", flush=True)
+            mean, _ = stationary(capture(sensor, LEVEL_CAPTURE_S), cal.gyro_bias)
+            references[axis] = dict(
+                up=level_reference(mean, cal), reference_deg=degrees
+            )
             trim = (
                 level_correction(references["forward"], references["left-right"])
                 if references.keys() == LEVEL_GUIDE.keys()
@@ -716,7 +747,7 @@ def calibrate(
                 )
             if wizard or operation == "level":
                 print(
-                    "\n[2/4] Level front to back and left to right in separate recordings."
+                    "\n[2/4] Measure front to back and left to right with a digital level."
                 )
                 if (
                     "level" in state
@@ -764,12 +795,23 @@ def calibrate(
     if wizard:
         prompt(
             input_fn,
-            "\n[4/4] Final stillness check. Stand WR2 upright on a firm support.\n"
-            "Recheck the shoulder pad with the level in both directions. Let go.\n"
-            "After Enter, leave WR2 untouched for about 3 seconds of startup and 60 seconds of testing.",
-            enter="start final check",
+            "\n[4/4] Check stability, then verify each direction with a fresh level reading.\n"
+            + STABILITY_GUIDE,
+            enter="start the 60-second check",
         )
         report = verify(path, 60.0, output, candidate=config)
+        for index, axis in enumerate(LEVEL_GUIDE, 1):
+            if not report["passed"]:
+                break
+            degrees = digital_level_angle(input_fn, axis, checking=True)
+            folder = Path(output) / f"verify_{index:03d}" if output else None
+            report = verify(
+                path,
+                LEVEL_CAPTURE_S,
+                folder,
+                candidate=config,
+                level_check=(axis, degrees),
+            )
         if not report["passed"]:
             print(
                 "Calibration was not installed. Your measurements are saved. Retry with --resume."
@@ -791,8 +833,8 @@ def calibrate(
     return True
 
 
-def last_stationary_check_passed(config, output):
-    """Match the latest 60s report to the current IMU and SPI settings."""
+def verification_status(config, output):
+    """Find the latest result of each check for the current IMU and SPI settings."""
     if output is None:
         reports = Path("results/imu").glob("icm45686_runtime_*/summary.json")
     else:
@@ -802,19 +844,43 @@ def last_stationary_check_passed(config, output):
             *root.glob("[0-9]*_*/summary.json"),
             *root.glob("[0-9]*_*/verify_*/summary.json"),
         ]
+    # The direction check records evidence without changing the IMU transform.
+    imu = config["imu"].copy()
+    imu.pop("axis_map_measurements", None)
+    results = {}
     for path in sorted(reports, reverse=True):
         try:
             report = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
-        if (
-            isinstance(report, dict)
-            and report.get("duration_s") == 60
-            and report.get("imu") == config["imu"]
-            and report.get("spi") == config["spi"]
-        ):
-            return report.get("passed") is True
-    return False
+        if not isinstance(report, dict) or report.get("spi") != config["spi"]:
+            continue
+        check = report.get("check", "stability")
+        if check not in ("stability", *LEVEL_GUIDE) or check in results:
+            continue
+        duration = 60 if check == "stability" else LEVEL_CAPTURE_S
+        if not isinstance(report.get("imu"), dict):
+            continue
+        report["imu"].pop("axis_map_measurements", None)
+        if report.get("duration_s") == duration and report["imu"] == imu:
+            results[check] = report.get("passed") is True
+    return results
+
+
+def level_action(input_fn, title, reference, verified):
+    print(f"\n{title}")
+    if reference is not None:
+        _, degrees = level_observation(reference)
+        print(f"Last calibration reference {degrees:+g}°.")
+    print(
+        f"  1  Calibrate with digital level  [{'measured' if reference is not None else 'unmeasured'}]\n"
+        f"  2  Verify with a fresh reading   [{'measured' if verified else 'unmeasured'}]\n"
+        "  q  Return to main menu"
+    )
+    while True:
+        answer = input_fn("Select 1, 2 or q: ").strip().lower()
+        if answer in ("1", "2", "q"):
+            return answer
 
 
 def calibration_menu(
@@ -826,10 +892,10 @@ def calibration_menu(
     choices = {
         "1": ("gyro", "Measure gyro bias"),
         "2": ("accel", "Calibrate the accelerometer with multiple tilts"),
-        "3": ("forward", "Level front to back (pitch)"),
-        "4": ("left-right", "Level left to right (roll)"),
+        "3": ("forward", "Front to back (pitch) — calibrate or verify"),
+        "4": ("left-right", "Left to right (roll) — calibrate or verify"),
         "5": ("axes", "Check turn, pitch and roll directions"),
-        "6": ("verify", "Verify stationary orientation for 60 seconds"),
+        "6": ("stability", "Stationary stability for 60 seconds"),
     }
     imu = config["imu"]
     if "gyro" in state:
@@ -849,7 +915,7 @@ def calibration_menu(
 
     dirty = False
     attempts = 0
-    verified = last_stationary_check_passed(config, output)
+    verified = verification_status(config, output)
     while True:
         imu = config["imu"]
         values = imu["calibration"]
@@ -862,7 +928,7 @@ def calibration_menu(
             "forward": "forward" in references,
             "left-right": "left-right" in references,
             "axes": all(directions.get(name) is not None for name, _ in MOTIONS),
-            "verify": verified,
+            "stability": verified.get("stability", False),
         }
         print("\nICM-45686  |  Choose one test")
         for key, (step, title) in choices.items():
@@ -910,18 +976,26 @@ def calibration_menu(
             continue
 
         # Roll back only this step on cancel, a bad capture, or a servo fault.
-        step, _ = choices[key]
+        step, title = choices[key]
         leveling = step in LEVEL_GUIDE
+        checking = step == "stability"
+        if leveling:
+            action = level_action(
+                input_fn, title, references.get(step), verified.get(step)
+            )
+            if action == "q":
+                continue
+            checking = action == "2"
         candidate, pending = deepcopy(config), deepcopy(state)
         imu = candidate["imu"]
         cal = IcmCalibration.load(imu)
         if step != "gyro" and imu["calibration"].get("gyro_bias_rad_s") is None:
             print("Measure gyro bias with option 1 first.")
             continue
-        if (leveling or step in ("axes", "verify")) and not cal.calibrated:
+        if (leveling or checking or step == "axes") and not cal.calibrated:
             print("Complete the accelerometer fit with option 2 first.")
             continue
-        if step in ("axes", "verify") and imu.get("level_quat_wxyz") is None:
+        if (checking or step == "axes") and imu.get("level_quat_wxyz") is None:
             print(
                 "Complete both level directions first. Select the missing option shown above (3 or 4)."
             )
@@ -949,7 +1023,7 @@ def calibration_menu(
             else:
                 hold = hold_zero(zero_targets(config), sleep=sleep)
             with hold as check_zero:
-                if leveling:
+                if leveling and not checking:
                     if check_zero is not None:
                         print(
                             "Holding zero for up to 90 seconds. Support the torso throughout and after capture.",
@@ -964,20 +1038,29 @@ def calibration_menu(
                     finally:
                         sensor.close()
 
-            if step == "verify":
-                prompt(
-                    input_fn,
-                    "Confirm motor power is off. Support WR2 upright, recheck the shoulder level and let go.",
-                    enter="start the 60-second check",
-                )
+            if checking:
+                print("Confirm motor power is off and support WR2 securely.")
+                if leveling:
+                    degrees = digital_level_angle(input_fn, step, checking=True)
+                else:
+                    prompt(input_fn, STABILITY_GUIDE, enter="start the 60-second check")
                 attempts += 1
                 folder = Path(output) / f"verify_{attempts:03d}" if output else None
-                verified = False
-                report = verify(path, 60.0, folder, candidate=candidate)
-                verified = report["passed"]
+                verified[step] = False
+                if leveling:
+                    report = verify(
+                        path,
+                        LEVEL_CAPTURE_S,
+                        folder,
+                        candidate=candidate,
+                        level_check=(step, degrees),
+                    )
+                else:
+                    report = verify(path, 60.0, folder, candidate=candidate)
+                verified[step] = report["passed"]
                 print(
                     "Verification passed."
-                    if verified
+                    if verified[step]
                     else "Verification failed. Check the messages above."
                 )
                 continue
@@ -1027,8 +1110,9 @@ def calibration_menu(
         except (ValueError, RuntimeError, OSError) as exc:
             print(f"Test stopped. {exc}")
             continue
+        if step != "axes" or imu["axis_map"] != config["imu"].get("axis_map"):
+            verified.clear()
         config, state, dirty = candidate, pending, True
-        verified = False
         if leveling and imu.get("level_quat_wxyz") is not None:
             print(
                 "New level staged. Previous direction checks cleared. Select 5 to repeat them."
@@ -1036,7 +1120,7 @@ def calibration_menu(
         print("Measurement complete. Press s to save or choose another test.")
 
 
-def verify(path, duration=60.0, output=None, *, candidate=None):
+def verify(path, duration=60.0, output=None, *, candidate=None, level_check=None):
     """Stationary 50Hz consumer check of the production 200Hz worker, no motors."""
     config = load_config(path) if candidate is None else candidate
     validate_imu_config(config)
@@ -1201,13 +1285,31 @@ def verify(path, duration=60.0, output=None, *, candidate=None):
             errors.append("Too few 50Hz observations")
         if np.max(euler[:, :2].std(axis=0)) > np.deg2rad(0.5):
             errors.append("Roll/pitch standard deviation exceeds 0.5 degrees")
-        if (
-            config["imu"].get("level_quat_wxyz") is not None
-            and np.linalg.norm(measured["mean_roll_pitch_deg"]) > 1
-        ):
-            errors.append(
-                "Upright tilt exceeds 1 degree. Recheck the mechanical reference"
+        if level_check is not None:
+            axis, reference = level_check
+            roll, pitch = euler[:, 0], euler[:, 1]
+            # A one-axis level measures the slope along its base. With pitch
+            # present, the sideways reading differs from Euler roll.
+            projection = (
+                np.sin(pitch) if axis == "forward" else np.sin(roll) * np.cos(pitch)
             )
+            inclination = float(
+                np.rad2deg(np.arcsin(np.clip(projection, -1, 1))).mean()
+            )
+            error_deg = inclination - reference
+            measured.update(
+                reference_deg=reference,
+                inclination_deg=inclination,
+                error_deg=error_deg,
+            )
+            if np.mean(np.cos(roll) * np.cos(pitch)) < np.cos(np.deg2rad(10)):
+                errors.append(
+                    "Keep WR2 within 10 degrees of upright during the accuracy check"
+                )
+            if abs(error_deg) > 1:
+                errors.append(
+                    f"{axis} error exceeds 1 degree. Recheck placement and the sign."
+                )
         if euler[:, 2].std() > 0.03 or abs(measured["yaw_drift_rad"]) > 0.05:
             errors.append(
                 "Yaw standard deviation exceeds 0.03rad or yaw drift exceeds 0.05rad"
@@ -1220,6 +1322,7 @@ def verify(path, duration=60.0, output=None, *, candidate=None):
         errors.append("Gyro, accelerometer and mounted robot axes must all be measured")
     result = dict(
         passed=not errors,
+        check=level_check[0] if level_check else "stability",
         duration_s=duration,
         errors=errors,
         metrics=measured,
@@ -1235,6 +1338,11 @@ def verify(path, duration=60.0, output=None, *, candidate=None):
         print(json.dumps(result, indent=2))
     else:
         print("DONE. You can move WR2 again.")
+        if measured and level_check is not None:
+            print(
+                f"{level_check[0]} | Digital level {measured['reference_deg']:+.2f}° | "
+                f"IMU {measured['inclination_deg']:+.2f}° | Error {measured['error_deg']:+.2f}° (limit ±1°)"
+            )
         if measured and rate is not None:
             roll, pitch = measured["mean_roll_pitch_deg"]
             print(
