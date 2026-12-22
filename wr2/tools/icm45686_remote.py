@@ -59,7 +59,10 @@ def run_wizard(host, *, restart=False, resume=False, dry_run=False):
     if dry_run:
         print(json.dumps(manifest, indent=2))
         return 0
-    print(f"Checking {remote.target} before deploying {sha[:12]}...", flush=True)
+    print(
+        f"Connecting to {remote.target}. Keep motor power off and the Pi powered.",
+        flush=True,
+    )
     facts = remote.preflight()
     if not all(facts.get(k) for k in ("git", "repository", "uv", "spi", "access")):
         raise LoopError("Pi Git, runtime or SPI prerequisites missing")
@@ -67,11 +70,27 @@ def run_wizard(host, *, restart=False, resume=False, dry_run=False):
     local.mkdir(parents=True)
     write_json(local / "manifest.json", manifest)
     worktree = ROOT / ".worktrees" / "icm45686-calibration" / sha
+    print(
+        "Preparing the wizard on the Pi. Keep WR2 supported while you wait.", flush=True
+    )
     if not worktree.exists():
         git(ROOT, "worktree", "add", "-b", branch, str(worktree), sha)
     publish_revision(worktree, sha, branch, local / "git_push.log")
     if remote.prepare(str(source), branch, manifest) != sha:
         raise LoopError("Pi calibration revision differs from the Mac")
+    pictures = (
+        "wr2_basic_poses.png",
+        "wr2_diagonal_poses.png",
+        "wr2_torso_level_reference.png",
+    )
+    print(
+        "To see the pictures, run this in a second Terminal window on your Mac\n"
+        + shlex.join(
+            ["open", *(str(ROOT / "docs/hardware" / name) for name in pictures)]
+        )
+        + "\nMatch the letter A–H in each diagonal prompt to its picture.",
+        flush=True,
+    )
     args = [
         ".venv/bin/python",
         "-m",
@@ -104,4 +123,25 @@ def run_wizard(host, *, restart=False, resume=False, dry_run=False):
         print(f"Verification files saved to {local}")
     elif status == 0:
         raise LoopError("Pi exited successfully without a verification report")
+    if status in (130, 255) or (status == 1 and (local / "summary.json").is_file()):
+        print(
+            "To continue from saved poses on this Pi, run on the Mac\n"
+            + shlex.join(
+                [
+                    "uv",
+                    "run",
+                    "--directory",
+                    str(ROOT),
+                    "--extra",
+                    "dev",
+                    "python",
+                    "-m",
+                    "wr2.tools.calibrate_icm45686",
+                    "wizard",
+                    "--host",
+                    host,
+                    "--resume",
+                ]
+            )
+        )
     return status

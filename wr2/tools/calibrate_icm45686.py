@@ -30,11 +30,11 @@ from wr2.tools.icm45686_fit import (
     FIT_POSES,
     PoseError,
     coverage_hint,
-    diagonal_hint,
     duplicate_index,
     fit_accelerometer,
     level_correction,
     pose_label,
+    pose_suggestions,
 )
 from wr2.tools.servo_setup import DEFAULT_CONFIG, save_config
 from wr2.tools.setup_imu import infer_axis, MOTIONS
@@ -218,38 +218,43 @@ def plan(path):
         procedure=[
             dict(
                 command="gyro",
-                how="Reuse saved gyro bias or measure it while stationary for 10s after 10s warm-up.",
+                how="Use the saved gyro bias. If missing, rest the torso on a firm support for 20 seconds.",
             ),
             dict(
                 command="accel",
-                how=f"Hold each tilt for {POSE_CAPTURE_S}s. The steadiest 2–3s count. Use at least 9 fit and 3 check poses.",
+                how=f"Position WR2 first, press Enter, then hold for {POSE_CAPTURE_S}s. Use n for another idea. Collect at least 9 tilts and 3 new checks.",
             ),
             dict(
                 command="level",
-                how="Level a flat shoulder surface in both directions. Hold still for 10s.",
+                how="Stand upright. Level a fixed shoulder pad front to back and side to side. Press Enter and hold still for 10s.",
             ),
             dict(
                 command="axes",
-                how="Confirm left yaw, nose down and right roll. Only direction and sufficient motion matter.",
+                how="Begin upright each time. Press Enter and wait for START. Turn left, tip forward or lean right as prompted. Hold until STOP.",
             ),
             dict(
                 command="verify",
-                how="Return to level. Test the 200Hz worker with a 50Hz consumer for 60s.",
+                how="Recheck the level shoulder pad. Press Enter and leave WR2 still for startup and a 60s check.",
             ),
         ],
     )
 
 
-def prompt(input_fn, message):
-    response = input_fn(message + " [Enter to continue, q to quit] ").strip().lower()
-    if response == "q":
-        raise KeyboardInterrupt
-    return response
+def prompt(input_fn, message, *, enter="continue", option=""):
+    keys = f"Enter = {enter}" + (f" | {option}" if option else "") + " | q = pause"
+    while True:
+        response = input_fn(f"{message}\n[{keys}] ").strip().lower()
+        if response == "q":
+            raise KeyboardInterrupt
+        if not response or (option and response == option[0].lower()):
+            return response
+        print("Use one of the keys shown below.")
 
 
 def measure_gyro(sensor, sleep):
-    print("Hold STILL for 10s warm-up and 10s capture.", flush=True)
+    print("Keep WR2 still. Warming up for 10 seconds...", flush=True)
     sleep(10)
+    print("Measuring gyro bias. Leave WR2 still for 10 more seconds.", flush=True)
     rows = capture(sensor, 10)
     _, bias = stationary(rows)
     return dict(
@@ -289,51 +294,65 @@ def collect_poses(sensor, bias, state, checkpoint, input_fn):
                     )
                 checks.clear()
                 checkpoint()
-        hint = coverage_hint(fit)
-        group = fit if hint else checks
-        label = "fit" if hint else "check"
-        if not hint:
-            hint = diagonal_hint(fit + checks)
+        group = fit if coverage_hint(fit) else checks
         saved = fit + checks
-        step = f"Next fit pose {len(fit) + 1}"
+        suggestions = pose_suggestions(saved)
+        choice = 0
+        number = len(saved) + 1
+        step = f"Next fit pose {number}"
         if group is checks:
-            step = f"Pose {len(saved) + 1} (check {len(checks) + 1} of {CHECK_POSES})"
-        target = (
-            f"\n{step}. {hint}\n"
-            f"Brace your arms or prop the torso. After Enter, hold this tilt for {POSE_CAPTURE_S} seconds."
-        )
+            step = f"Pose {number} (check {len(checks) + 1} of {CHECK_POSES})"
+            if not checks:
+                print(
+                    "\nThe first poses are saved. Use three NEW tilts to check the calibration."
+                )
         while True:
-            if prompt(input_fn, target):
-                print("Press Enter with no text to capture, or q to pause.")
+            target = (
+                f"\n{step}. {suggestions[choice]}\n"
+                f"Get into position FIRST. Then press Enter and hold for {POSE_CAPTURE_S} seconds."
+            )
+            if (
+                prompt(
+                    input_fn,
+                    target,
+                    enter="record",
+                    option="n = another pose" if len(suggestions) > 1 else "",
+                )
+                == "n"
+            ):
+                choice = (choice + 1) % len(suggestions)
                 continue
             try:
                 print(
-                    f"Recording for {POSE_CAPTURE_S}s. Small tremors are OK. Keep this pose until DONE.",
+                    f"Recording for {POSE_CAPTURE_S}s. Hold this tilt until DONE. Small tremors are OK.",
                     flush=True,
                 )
                 rows = capture(sensor, POSE_CAPTURE_S)
                 print("DONE. You can relax.", flush=True)
                 mean, match, detail = select_pose_window(rows, bias, saved)
-                print(f"Selected {detail}.")
                 if match is not None:
-                    kind = "fit" if match < len(fit) else "check"
-                    number = match + 1 if kind == "fit" else match - len(fit) + 1
                     print(
-                        f"This tilt matches saved {kind} pose {number} ({pose_label(saved[match])}). "
-                        "Tip or roll the torso farther before retrying.",
+                        f"Steady, but too close to pose {match + 1} ({pose_label(saved[match])}).\n"
+                        f"Pose {number} is still open. Return to the starting position shown below."
+                        + (
+                            " Or type n for a different suggestion."
+                            if len(suggestions) > 1
+                            else ""
+                        ),
                         flush=True,
                     )
                     continue
+                print(f"Selected {detail}.")
                 break
             except ValueError as error:
                 print(
-                    f"Pose not saved. {error}. Rest your elbows or support more of the torso and retry.",
+                    f"Pose not saved. {error}.\nRest your elbows or support the torso. Retry when it has settled.",
                     flush=True,
                 )
         group.append(mean.tolist())
         checkpoint()
         print(
-            f"Accepted {label} pose {len(group)} ({pose_label(mean)}). {len(fit)} fit, {len(checks)} check.",
+            f"Accepted pose {number} ({pose_label(mean)}). Saved {len(fit)} fit and {len(checks)} check poses.",
             flush=True,
         )
 
@@ -342,7 +361,10 @@ def measure_level(sensor, cal, input_fn):
     while True:
         prompt(
             input_fn,
-            "Level the fixed shoulder surface front-to-back and side-to-side. Hold still for 10s.",
+            "Stand WR2 upright on a firm support. Place a small level on the flat pad\n"
+            "above either shoulder servo, clear of the raised rim. Center the bubble\n"
+            "front to back and side to side. Leave WR2 still for 10 seconds after Enter.",
+            enter="measure level",
         )
         try:
             mean, _ = stationary(capture(sensor, 10), cal.gyro_bias)
@@ -352,33 +374,49 @@ def measure_level(sensor, cal, input_fn):
             )
             return trim
         except ValueError as error:
-            print(f"Repeat leveling. {error}", flush=True)
+            print(
+                f"Level not saved. {error}. Recheck both directions and try again.",
+                flush=True,
+            )
 
 
 def check_directions(sensor, config, input_fn, measured, checkpoint):
     """Confirm the known board mounting using the signed torso rotation axes."""
     mount = hardware_imu_mount(config, [1, 0, 0, 0])
     cal = IcmCalibration.load(config["imu"])
-    for name, instruction in MOTIONS:
+    actions = {
+        "body_z": "Turn the chest LEFT like turning to face someone. Keep both shoulders level.",
+        "body_y": "Tip the chest FORWARD toward the floor. Keep both shoulders at the same height.",
+        "body_x": "Lean RIGHT. Lower WR2's right shoulder while keeping the chest facing forward.",
+    }
+    for step, (name, _) in enumerate(MOTIONS, 1):
+        instruction = actions[name]
         index = "xyz".index(name[-1])
         while name not in measured:
             prompt(
                 input_fn,
-                f"Next motion. {instruction}. Return upright first. After Enter, stay still for 1s and wait for START to move.",
+                f"\nMotion {step} of {len(MOTIONS)}. {instruction}\n"
+                "Begin UPRIGHT. Press Enter while still. Wait for START before moving.",
+                enter="begin countdown",
             )
             try:
+                print("Stay still for 1 second...", flush=True)
                 _, bias = stationary(capture(sensor, 1), cal.gyro_bias)
-                print(f"START. {instruction}, then hold until STOP (3s).", flush=True)
+                print(
+                    f"START. {instruction}\nMove once, then hold until STOP (3 seconds).",
+                    flush=True,
+                )
                 rows = capture(sensor, 3)
-                print("STOP.", flush=True)
+                print("STOP. Return upright now.", flush=True)
                 label, axis, _ = infer_axis(rows[:, 0], rows[:, 4:7], bias)
                 torso = rotate_vector_wxyz(mount, axis)
                 if label != AXIS_MAP[index] or torso[index] < 0.85:
                     raise ValueError(
-                        f"Observed {label}, expected {AXIS_MAP[index]}. Check the direction and mounting."
+                        f"Motion went the wrong way or around the wrong axis. "
+                        f"Use WR2's own left and right. Sensor showed {label}, expected {AXIS_MAP[index]}."
                     )
                 measured[name] = axis.tolist()
-                print(f"Passed {name} with sensor {label}.")
+                print(f"Motion {step} accepted.")
             except ValueError as error:
                 print(f"Repeat this direction. {error}")
         checkpoint()
@@ -450,7 +488,8 @@ def calibrate(
             )
         state = saved
         print(
-            f"Resuming {len(state['fit'])} fit and {len(state['checks'])} check poses. "
+            f"Resuming with {len(state['fit']) + len(state['checks'])} saved poses "
+            f"({len(state['fit'])} fit, {len(state['checks'])} check).\n"
             f"Leveling {'saved' if 'level' in state else 'pending'}. "
             f"{len(state['directions'])} of {len(MOTIONS)} directions verified.",
             flush=True,
@@ -467,18 +506,23 @@ def calibrate(
             checkpoint()
         if wizard:
             print(
-                "Connected to ICM-45686. Keep motor power off and support the torso. Ctrl-C pauses the wizard.",
+                "Connected to ICM-45686. Keep motor power off. Move the whole torso by hand.\n"
+                "Left and right always mean WR2's own sides. Press Ctrl-C to pause.",
                 flush=True,
             )
             if "gyro" in state:
                 values.update(state["gyro"])
             if values.get("gyro_bias_rad_s") is None:
-                prompt(input_fn, "No saved gyro bias. Keep the torso still for 20s.")
+                prompt(
+                    input_fn,
+                    "First, rest WR2 on a firm surface and let go. Leave it still for 20 seconds.",
+                    enter="measure gyro bias",
+                )
                 state["gyro"] = measure_gyro(sensor, sleep)
                 values.update(state["gyro"])
                 checkpoint()
             else:
-                print("Reusing gyro bias (rad/s)", values["gyro_bias_rad_s"])
+                print("Using the saved gyro bias. No gyro measurement needed.")
         elif operation == "gyro":
             values.update(measure_gyro(sensor, sleep))
 
@@ -487,9 +531,10 @@ def calibrate(
                 raise ValueError("Measure gyro bias first or use wizard")
             if len(state["checks"]) < CHECK_POSES:
                 print(
-                    f"[1/4] Accelerometer. Collect at least {FIT_POSES} fit and {CHECK_POSES} check poses.\n"
-                    "Read each instruction, position the torso, then press Enter. "
-                    "You can use any new tilt. Turning in place gives the same tilt.",
+                    f"\n[1/4] Hold still in different positions. We need at least {FIT_POSES} tilts and {CHECK_POSES} new checks.\n"
+                    "You can use any new tilt. Change which side faces the ceiling.\n"
+                    "LEAN (A–D) ends with the head above the waist. ROLL (E–H) starts flat.\n"
+                    "No precise angle needed. Type n and press Enter for another suggestion when available.",
                     flush=True,
                 )
             fitted = collect_poses(
@@ -510,11 +555,14 @@ def calibrate(
                 )
             imu["axis_map"] = AXIS_MAP.copy()
             if wizard or operation == "level":
-                print("[2/4] Mechanical upright reference.")
+                print("\n[2/4] Set the upright reference with a level.")
                 if (
                     "level" in state
                     and prompt(
-                        input_fn, "Resume with saved leveling or type L to level again."
+                        input_fn,
+                        "The upright reference is saved. Repeating it also repeats the three motions.",
+                        enter="keep saved level",
+                        option="L = level again",
                     )
                     == "l"
                 ):
@@ -528,7 +576,8 @@ def calibrate(
                 imu.pop("axis_map_measurements", None)
             if wizard or operation == "axes":
                 print(
-                    "[3/4] Confirm rotation directions. Aim for about 30–45 degrees. No precise angle required."
+                    "\n[3/4] Check the three directions. Move only AFTER you see START.\n"
+                    "For each turn or tilt, aim for roughly 30–45 degrees. Hold it until STOP."
                 )
                 check_directions(
                     sensor, config, input_fn, state["directions"], checkpoint
@@ -541,12 +590,15 @@ def calibrate(
     if wizard:
         prompt(
             input_fn,
-            "[4/4] Return to the mechanically level pose. Keep still for initialization and 60s verification.",
+            "\n[4/4] Final stillness check. Stand WR2 upright on a firm support.\n"
+            "Recheck the shoulder pad with the level in both directions. Let go.\n"
+            "After Enter, leave WR2 untouched for about 3 seconds of startup and 60 seconds of testing.",
+            enter="start final check",
         )
         report = verify(path, 60.0, output, candidate=config)
         if not report["passed"]:
             print(
-                "Verification failed. Progress retained. Run wizard again with --resume to retry."
+                "Calibration was not installed. Your measurements are saved. Retry with --resume."
             )
             return False
     if path.read_bytes() != original:
@@ -591,7 +643,7 @@ def verify(path, duration=60.0, output=None, *, candidate=None):
     buffer = np.zeros((int(np.ceil(duration * 50)) + 2, 12 + len(diagnostics)))
     count, errors, rate = 0, [], None
     print(
-        "Hold the mounted robot STILL. Waiting for Fusion's 3-second initialization...",
+        "Keep WR2 still while the IMU starts (about 3 seconds)...",
         flush=True,
     )
     try:
@@ -601,6 +653,10 @@ def verify(path, duration=60.0, output=None, *, candidate=None):
             if time.monotonic() > deadline:
                 raise RuntimeError("No initialized orientation within 5 seconds")
             time.sleep(0.01)
+        print(
+            f"Testing for {duration:g} seconds. Leave the torso still until DONE.",
+            flush=True,
+        )
         begin = time.monotonic()
         initial_count = worker.diagnostics["sample_count"]
         last = None
@@ -751,7 +807,19 @@ def verify(path, duration=60.0, output=None, *, candidate=None):
     # Both artifacts are serialized only after the worker releases the sensor.
     (output / "samples.json").write_text(json.dumps(rows))
     (output / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
-    print(json.dumps(result, indent=2))
+    if candidate is None:
+        print(json.dumps(result, indent=2))
+    else:
+        print("DONE. You can move WR2 again.")
+        if measured and rate is not None:
+            roll, pitch = measured["mean_roll_pitch_deg"]
+            print(
+                f"IMU {rate:.1f} Hz. Average roll {roll:.2f}°, pitch {pitch:.2f}°. "
+                f"Yaw changed by {np.rad2deg(measured['yaw_drift_rad']):.2f}°."
+            )
+        for error in errors:
+            print(f"Check failed. {error}")
+        print(f"Detailed results saved to {output}")
     return result
 
 
