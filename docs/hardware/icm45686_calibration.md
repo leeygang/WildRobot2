@@ -17,6 +17,13 @@ The menu reads the **Pi’s installed** `motors.yml`. It can also use the
 accelerometer fit from a paused wizard after the three check poses pass.
 You do not need to repeat those poses to set a new level.
 
+Each numbered action shows **[measured]** or **[unmeasured]** for the
+current calibration, including unsaved measurements. Option **5** needs
+all three motion checks. Option **6** shows **[measured]** after a passing
+60-second check. On reopening, the menu uses the latest matching 60-second
+report in the standard results folder for the same IMU and SPI settings.
+Changing a measurement clears the verification label until you verify again.
+
 **All six tests can run with motor power off.** At the servo prompt, type
 **s** and press Enter to skip zeroing for this test. The wizard bypasses
 servo configuration checks and leaves the servo buses untouched. Press
