@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from wr2.sensing.icm45686 import GRAVITY
+from wr2.sensing.imu import quaternion_conjugate_wxyz, rotate_vector_wxyz
 from wr2.tools import calibrate_icm45686 as tool
 from wr2.tools import servo_setup, servo_zero
 
@@ -108,6 +109,113 @@ def level_rows():
     )
 
 
+@pytest.mark.parametrize("first, second", [("3", "4"), ("4", "3")])
+def test_independent_levels_save_and_resume_in_either_order(
+    rig, monkeypatch, first, second, capsys
+):
+    path, _, buses = rig
+    # Only one bubble is centered each time. The other tilt changes between captures.
+    trim = np.array([np.sqrt(1 - 0.03**2 - 0.04**2), 0.03, -0.04, 0])
+    z = np.sqrt(GRAVITY**2 - 0.8**2)
+    poses = {"3": [0, -0.8, z], "4": [-0.8, 0, z]}
+    order = iter([first, second])
+
+    def capture(sensor, seconds):
+        assert seconds == 10 and sum(len(b.enabled) for b in buses.values()) == 19
+        x, y, z = rotate_vector_wxyz(
+            quaternion_conjugate_wxyz(trim), poses[next(order)]
+        )
+        rows = level_rows()
+        rows[:, 1:4] = [-y, x, z]
+        return rows
+
+    monkeypatch.setattr(tool, "capture", capture)
+    run_menu(path, [first, "", "", "s", "q"])
+    partial = tool.load_config(path)["imu"]
+    assert partial.get("level_quat_wxyz") is None and partial["axis_map"] is None
+    before = [len(b.commands) for b in buses.values()]
+    run_menu(path, ["5", "6", "q"])
+    assert "Complete both level" in capsys.readouterr().out
+    assert before == [len(b.commands) for b in buses.values()]
+    run_menu(path, [second, "", "", "s", "q"])
+    saved = tool.load_config(path)["imu"]
+    np.testing.assert_allclose(saved["level_quat_wxyz"], trim, atol=1e-6)
+    assert saved["axis_map"] == tool.AXIS_MAP
+    assert all(not b.enabled for b in buses.values())
+
+
+def test_level_skip_never_needs_servo_setup_or_touches_a_bus(rig, monkeypatch):
+    path, config, buses = rig
+    config.pop("motors")
+    config.pop("boards")
+    path.write_text(yaml.safe_dump(config))
+    before = path.read_bytes()
+    captures = []
+
+    def capture(sensor, seconds):
+        assert path.read_bytes() == before
+        captures.append(seconds)
+        return level_rows()
+
+    monkeypatch.setattr(tool, "capture", capture)
+    monkeypatch.setattr(
+        servo_zero, "zero_targets", lambda *_: pytest.fail("Checked servos")
+    )
+    monkeypatch.setattr(
+        servo_setup, "open_bus", lambda *_: pytest.fail("Opened servo bus")
+    )
+    run_menu(path, ["3", "s", "q", "3", "s", "", "4", "s", "", "s", "q"])
+    assert captures == [10, 10]
+    assert tool.load_config(path)["imu"]["level_quat_wxyz"][2] < 0
+    assert all(not b.commands for b in buses.values())
+
+
+def test_skip_applies_to_one_level_capture_only(rig, monkeypatch):
+    path, _, buses = rig
+    loaded = []
+
+    def capture(sensor, seconds):
+        loaded.append(sum(len(b.enabled) for b in buses.values()))
+        return level_rows()
+
+    monkeypatch.setattr(tool, "capture", capture)
+    run_menu(path, ["3", "s", "", "4", "", "", "q"])
+    assert loaded == [0, 19]
+    assert all(not b.enabled for b in buses.values())
+
+
+def test_standalone_level_commands_preserve_the_other_reading(rig, monkeypatch):
+    path, _, _ = rig
+    sensor = SimpleNamespace(open=lambda: None, close=lambda: None)
+    readings = iter([0.4, -0.4, 0.0, -0.4, 0.0])
+
+    def capture(sensor, seconds):
+        rows = level_rows()
+        rows[:, 1] = next(readings)
+        return rows
+
+    def measure(operation):
+        tool.calibrate(path, operation, factory=lambda _: sensor, input_fn=lambda _: "")
+        return tool.load_config(path)["imu"]
+
+    monkeypatch.setattr(tool, "capture", capture)
+    first = measure("level-left-right")
+    with pytest.raises(ValueError, match="Complete both level"):
+        tool.verify(path)
+    second = measure("level-forward")
+    assert (
+        second["level_references"]["left-right"]
+        == first["level_references"]["left-right"]
+    )
+    assert second["level_quat_wxyz"][1] < 0
+    third = measure("level-left-right")
+    assert third["level_references"]["forward"] == second["level_references"]["forward"]
+    assert abs(third["level_quat_wxyz"][1]) < 1e-6
+    np.testing.assert_allclose(
+        measure("level")["level_quat_wxyz"], third["level_quat_wxyz"], atol=1e-7
+    )
+
+
 def test_menu_uses_staged_level_and_quit_preserves_last_save(
     rig, monkeypatch, tmp_path
 ):
@@ -123,7 +231,7 @@ def test_menu_uses_staged_level_and_quit_preserves_last_save(
         return {"passed": True}
 
     monkeypatch.setattr(tool, "verify", verify)
-    offsets = iter([0.4, -0.4])
+    offsets = iter([0.4, 0.0, -0.4])
 
     def capture(sensor, seconds):
         rows = level_rows()
@@ -132,15 +240,17 @@ def test_menu_uses_staged_level_and_quit_preserves_last_save(
 
     monkeypatch.setattr(tool, "capture", capture)
     run_menu(
-        path, ["3", "", "", "5", "", "", "5", "", "", "s", "3", "", "", "q"], tmp_path
+        path,
+        ["3", "", "", "4", "", "", "6", "", "", "6", "", "", "s", "3", "", "", "q"],
+        tmp_path,
     )
     assert calls == ["verify_001", "verify_002"]
     assert tool.load_config(path)["imu"]["level_quat_wxyz"][2] < 0
     assert all(not b.enabled for b in buses.values())
     for b in buses.values():
         for sid in b.pos:
-            assert b.commands.count(("load", sid, True)) == 4
-            assert b.commands.count(("load", sid, False)) == 4
+            assert b.commands.count(("load", sid, True)) == 5
+            assert b.commands.count(("load", sid, False)) == 5
 
 
 def test_failed_level_after_drift_is_not_staged(rig, monkeypatch, capsys):
@@ -160,6 +270,8 @@ def test_failed_level_after_drift_is_not_staged(rig, monkeypatch, capsys):
 @pytest.mark.parametrize("unused", ["unset", "calibrated", "absent"])
 def test_relevel_only_addresses_19_joints_and_saves_only_on_s(rig, monkeypatch, unused):
     path, config, buses = rig
+    # A previous combined level supplies the left-right reference.
+    config["imu"].update(axis_map=tool.AXIS_MAP, level_quat_wxyz=[1, 0, 0, 0])
     upper = config["boards"]["upper_body"]
     for name in ("neck_yaw", "head_pitch"):
         if unused == "absent":
@@ -269,7 +381,7 @@ def test_menu_reuses_wizard_poses_and_preserves_them_across_save(rig, monkeypatc
         config_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
         fit=poses[:9].tolist(),
         checks=poses[9:].tolist(),
-        level=[1, 0, 0, 0],
+        level=[np.sqrt(1 - 0.025**2), -0.025, 0, 0],
         directions={"body_z": [0, 0, 1]},
     )
     progress.write_text(json.dumps(state))
@@ -298,6 +410,8 @@ def test_menu_reuses_wizard_poses_and_preserves_them_across_save(rig, monkeypatc
     pending = json.loads(progress.read_text())
     assert pending["fit"] == state["fit"] and pending["checks"] == state["checks"]
     assert pending["level"] == saved["imu"]["level_quat_wxyz"] != state["level"]
+    old_up = rotate_vector_wxyz(quaternion_conjugate_wxyz(state["level"]), [0, 0, 1])
+    assert abs(rotate_vector_wxyz(pending["level"], old_up)[1]) < 1e-6
     assert pending["directions"] == {}
     assert pending["config_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
     assert saved["motors"] == config["motors"]
