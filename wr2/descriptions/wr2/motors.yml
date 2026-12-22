@@ -118,6 +118,18 @@ imu:
   axis_map: null
   calibration:
     schema_version: 1
-    gyro_bias_rad_s: null
+    gyro_bias_rad_s:
+    - -0.004120710869444003
+    - -0.0016773034384074987
+    - -0.0009592128502751955
     accel_bias_m_s2: null
     accel_scale: null
+    gyro_temperature_c: 25.7446446260525
+    gyro_sample_count: 2019
+    gyro_std_rad_s:
+    - 0.0007979865754410313
+    - 0.001064876947827328
+    - 0.0017313092012812478
+    gyro_capture_rate_hz: 201.82257722573445
+    gyro_max_inter_report_gap_s: 0.005496443998708855
+    measured_at: '2026-12-21T10:34:50'
