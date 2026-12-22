@@ -174,15 +174,16 @@ digital level on a [flat shoulder pad](../hardware/icm45686_calibration.md#use-a
 with its base pointing from back to front, in absolute degrees.
 
 ```bash
-uv run --extra dev python -m wr2.tools.calibrate_icm45686 verify-forward --host wrdev.local
+uv run --extra dev python -m wr2.tools.calibrate_icm45686 wizard --host wrdev.local --one-test
 ```
 
-Type the angle in degrees, positive for front lower, negative for back
-lower. After Enter, leave WR2 untouched for about 3 seconds of startup and
-10 seconds of measurement. This command reads the Pi's installed correction
-directly and never opens servo devices or saves calibration. Check for
-**Forward accuracy passed** and an error within ±1°. Results return to
-`results/imu/icm45686_calibration/<session>/`.
+Choose **3** for front to back, **2** to verify with a fresh reading, then
+**s** at the servo prompt to skip zeroing. Enter the angle in degrees,
+positive for front lower and negative for back lower. Leave WR2 untouched
+for about 3 seconds of startup and 10 seconds of measurement.
+Verification checks the current calibration without changing it. Look for
+**Verification passed** and an error within ±1°. Press **q** at the main
+menu to download results to `results/imu/icm45686_calibration/<session>/`.
 
 ### 2. Collect read-only timing from the Mac
 

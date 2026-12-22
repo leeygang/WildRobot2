@@ -7,23 +7,16 @@ robot’s own sides.** If you stand behind WR2, your left matches its left.
 
 ## Repeat one calibration with the joints at zero
 
-For the **forward accuracy check only**, keep motor power off. This shortcut
-uses the installed correction without loading pending poses, zeroing servos
-or saving any changes.
-
-```bash
-uv run --extra dev python -m wr2.tools.calibrate_icm45686 verify-forward --host wrdev.local
-```
-
-Use a fresh [signed digital reading](#use-a-single-axis-digital-level).
-After the check passes, continue with the
-[read-only timing run](../design/runtime.md#2-collect-read-only-timing-from-the-mac).
-
 From the Mac repository root, open the menu with
 
 ```bash
 uv run --extra dev python -m wr2.tools.calibrate_icm45686 wizard --host wrdev.local --one-test
 ```
+
+For **forward accuracy only**, keep motor power off and choose **3 → 2 → s**.
+Enter a fresh [signed digital reading](#use-a-single-axis-digital-level).
+After **Verification passed**, press **q** at the main menu to collect
+the report before the [read-only timing run](../design/runtime.md#2-collect-read-only-timing-from-the-mac).
 
 The menu reads the **Pi’s installed** `motors.yml`. It can also use the
 accelerometer fit from a paused wizard after the three check poses pass.

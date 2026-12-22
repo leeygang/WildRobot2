@@ -206,32 +206,6 @@ def test_menu_reuses_only_matching_stationary_verification(
     assert menu_statuses(capsys)[-1][5] == "[unmeasured]"
 
 
-def test_direct_forward_check_uses_installed_file_without_servo_access(
-    rig, tmp_path, monkeypatch
-):
-    import sys
-
-    path, config, buses = rig
-    config["imu"].update(axis_map=tool.AXIS_MAP, level_quat_wxyz=[1, 0, 0, 0])
-    path.write_text(yaml.safe_dump(config))
-    before = path.read_bytes()
-    output = tmp_path / "verify"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["calibrate", "verify-forward", "--config", str(path), "--output", str(output)],
-    )
-    monkeypatch.setattr("builtins.input", lambda _: "+1.7")
-    monkeypatch.setattr(tool.signal, "signal", lambda *_: None)
-    verify = Mock(return_value={"passed": True})
-    monkeypatch.setattr(tool, "verify", verify)
-    tool.main()
-    verify.assert_called_once_with(
-        path, 10, output, candidate=config, level_check=("forward", 1.7)
-    )
-    assert before == path.read_bytes() and all(not b.commands for b in buses.values())
-
-
 @pytest.mark.parametrize("first, second", [("3", "4"), ("4", "3")])
 def test_independent_levels_save_and_resume_in_either_order(
     rig, monkeypatch, first, second, capsys

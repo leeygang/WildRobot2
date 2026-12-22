@@ -58,15 +58,7 @@ def prepare_pi(remote, local, manifest):
         raise LoopError("Pi runtime revision differs from the Mac")
 
 
-def run_wizard(
-    host,
-    *,
-    restart=False,
-    resume=False,
-    dry_run=False,
-    one_test=False,
-    forward_only=False,
-):
+def run_wizard(host, *, restart=False, resume=False, dry_run=False, one_test=False):
     if restart and (resume or one_test):
         raise ValueError("--restart cannot be combined with --resume or --one-test")
     remote = Remote(host=host)
@@ -89,7 +81,6 @@ def run_wizard(
         restart=restart,
         resume=resume,
         one_test=one_test,
-        forward_only=forward_only,
     )
     if dry_run:
         print(json.dumps(manifest, indent=2))
@@ -106,31 +97,23 @@ def run_wizard(
     local = ROOT / base / session
     prepare_pi(remote, local, manifest)
     pictures = (
-        ("wr2_torso_level_reference.png",)
-        if forward_only
-        else (
-            "wr2_basic_poses.png",
-            "wr2_diagonal_poses.png",
-            "wr2_torso_level_reference.png",
-        )
+        "wr2_basic_poses.png",
+        "wr2_diagonal_poses.png",
+        "wr2_torso_level_reference.png",
     )
     print(
         "To see the pictures, run this in a second Terminal window on your Mac\n"
         + shlex.join(
             ["open", *(str(ROOT / "docs/hardware" / name) for name in pictures)]
         )
-        + (
-            ""
-            if forward_only
-            else "\nMatch the letter A–H in each diagonal prompt to its picture."
-        ),
+        + "\nMatch the letter A–H in each diagonal prompt to its picture.",
         flush=True,
     )
     args = [
         ".venv/bin/python",
         "-m",
         "wr2.tools.calibrate_icm45686",
-        "verify-forward" if forward_only else "wizard",
+        "wizard",
         "--config",
         str(config),
         "--output",
@@ -180,8 +163,6 @@ def run_wizard(
         print(f"Verification files saved to {local}")
     elif status == 0:
         raise LoopError("Pi exited successfully without a verification report")
-    if forward_only:
-        return status
     if status in (130, 255) or (status == 1 and (local / "summary.json").is_file()):
         print(
             "To continue from saved poses on this Pi, run on the Mac\n"
