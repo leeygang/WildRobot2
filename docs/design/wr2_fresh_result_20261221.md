@@ -204,6 +204,36 @@ at zero. The final fresh return reached 643.53.
    directions of the transition. Avoid changing reward weights or joint
    limits on the strength of this single seed.
 
+## GPU continuation to 300M total
+
+Run from the GPU checkout that completed the fresh run. The final checkpoint
+is the parent because standing improved late in training. The earlier 93M
+selection remains available for gait comparison.
+
+```bash
+uv run --locked --python 3.10 --extra training python -m wr2.locomotion.train \
+  --config wr2/locomotion/configs/ppo_walking_cad20261220.yaml \
+  --restore-checkpoint results/wr2_walking/wr2_cad20261220_fresh_seed3/checkpoints/000200017920 \
+  --num-timesteps 100000000 --num-evals 16 \
+  --run-id wr2_cad20261220_fresh300m_seed3
+```
+
+The explicit checkpoint and run ID determine the parent and destination,
+even though the shared YAML title mentions +40M. The effective configuration
+matches the fresh run except for `ppo.num_timesteps`. Brax starts a new
+step counter and Adam state. The 16 evaluations include the restored
+baseline and 15 trained checkpoints spaced 6,667,264 transitions apart.
+Expect 100,008,960 new transitions and **300,026,880 cumulative** after
+batch rounding. The new run's `initial_params` should match fresh 200M.
+Review standing and stop behavior at every evaluation alongside the automatic
+XY selection, then check cadence and turning on the shortlisted checkpoints.
+
+Local preflight passed all 227 reference checks and 20 MJX steps with
+the restored actor. A separate 68-transition CPU test on the standing
+reference verified exact restoration, a finite PPO update that changed
+the actor and exact checkpoint reload. Logs are in the fresh run's
+`prepare_300m/` directory.
+
 ## Audit
 
 Run `wr2_cad20261220_fresh_seed3`, clean revision `5605e01`, RTX 5070,
