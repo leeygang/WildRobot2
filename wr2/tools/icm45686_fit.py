@@ -208,30 +208,44 @@ def level_reference(mean, calibration):
     return (up / norm).tolist()
 
 
+def level_observation(reference):
+    """Read nominal up and the signed inclination of the shoulder pad."""
+    if isinstance(reference, dict):
+        up, angle = reference.get("up"), reference.get("reference_deg")
+    else:
+        up, angle = reference, 0.0  # Original bubble-level captures.
+    if (
+        np.shape(up) != (3,)
+        or not np.isclose(np.linalg.norm(up), 1.0)
+        or up[2] < np.cos(np.deg2rad(10))
+    ):
+        raise ValueError("Expected an upright unit gravity vector within 10 degrees")
+    if not isinstance(angle, (float, int)) or not -10 <= angle <= 10:
+        raise ValueError("Expected a digital level reading within ±10 degrees")
+    return up, angle
+
+
 def level_correction(forward, left_right):
-    """Find one tilt-only mount rotation from two independently leveled poses."""
-    # Either reference may come from a previous session on disk.
-    for reference in (forward, left_right):
-        if (
-            np.shape(reference) != (3,)
-            or not np.isclose(np.linalg.norm(reference), 1.0)
-            or reference[2] < np.cos(np.deg2rad(10))
-        ):
-            raise ValueError(
-                "Expected an upright unit gravity vector within 10 degrees"
-            )
-    # The bubble constrains only torso X in the first pose and Y in the second.
+    """Find one tilt-only mount rotation from two single-axis inclinations."""
+    forward, pitch = level_observation(forward)
+    left_right, lateral = level_observation(left_right)
+    # Torso X points forward and Y left. Front down is positive pitch, right
+    # side down is positive lateral inclination. Each constrains one projection.
+    target = np.sin(np.deg2rad([-pitch, lateral]))
     # Near upright, each residual is the small correction to that component of
     # the estimated up vector. Reproject both readings to account for cross-tilt.
     up = np.array([0.0, 0.0, 1.0])
     for _ in range(10):
         x, y, z = up
         trim = normalize_quaternion_wxyz([1 + z, y, -x, 0])
-        residual = np.array(
-            [
-                rotate_vector_wxyz(trim, forward)[0],
-                rotate_vector_wxyz(trim, left_right)[1],
-            ]
+        residual = (
+            np.array(
+                [
+                    rotate_vector_wxyz(trim, forward)[0],
+                    rotate_vector_wxyz(trim, left_right)[1],
+                ]
+            )
+            - target
         )
         if np.linalg.norm(residual) < 1e-7:
             if z < np.cos(np.deg2rad(10)):

@@ -128,7 +128,7 @@ def test_menu_marks_only_completed_measurements(rig, monkeypatch, capsys):
     )
     path.write_text(yaml.safe_dump(config))
     monkeypatch.setattr(tool, "capture", lambda *_: level_rows())
-    run_menu(path, ["4", "s", "", "s", "q"])
+    run_menu(path, ["4", "1", "s", "0", "s", "q"])
     assert menu_statuses(capsys)[-1] == [
         measured,
         measured,
@@ -137,7 +137,7 @@ def test_menu_marks_only_completed_measurements(rig, monkeypatch, capsys):
         missing,
         missing,
     ]
-    run_menu(path, ["3", "s", "", "q"])
+    run_menu(path, ["3", "1", "s", "0", "q"])
     assert menu_statuses(capsys)[-1] == [measured] * 4 + [missing] * 2
 
 
@@ -160,7 +160,7 @@ def test_menu_refreshes_direction_and_verification_status(rig, monkeypatch, caps
         measured.update(body_z=[0, 0, 1], body_y=[-1, 0, 0], body_x=[0, 1, 0])
 
     monkeypatch.setattr(tool, "check_directions", directions)
-    run_menu(path, ["5", "s", "6", "s", "", "6", "s", "", "3", "s", "", "q"])
+    run_menu(path, ["5", "s", "6", "s", "", "6", "s", "", "3", "1", "s", "0", "q"])
     assert [status[-2:] for status in menu_statuses(capsys)] == [
         [missing, missing],
         [measured, missing],
@@ -185,7 +185,7 @@ def test_menu_reuses_only_matching_stationary_verification(
     run_menu(path, ["3", "q", "q"], output)
     assert [status[5] for status in menu_statuses(capsys)] == ["[measured]"] * 2
     monkeypatch.setattr(tool, "capture", lambda *_: level_rows())
-    run_menu(path, ["3", "s", "", "q"], output)
+    run_menu(path, ["3", "1", "s", "0", "q"], output)
     assert menu_statuses(capsys)[-1][5] == "[unmeasured]"
     latest = tmp_path / "20261222_183000_000000" / "verify_001"
     latest.mkdir(parents=True)
@@ -204,34 +204,90 @@ def test_independent_levels_save_and_resume_in_either_order(
     rig, monkeypatch, first, second, capsys
 ):
     path, _, buses = rig
-    # Only one bubble is centered each time. The other tilt changes between captures.
+    # A different cross-axis tilt is present in each of the two nonzero poses.
     trim = np.array([np.sqrt(1 - 0.03**2 - 0.04**2), 0.03, -0.04, 0])
-    z = np.sqrt(GRAVITY**2 - 0.8**2)
-    poses = {"3": [0, -0.8, z], "4": [-0.8, 0, z]}
+    angles = {"3": "+2.3", "4": "-1.6"}
+    x, y = GRAVITY * np.sin(np.deg2rad([-2.3, -1.6]))
+    poses = {"3": [x, -0.8], "4": [-0.8, y]}
     order = iter([first, second])
 
     def capture(sensor, seconds):
         assert seconds == 10 and sum(len(b.enabled) for b in buses.values()) == 19
+        a, b = poses[next(order)]
         x, y, z = rotate_vector_wxyz(
-            quaternion_conjugate_wxyz(trim), poses[next(order)]
+            quaternion_conjugate_wxyz(trim), [a, b, np.sqrt(GRAVITY**2 - a**2 - b**2)]
         )
         rows = level_rows()
         rows[:, 1:4] = [-y, x, z]
         return rows
 
     monkeypatch.setattr(tool, "capture", capture)
-    run_menu(path, [first, "", "", "s", "q"])
+    run_menu(path, [first, "1", "", angles[first], "s", "q"])
     partial = tool.load_config(path)["imu"]
     assert partial.get("level_quat_wxyz") is None and partial["axis_map"] is None
     before = [len(b.commands) for b in buses.values()]
-    run_menu(path, ["5", "6", "q"])
+    run_menu(path, ["5", "6", first, "2", "q"])
     assert "Complete both level" in capsys.readouterr().out
     assert before == [len(b.commands) for b in buses.values()]
-    run_menu(path, [second, "", "", "s", "q"])
+    run_menu(path, [second, "1", "", angles[second], "s", "q"])
     saved = tool.load_config(path)["imu"]
     np.testing.assert_allclose(saved["level_quat_wxyz"], trim, atol=1e-6)
+    assert saved["level_references"]["forward"]["reference_deg"] == 2.3
+    assert saved["level_references"]["left-right"]["reference_deg"] == -1.6
     assert saved["axis_map"] == tool.AXIS_MAP
     assert all(not b.enabled for b in buses.values())
+
+
+def test_level_submenu_verifies_fresh_signed_angles_without_editing(
+    rig, monkeypatch, capsys, tmp_path
+):
+    path, config, buses = rig
+    config["imu"].update(axis_map=tool.AXIS_MAP, level_quat_wxyz=[1, 0, 0, 0])
+    path.write_text(yaml.safe_dump(config))
+    before = path.read_bytes()
+    checks = []
+
+    def verify(path, duration, output, *, candidate, level_check):
+        assert candidate == config and duration == 10
+        assert all(not b.enabled for b in buses.values())
+        checks.append((output.name, level_check))
+        return {"passed": level_check[0] == "forward"}
+
+    monkeypatch.setattr(tool, "verify", verify)
+    run_menu(
+        path,
+        [
+            "3",
+            "2",
+            "s",
+            "",
+            "nan",
+            "inf",
+            "-10.1",
+            "bad",
+            "-1.2",
+            "4",
+            "2",
+            "s",
+            "+3.1",
+            "3",
+            "q",
+            "4",
+            "q",
+            "s",
+            "q",
+        ],
+        tmp_path,
+    )
+    assert checks == [
+        ("verify_001", ("forward", -1.2)),
+        ("verify_002", ("left-right", 3.1)),
+    ]
+    output = capsys.readouterr().out
+    assert output.count("Enter a number between") == 5
+    assert output.count("Verify with a fresh reading   [measured]") == 1
+    assert "Nothing new to save" in output
+    assert path.read_bytes() == before and all(not b.commands for b in buses.values())
 
 
 def test_level_skip_never_needs_servo_setup_or_touches_a_bus(rig, monkeypatch):
@@ -254,7 +310,9 @@ def test_level_skip_never_needs_servo_setup_or_touches_a_bus(rig, monkeypatch):
     monkeypatch.setattr(
         servo_setup, "open_bus", lambda *_: pytest.fail("Opened servo bus")
     )
-    run_menu(path, ["3", "s", "q", "3", "s", "", "4", "s", "", "s", "q"])
+    run_menu(
+        path, ["3", "1", "s", "q", "3", "1", "s", "0", "4", "1", "s", "0", "s", "q"]
+    )
     assert captures == [10, 10]
     assert tool.load_config(path)["imu"]["level_quat_wxyz"][2] < 0
     assert all(not b.commands for b in buses.values())
@@ -303,7 +361,7 @@ def test_skip_applies_to_one_level_capture_only(rig, monkeypatch):
         return level_rows()
 
     monkeypatch.setattr(tool, "capture", capture)
-    run_menu(path, ["3", "s", "", "4", "", "", "q"])
+    run_menu(path, ["3", "1", "s", "0", "4", "1", "", "0", "q"])
     assert loaded == [0, 19]
     assert all(not b.enabled for b in buses.values())
 
@@ -319,7 +377,9 @@ def test_standalone_level_commands_preserve_the_other_reading(rig, monkeypatch):
         return rows
 
     def measure(operation):
-        tool.calibrate(path, operation, factory=lambda _: sensor, input_fn=lambda _: "")
+        tool.calibrate(
+            path, operation, factory=lambda _: sensor, input_fn=lambda _: "0"
+        )
         return tool.load_config(path)["imu"]
 
     monkeypatch.setattr(tool, "capture", capture)
@@ -365,7 +425,28 @@ def test_menu_uses_staged_level_and_quit_preserves_last_save(
     monkeypatch.setattr(tool, "capture", capture)
     run_menu(
         path,
-        ["3", "", "", "4", "", "", "6", "", "", "6", "", "", "s", "3", "", "", "q"],
+        [
+            "3",
+            "1",
+            "",
+            "0",
+            "4",
+            "1",
+            "",
+            "0",
+            "6",
+            "",
+            "",
+            "6",
+            "",
+            "",
+            "s",
+            "3",
+            "1",
+            "",
+            "0",
+            "q",
+        ],
         tmp_path,
     )
     assert calls == ["verify_001", "verify_002"]
@@ -386,7 +467,7 @@ def test_failed_level_after_drift_is_not_staged(rig, monkeypatch, capsys):
         return level_rows()
 
     monkeypatch.setattr(tool, "capture", capture)
-    run_menu(path, ["3", "", "", "s", "q"])
+    run_menu(path, ["3", "1", "", "0", "s", "q"])
     assert "did not hold zero" in capsys.readouterr().out
     assert path.read_bytes() == original and all(not b.enabled for b in buses.values())
 
@@ -430,9 +511,10 @@ def test_relevel_only_addresses_19_joints_and_saves_only_on_s(rig, monkeypatch, 
 
     def commands():
         yield "3"
+        yield "1"
         assert all(not b.commands for b in buses.values())
         yield ""
-        yield ""
+        yield "0"
         assert all(b.closed and not b.enabled for b in buses.values())
         assert all(
             command[1] in b.pos for b in buses.values() for command in b.commands
@@ -568,7 +650,7 @@ def test_menu_reuses_wizard_poses_and_preserves_them_across_save(rig, monkeypatc
     assert (path.read_bytes(), progress.read_bytes()) == before
     assert all(not b.commands for b in buses.values())
     monkeypatch.setattr(tool, "capture", lambda *_: level_rows())
-    assert run_menu(path, ["3", "", "", "s", "q"])
+    assert run_menu(path, ["3", "1", "", "0", "s", "q"])
     saved = tool.load_config(path)
     pending = json.loads(progress.read_text())
     assert pending["fit"] == state["fit"] and pending["checks"] == state["checks"]
@@ -588,8 +670,9 @@ def test_active_menu_does_not_overwrite_a_concurrent_servo_edit(rig, monkeypatch
 
     def answers():
         yield "3"
+        yield "1"
         yield ""
-        yield ""
+        yield "0"
         config["motors"]["right_elbow_pitch"]["zero_unit"] = 503
         path.write_text(yaml.safe_dump(config))
         yield "s"
@@ -600,7 +683,14 @@ def test_active_menu_does_not_overwrite_a_concurrent_servo_edit(rig, monkeypatch
 
 
 @pytest.mark.parametrize(
-    "commands", [["q"], ["3", "q", "q"], ["3", "", "q", "q"], ["3", "", "", "q"]]
+    "commands",
+    [
+        ["q"],
+        ["3", "q", "q"],
+        ["3", "1", "q", "q"],
+        ["3", "1", "", "q", "q"],
+        ["3", "1", "", "0", "q"],
+    ],
 )
 def test_menu_quit_does_not_save_or_leave_torque_on(rig, monkeypatch, commands):
     path, config, buses = rig
@@ -631,7 +721,7 @@ def test_all_buses_must_pass_before_first_write(rig, failure, capsys):
     else:
         last.pos.clear()
     path.write_text(yaml.safe_dump(config, sort_keys=False))
-    run_menu(path, ["3", "", "q"])
+    run_menu(path, ["3", "1", "", "q"])
     assert all(not b.commands for b in buses.values())
     assert "Test stopped" in capsys.readouterr().out
 

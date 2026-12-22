@@ -18,11 +18,11 @@ accelerometer fit from a paused wizard after the three check poses pass.
 You do not need to repeat those poses to set a new level.
 
 Each numbered action shows **[measured]** or **[unmeasured]** for the
-current calibration, including unsaved measurements. Option **5** needs
-all three motion checks. Option **6** shows **[measured]** after a passing
-60-second check. On reopening, the menu uses the latest matching 60-second
-report in the standard results folder for the same IMU and SPI settings.
-Changing a measurement clears the verification label until you verify again.
+current calibration, including unsaved measurements. For **3** and **4**
+the main menu shows calibration status. Open either submenu to see the
+separate accuracy result. Option **5** needs all three motion checks.
+Option **6** shows **[measured]** after a passing 60-second stability check.
+Each check uses its latest matching report for the same IMU and SPI settings.
 
 **All six tests can run with motor power off.** At the servo prompt, type
 **s** and press Enter to skip zeroing for this test. The wizard bypasses
@@ -38,30 +38,44 @@ disconnected.
 |---|---|
 | **1** | Remeasure stationary gyro bias |
 | **2** | Continue an incomplete accelerometer set or measure a new set |
-| **3** | Level front to back (pitch). Point the level toward the chest. |
-| **4** | Level left to right (roll). Align the level with the shoulders. |
+| **3** | Front to back (pitch). Choose **1** to calibrate or **2** to verify accuracy. |
+| **4** | Left to right (roll). Choose **1** to calibrate or **2** to verify accuracy. |
 | **5** | Check left turn, forward pitch and right lean |
-| **6** | Verify the staged calibration for 60 seconds |
+| **6** | Check stationary stability for 60 seconds. No level needed. |
 | **s** | Save the staged measurements to the Pi and return to the menu |
 | **q** | Exit the menu and discard changes since the last save |
 
-To measure **both directions with motor power off**, support the torso
-upright on a firm surface. Leave the Pi and IMU powered.
+### Use a single-axis digital level
 
-1. Choose **3**. At the servo prompt, type **s** and press Enter to skip
-   zeroing. The wizard leaves the servo buses untouched.
-2. Place the bubble level on a [fixed shoulder pad](#2-level-the-torso-in-two-directions)
-   front to back. Adjust the support until the bubble is centered. Press
-   Enter at the measurement prompt and keep still for **10 seconds**.
-3. Back at the menu, choose **4**, then **s** at the servo prompt again.
-   Turn the level a quarter turn so it runs left to right. Center the bubble,
-   press Enter and keep still for **10 seconds**.
-4. At the **main menu**, **s** saves changes to the Pi. Press **q** to exit.
+Support WR2 on a firm surface, close to upright. A small tilt is fine.
+Use the level's **absolute degrees** mode. Leave relative mode off and
+never press ZERO on the torso. Rest the base flat on a
+[fixed shoulder pad](#2-level-the-torso-in-two-directions). Check which end
+is physically **lower**. Some arrows indicate which end to raise.
+
+| Menu | Orient the level | Positive input | Negative input |
+|---|---|---|---|
+| **3** | Back to chest | Front lower, e.g. `+2.3` | Back lower, e.g. `-2.3` |
+| **4** | Along the shoulders | WR2's right lower, e.g. `+1.6` | WR2's left lower, e.g. `-1.6` |
+
+1. Select **3 → 1 → s** to calibrate front to back with motor power off.
+   Wait for the display to settle. Type the signed angle in degrees and
+   press Enter to start. Leave WR2 and the level untouched for **10 seconds**.
+2. Rotate the level a quarter turn. Select **4 → 1 → s** and enter the
+   new reading. You can reposition the torso between measurements.
+3. Repeat the motion checks with **5** if needed. Then change the support
+   slightly so the reference angle differs from the calibration reading.
+   Select **3 → 2 → s** and enter the new front-to-back reading. Repeat
+   with **4 → 2 → s** for left to right. Wait about 3 seconds for startup
+   and 10 seconds for each check. The IMU reports its error against each
+   reading without adjusting the calibration.
+4. Remove the level. Select **6 → s** and let WR2 rest for the stability
+   check. At the main menu, **s** saves calibration changes. **q** quits.
 
 You can measure either direction first, save one and finish later, or repeat
-just one. A previous combined level counts for both. A new reading keeps the
-other direction and clears the previous motion checks. Both levels must be
-available before choosing **5** or **6**. Saving clears timing qualification
+just one. Old bubble-level readings count as 0°. A new calibration keeps the
+other direction and clears the previous motion checks. Both references must be
+available before verifying accuracy or choosing **5** or **6**. Saving clears timing qualification
 and leaves servo zeros unchanged.
 
 To **hold calibrated joint zeros during leveling**, support WR2 with feet unloaded,
@@ -71,8 +85,9 @@ Adjust the support without pushing against a powered joint. The 90-second
 hold includes positioning and recording. Readback checks run before and
 after capture. A failed check discards that measurement.
 
-If you choose zeroing for **1, 2, 5 or 6**, the wizard releases torque before
-the IMU test. Keep supporting WR2 and switch motor power off after release.
+Only the **Calibrate** submenu action holds torque during capture if you
+choose zeroing. All other actions release torque before the IMU test.
+Keep supporting WR2 and switch motor power off after release.
 Within a test, **q** cancels that step and returns to the menu.
 Ctrl-C interrupts the session. Only **s** installs menu changes. Paused wizard
 poses stay available. Repeated verification reports are collected on the Mac
@@ -115,9 +130,9 @@ open docs/hardware/wr2_basic_poses.png docs/hardware/wr2_diagonal_poses.png docs
 |---|---|---|
 | Gyro, only if missing | Rest WR2 on a firm surface and let go | Leave it still for 20 seconds |
 | 1. Collect tilts | Put WR2 in the suggested pose or another new tilt | Hold for 8 seconds until **DONE** |
-| 2. Set upright | Center the bubble front to back, then left to right at the next prompt | Keep WR2 still for 10 seconds per direction |
+| 2. Set upright | Enter each [signed digital level reading](#use-a-single-axis-digital-level) when prompted | Keep WR2 still for 10 seconds per direction |
 | 3. Check movement | Start upright, ready to move the whole torso | Wait for **START**, move once, then hold until **STOP** |
-| 4. Verify | Return to level on a firm support and let go | Wait about 3 seconds for startup and 60 seconds for the test |
+| 4. Verify | Support WR2 near upright and let go | Check stability for 60 seconds, then check each direction with a fresh reading |
 
 The ordinary wizard reuses your saved gyro bias. No need to run `init`.
 Without `--one-test` it uses the IMU only. Leave motor power off in this mode.
@@ -199,15 +214,16 @@ the same fit.
 The [MuJoCo torso mesh](../../wr2/descriptions/wr2/wr2.xml) places both
 turquoise faces at Z = 96 mm in the torso frame. Use one of these fixed
 faces, clear of the raised rim. Keep the torso close to upright throughout.
-Center the bubble only in the requested direction for each recording.
-Press Enter once the bubble settles. Keep still for 10 seconds, then wait
-for the next prompt before rotating the level.
+Use the [sign table](#use-a-single-axis-digital-level) for each reading.
+The input range is ±10°. The nominal IMU up vector must also stay within
+10° of upright, so aim for a few degrees of tilt.
 
 The wizard applies the accelerometer fit and the nominal board mapping
-`["+Y", "-X", "+Z"]`. It saves the two unit gravity readings in
-`imu.level_references`. The front-to-back reading constrains torso X and
-the left-to-right reading constrains torso Y. The wizard finds one tilt
-that makes each of those components zero in its respective pose.
+`["+Y", "-X", "+Z"]`. Each entry in `imu.level_references` pairs the measured
+unit up vector with the signed digital reading. With torso X forward, Y left
+and Z up, the corrected X component must equal `−sin(front angle)` in the
+first pose and Y must equal `sin(side angle)` in the second. The wizard
+solves for one fixed tilt that satisfies both constraints.
 The fixed tilt correction
 `imu.level_quat_wxyz` is applied after the axis map to **both** acceleration and
 angular velocity, before Fusion. The runtime keeps real roll and pitch on startup.
@@ -230,13 +246,16 @@ The movement and hold share one three-second interval.
 A small, reversed or unclear movement repeats just that step. Do not return
 upright until STOP. Sensor readings should follow +Z, −X and +Y respectively.
 
-## 4. Return to level and verify
+## 4. Verify stability and accuracy
 
-Recheck the same physical surface with the level. Press Enter and keep the
-torso still for Fusion initialization and the following 60 seconds. The
-production worker samples at 200 Hz while the consumer reads at 50 Hz.
-The full IMU-only wizard installs its staged calibration atomically after
-a successful verification. It preserves other hardware settings and the
+Support the torso and leave it still for Fusion initialization and 60 seconds.
+The production worker samples at 200 Hz while the consumer reads at 50 Hz.
+The stability check allows constant tilt. For accuracy, the full wizard
+then asks for two fresh [digital readings](#use-a-single-axis-digital-level),
+one per direction. Only the selected axis is compared to the level. The
+sideways inclination is `asin(sin(roll) × cos(pitch))` because the level
+measures the slope along its base. The full wizard installs the calibration
+atomically after all three checks pass. It preserves other hardware settings and the
 saved gyro capture and clears `timing.qualified`. In the one-test menu,
 verification tests staged values and only **s** installs them.
 
@@ -286,9 +305,11 @@ A local `plan` reads the local YAML, which can still have empty values.
 Add `--dry-run` to the Mac wizard command to preview the deployment without
 publishing or connecting.
 
-The Mac stores the run manifest and downloads the final `summary.json` and
-`samples.json` under `results/imu/icm45686_calibration/<session>/`. The
-summary contains the candidate IMU data, gravity, drift and timing results.
+The Mac downloads results under `results/imu/icm45686_calibration/<session>/`.
+For a full wizard run, the top-level `summary.json` and `samples.json` cover
+stability. The accuracy results are in `verify_001` and `verify_002`.
+Menu checks use numbered folders in run order. The `check` field in each
+summary identifies the test.
 The same files remain on the Pi. Standalone Pi commands (`gyro`, `accel`,
 `level-forward`, `level-left-right`, `axes`) save their own successful stages
 directly. The original `level` command measures both in sequence.
@@ -315,7 +336,10 @@ These are WR2 diagnostic choices for this installation.
   of `(accel_raw − bias) * scale` relative to 9.80665 m/s² with NumPy.
 - The mechanical correction must be tilt only and at most 10°. The motion
   check retains WildRobot's minimum 0.5 rad excursion and 0.85 direction cosine.
-- Verification requires mean upright tilt ≤1°, roll and pitch standard
+- Each accuracy check requires absolute mean error ≤1° against its fresh
+  digital reading. The digital level's stated accuracy does not by itself
+  establish the accuracy of the installed IMU.
+- Stability and accuracy checks require roll and pitch standard
   deviation ≤0.5° each, yaw standard deviation ≤0.03 rad, yaw change ≤0.05 rad,
   mean gyro norm ≤0.005 rad/s and gravity mean error and standard deviation
   ≤0.02g. The existing 160–240 Hz acquisition range and 50 ms freshness
