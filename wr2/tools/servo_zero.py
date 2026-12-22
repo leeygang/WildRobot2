@@ -100,7 +100,7 @@ def hold_zero(targets, *, bus_factory=None, sleep=time.sleep):
                 current, duration = servo_setup.prepare_position_move(
                     bus, sid, target, verbose=False
                 )
-                if bus.read_loaded(sid) is None:
+                if servo_setup.read_torque_state(bus, sid) is None:
                     raise RuntimeError("Cannot read torque state")
             except (ValueError, RuntimeError, OSError) as exc:
                 raise RuntimeError(

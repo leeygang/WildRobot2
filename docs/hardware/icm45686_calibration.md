@@ -78,8 +78,10 @@ measure them. The menu uses the existing HTD-45H setup speed, position mode,
 health and angle-limit checks. After the move, the 19 joints must be within
 five encoder units for three consecutive sweeps. The menu uses the same
 [settling window and three verification retries](servo_setup.md#calibrate-the-unit-for-joint-zero)
-as servo setup. Drift checks before and after the level capture still fail
-immediately. If release cannot be verified, cut motor power.
+as servo setup. A missing torque reply allows three additional torque reads
+without repeating the movement or torque command. Confirmed torque loss and
+drift before or after level capture still fail immediately. If release cannot
+be verified, cut motor power.
 
 ToddlerBot's `tools/calibrate_zero.py` stores joint zero positions separately
 from IMU alignment. WR2 follows the same separation. During leveling it sends

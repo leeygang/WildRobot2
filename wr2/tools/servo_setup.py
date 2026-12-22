@@ -30,6 +30,7 @@ SETTLE_INTERVAL_S = 0.1
 SETTLE_SAMPLES = 5
 STABLE_READINGS = 3
 VERIFY_RETRIES = 3
+TORQUE_READ_RETRIES = 3
 
 
 def detect_usb_serial_ports():
@@ -287,21 +288,36 @@ def prepare_position_move(bus, servo_id, target, *, verbose=True):
     return current, duration_ms
 
 
-def load_at_position(bus, servo_id, current):
+def read_torque_state(bus, servo_id):
+    """Retry a missing reply only. Both on and off are definitive readings."""
     loaded = bus.read_loaded(servo_id)
+    for retry in range(1, TORQUE_READ_RETRIES + 1):
+        if loaded is not None:
+            break
+        print(
+            f"Servo {servo_id} missing torque feedback. "
+            f"Torque read retry {retry}/{TORQUE_READ_RETRIES}.",
+            flush=True,
+        )
+        loaded = bus.read_loaded(servo_id)
+    return loaded
+
+
+def load_at_position(bus, servo_id, current):
+    loaded = read_torque_state(bus, servo_id)
     if loaded is None:
         raise RuntimeError(f"Cannot read torque state of servo {servo_id}")
     if not loaded:
         bus.move(servo_id, current, 500)
         bus.set_loaded(servo_id, True)
-    if bus.read_loaded(servo_id) is not True:
+    if read_torque_state(bus, servo_id) is not True:
         raise RuntimeError("Could not verify torque enable")
 
 
 def read_position_feedback(bus, sid):
-    """Only missing or off-target positions can be retried during settling."""
+    """Check torque and health before counting a position toward settling."""
     measured = bus.read_position(sid)
-    loaded = bus.read_loaded(sid)
+    loaded = read_torque_state(bus, sid)
     voltage = bus.read_voltage_v(sid)
     temperature = bus.read_temperature_c(sid)
     if (
@@ -371,7 +387,7 @@ def apply_position_move(bus, servo_id, target, current, duration_ms, sleep_fn):
 
 def unload_servo(bus, servo_id):
     bus.set_loaded(servo_id, False)
-    if bus.read_loaded(servo_id) is not False:
+    if read_torque_state(bus, servo_id) is not False:
         raise RuntimeError("Could not verify torque unload")
 
 
@@ -468,7 +484,7 @@ def calibrate_unit(buses, config, config_path, input_fn, sleep_fn):
                     measured is None
                     or not 0 <= measured <= MAX_UNIT
                     or abs(measured - target) > POSITION_TOLERANCE
-                    or bus.read_loaded(servo_id) is not True
+                    or read_torque_state(bus, servo_id) is not True
                 ):
                     raise RuntimeError(
                         f"Cannot save unverified zero reference: target={target}, measured={measured}"

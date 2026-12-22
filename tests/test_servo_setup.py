@@ -955,6 +955,52 @@ def test_continuous_move_failed_readback_unloads():
 
 
 @pytest.mark.parametrize(
+    "responses",
+    [
+        [True],
+        [None, True],
+        [None, None, None, True],
+        [None, None, None, None],
+        [False],
+        [None, False],
+    ],
+)
+def test_torque_feedback_retries_only_missing_replies(responses, capsys):
+    bus = FakeBus((23,))
+    bus.positions[23], bus.voltage, bus.temperature = 526, 12.138, 34
+    replies_left = iter(responses)
+    reads = []
+
+    def read_loaded(sid):
+        reads.append(sid)
+        return next(replies_left)
+
+    bus.read_loaded = read_loaded
+    if responses[-1] is True:
+        assert servo_setup.read_position_feedback(bus, 23) == (526, 12.138, 34)
+    else:
+        with pytest.raises(RuntimeError, match=f"servo 23: torque_on={responses[-1]}"):
+            servo_setup.read_position_feedback(bus, 23)
+    assert reads == [23] * len(responses)
+    assert not bus.writes
+    assert capsys.readouterr().out.count("Torque read retry") == len(responses) - 1
+
+
+def test_missing_torque_acknowledgements_never_repeat_enable_or_unload():
+    bus = FakeBus((23,))
+    states = iter([None, False, None, True, None, False])
+    bus.read_loaded = lambda sid: next(states)
+    servo_setup.load_at_position(bus, 23, 526)
+    servo_setup.unload_servo(bus, 23)
+    assert list(states) == []
+    assert bus.writes == [
+        ("move", 23, 526, 500),
+        ("loaded", 23, True),
+        ("loaded", 23, False),
+    ]
+
+
+@pytest.mark.parametrize(
     "positions",
     [
         [497, 494, 494, 494],  # Recorded right hip pitch, ID 20.

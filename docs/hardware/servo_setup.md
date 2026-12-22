@@ -134,6 +134,14 @@ move immediately. On exhaustion the tool reports the position history, torque,
 voltage, temperature and stored command when available, then unloads without
 saving. Pressing `s` still requires an immediate in-tolerance readback.
 
+If a torque-state reply is missing, setup and IMU zeroing retry **only the
+torque read** up to three times. Four missing replies in a row stop the
+operation. A valid reply ends the retries immediately. A confirmed torque-off
+state during a hold still fails the check. These retries never repeat a move
+or a torque command and do not consume position verification retries.
+This follows the bounded read retries in ToddlerBot's
+`toddlerbot/actuation/src/dynamixel_control/dynamixel_client.cpp` (`bulk_read`).
+
 The 100 ms interval follows WildRobot's `runtime/scripts/calibrate.py` read
 retry cadence. The settling requirement comes from the observed WR2 right
 hip pitch response. ToddlerBot's Dynamixel zero capture uses a different

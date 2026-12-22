@@ -388,6 +388,45 @@ def test_zero_move_waits_for_all_joints_together_without_repeating_commands(rig)
     assert all(not b.enabled and b.closed for b in buses.values())
 
 
+@pytest.mark.parametrize("missing", [3, 4])
+def test_zero_pose_retries_only_torque_reads_and_always_releases(rig, missing):
+    _, config, buses = rig
+    targets = servo_zero.zero_targets(config)
+    port, _, sid, target = targets[-1]
+    bus = buses[port]
+    original = bus.read_loaded
+    misses = 0
+
+    def read_loaded(servo_id):
+        nonlocal misses
+        if (
+            servo_id == sid
+            and bus.pos[sid] == target
+            and original(sid)
+            and misses < missing
+        ):
+            misses += 1
+            return None
+        return original(servo_id)
+
+    bus.read_loaded = read_loaded
+    if missing == 3:
+        with servo_zero.hold_zero(targets, sleep=lambda _: None) as check:
+            check()
+    else:
+        with pytest.raises(RuntimeError, match="torque_on=None"):
+            with servo_zero.hold_zero(targets, sleep=lambda _: None):
+                pytest.fail("Accepted an unverified zero pose")
+    assert misses == missing
+    assert all(b.closed and not b.enabled for b in buses.values())
+    assert [c[0] for c in bus.commands if c[1] == sid] == [
+        "move",
+        "load",
+        "move",
+        "load",
+    ]
+
+
 def test_menu_reuses_wizard_poses_and_preserves_them_across_save(rig, monkeypatch):
     path, config, buses = rig
     config["imu"]["calibration"].update(accel_bias_m_s2=None, accel_scale=None)
