@@ -16,7 +16,8 @@ Use the [ICM-45686 SPI board test](docs/hardware/icm45686_board_test.md)
 to verify its supplied wiring and raw six-axis driver remotely from the Mac.
 Then run the [mounted calibration wizard](docs/hardware/icm45686_calibration.md)
 from the Mac for gravity fitting, mechanical leveling, direction checks and
-production-worker verification. The [ICM runtime guide](docs/hardware/icm45686_runtime.md)
+production-worker verification. The [one-test menu](docs/hardware/icm45686_calibration.md#repeat-one-calibration-with-the-joints-at-zero)
+lets you repeat leveling with all joints at calibrated zero. The [ICM runtime guide](docs/hardware/icm45686_runtime.md)
 also explains the effect on walking-agent training. The
 [BNO085 test loop](docs/design/bno085_remote_test_loop.md#run-from-the-mac)
 and [BNO085 axis setup](docs/hardware/setup_imu.md) remain available for legacy builds.

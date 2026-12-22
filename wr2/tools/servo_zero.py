@@ -1,0 +1,170 @@
+"""Move the installed WR2 to measured MJCF joint zeros for IMU calibration."""
+
+from contextlib import ExitStack, contextmanager
+import math
+from pathlib import Path
+import signal
+import subprocess
+import time
+
+import yaml
+
+from wr2.tools import servo_setup
+
+
+class UnloadError(RuntimeError):
+    """A joint may still be powered. Stop the session instead of moving again."""
+
+
+def _hold_timeout(signum, frame):
+    raise TimeoutError("Zero hold expired after 90 seconds. Support WR2 and retry.")
+
+
+def zero_targets(config):
+    """Validate all three buses and all zero references before any hardware I/O."""
+    template = yaml.safe_load(servo_setup.TEMPLATE.read_text())
+    motors, boards = config.get("motors", {}), config.get("boards", {})
+    if set(motors) != set(template["motors"]) or set(boards) != set(template["boards"]):
+        raise ValueError("Map all 21 WR2 joints to the three servo boards first.")
+    targets, ids, ports, missing = [], set(), set(), []
+    for role, board in boards.items():
+        if sorted(board.get("joints", [])) != sorted(
+            template["boards"][role]["joints"]
+        ):
+            raise ValueError(f"Check the joint assignments for {role}")
+        port = board.get("port")
+        if (
+            not isinstance(port, str)
+            or not port.startswith("/dev/")
+            or Path(port).resolve() in ports
+        ):
+            raise ValueError(f"Set a distinct USB servo port for {role}")
+        ports.add(Path(port).resolve())
+        for name in board["joints"]:
+            motor = motors[name]
+            sid, zero = motor.get("id"), motor.get("zero_unit")
+            if type(sid) is not int or not 0 <= sid <= 253 or sid in ids:
+                raise ValueError(f"Invalid or duplicate servo ID for {name}")
+            ids.add(sid)
+            if (
+                type(zero) not in (float, int)
+                or not math.isfinite(zero)
+                or not 0 <= zero <= servo_setup.MAX_UNIT
+            ):
+                missing.append(name)
+            else:
+                targets.append((port, name, sid, round(zero)))
+    if missing:
+        raise ValueError(
+            "Missing or invalid zero_unit for "
+            + ", ".join(missing)
+            + ". Measure these with servo_setup option 4. No servos moved."
+        )
+    return targets
+
+
+@contextmanager
+def hold_zero(targets, *, bus_factory=None, sleep=time.sleep):
+    """Preflight every joint, move at the setup speed, then release all on exit."""
+    bus_factory = bus_factory or servo_setup.open_bus
+    with ExitStack() as stack:
+        buses, moves = {}, []
+        for port, name, sid, target in targets:
+            if port not in buses:
+                if Path(port).exists():
+                    # The runtime and the setup tool can both own these USB buses.
+                    owners = subprocess.run(["fuser", port], capture_output=True)
+                    if owners.returncode != 1:
+                        raise RuntimeError(
+                            f"Servo port {port} is busy or cannot be checked"
+                        )
+                buses[port] = bus_factory(port)
+                stack.callback(buses[port].close)
+            bus = buses[port]
+            try:
+                current, duration = servo_setup.prepare_position_move(
+                    bus, sid, target, verbose=False
+                )
+                if bus.read_loaded(sid) is None:
+                    raise RuntimeError("Cannot read torque state")
+            except (ValueError, RuntimeError, OSError) as exc:
+                raise RuntimeError(
+                    f"Preflight failed for {name} (ID {sid}). {exc}"
+                ) from exc
+            moves.append((bus, name, sid, target, current, duration))
+
+        def verify():
+            for bus, name, sid, target, _, _ in moves:
+                position = bus.read_position(sid)
+                if (
+                    position is None
+                    or not 0 <= position <= servo_setup.MAX_UNIT
+                    or abs(position - target) > 5
+                    or bus.read_loaded(sid) is not True
+                ):
+                    raise RuntimeError(
+                        f"{name} did not hold zero. Expected {target}, read {position}"
+                    )
+                voltage = bus.read_voltage_v(sid)
+                temperature = bus.read_temperature_c(sid)
+                if (
+                    voltage is None
+                    or not 9.6 <= voltage <= 12.6
+                    or temperature is None
+                    or not 0 <= temperature < 80
+                ):
+                    raise RuntimeError(
+                        f"Unsafe or missing servo health for {name}. {voltage} V, {temperature} C"
+                    )
+
+        touched = []
+        try:
+            # Load at the measured pose to avoid jumping to a stale stored goal.
+            # The longest travel time bounds every joint to the setup speed.
+            duration = max(move[-1] for move in moves)
+            for bus, name, sid, _, current, _ in moves:
+                fresh = bus.read_position(sid)
+                if (
+                    fresh is None
+                    or not 0 <= fresh <= servo_setup.MAX_UNIT
+                    or abs(fresh - current) > 5
+                ):
+                    raise RuntimeError(
+                        f"{name} moved during preflight. Secure WR2 and retry."
+                    )
+                touched.append((bus, name, sid))
+                servo_setup.load_at_position(bus, sid, fresh)
+            print(
+                f"Moving {len(moves)} servos to their measured zeros over {duration / 1000:.1f}s.",
+                flush=True,
+            )
+            for bus, _, sid, target, _, _ in moves:
+                bus.move(sid, target, duration)
+            sleep(duration / 1000 + 0.25)
+            verify()
+            print(
+                "All servo zeros verified. Keep WR2 supported until torque is released.",
+                flush=True,
+            )
+            # The interactive Pi command runs on the main thread. Never leave
+            # torque enabled indefinitely at a prompt or on a lost connection.
+            previous = signal.signal(signal.SIGALRM, _hold_timeout)
+            try:
+                signal.alarm(90)
+                yield verify
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, previous)
+        finally:
+            errors = []
+            for bus, name, sid in reversed(touched):
+                try:
+                    servo_setup.unload_servo(bus, sid)
+                except Exception as exc:
+                    errors.append(f"{name} (ID {sid}) {exc}")
+            if errors:
+                raise UnloadError(
+                    "Cut motor power. Unload unconfirmed for " + ", ".join(errors)
+                )
+            if touched:
+                print("Servo torque released.", flush=True)

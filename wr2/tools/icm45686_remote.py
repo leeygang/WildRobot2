@@ -24,6 +24,9 @@ SOURCES = (
     "wr2/tools/icm45686_fit.py",
     "wr2/tools/setup_imu.py",
     "wr2/tools/servo_setup.py",
+    "wr2/tools/servo_zero.py",
+    "wr2/actuation/htd45h.py",
+    "wr2/descriptions/wr2/motors.yml.example",
     "wr2/sensing/icm45686.py",
     "wr2/sensing/icm45686_imu.py",
     "wr2/sensing/imu.py",
@@ -32,9 +35,9 @@ SOURCES = (
 )
 
 
-def run_wizard(host, *, restart=False, resume=False, dry_run=False):
-    if restart and resume:
-        raise ValueError("Choose either --resume or --restart")
+def run_wizard(host, *, restart=False, resume=False, dry_run=False, one_test=False):
+    if restart and (resume or one_test):
+        raise ValueError("--restart cannot be combined with --resume or --one-test")
     remote = Remote(host=host)
     sha = git(ROOT, "rev-parse", "HEAD")
     if git(ROOT, "status", "--porcelain", "--", *SOURCES):
@@ -55,14 +58,19 @@ def run_wizard(host, *, restart=False, resume=False, dry_run=False):
         output=str(output),
         restart=restart,
         resume=resume,
+        one_test=one_test,
     )
     if dry_run:
         print(json.dumps(manifest, indent=2))
         return 0
     print(
-        f"Connecting to {remote.target}. Keep motor power off and the Pi powered.",
+        f"Connecting to {remote.target}. Keep motor power off until prompted.",
         flush=True,
     )
+    if one_test:
+        print(
+            "One-test mode moves all servos to zero before a selected test. Support WR2 securely."
+        )
     facts = remote.preflight()
     if not all(facts.get(k) for k in ("git", "repository", "uv", "spi", "access")):
         raise LoopError("Pi Git, runtime or SPI prerequisites missing")
@@ -105,11 +113,33 @@ def run_wizard(host, *, restart=False, resume=False, dry_run=False):
         args.append("--restart")
     if resume:
         args.append("--resume")
+    if one_test:
+        args.append("--one-test")
     # Inherit the terminal for the physical level and directed-motion prompts.
     command = "cd " + shlex.quote(str(source)) + " && exec " + shlex.join(args)
     status = subprocess.run(
         ["ssh", *remote.options, "-t", remote.target, command]
     ).returncode
+    if one_test:
+        if status in (0, 1, 130):
+            runs = remote.python(
+                "from pathlib import Path; import sys; "
+                "print(' '.join(p.parent.name for p in Path(sys.argv[1]).glob('verify_*/summary.json')))",
+                output,
+            )
+            for name in runs.split():
+                if not name.startswith("verify_") or not name[7:].isdigit():
+                    raise LoopError("Unexpected verification folder")
+                (local / name).mkdir()
+                for artifact in ("summary.json", "samples.json"):
+                    remote.copy(
+                        local / name / artifact,
+                        str(output / name / artifact),
+                        download=True,
+                    )
+            if runs:
+                print(f"Verification files saved to {local}")
+        return status
     if (
         status in (0, 1)
         and remote.python(
