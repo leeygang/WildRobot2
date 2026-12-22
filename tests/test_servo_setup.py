@@ -955,9 +955,59 @@ def test_continuous_move_failed_readback_unloads():
 
 
 @pytest.mark.parametrize(
-    "positions", [[506, 506, 506, 506, 506], [506, 512, 512, 512, 512]]
+    "positions",
+    [
+        [497, 494, 494, 494],  # Recorded right hip pitch, ID 20.
+        [496, 486, 497, 494, 494, 494],  # One miss resets the streak.
+        [None, 491, 491, 491],  # Missing position with healthy torque and power.
+        [497] * 17 + [496, 491, 486],  # Final three reads of retry 3.
+    ],
 )
-def test_move_failure_diagnostics_preserve_initial_failure(positions):
+def test_settling_requires_three_consecutive_good_reads_without_reissuing_move(
+    positions, capsys
+):
+    bus = FakeBus((20,))
+    bus.loaded = True
+    readings = iter(positions)
+    bus.read_position = lambda sid: next(readings)
+    sleeps = []
+    servo_setup.apply_position_move(bus, 20, 491, 535, 528, sleeps.append)
+    assert list(readings) == []
+    assert sleeps == pytest.approx([0.778] + [0.1] * (len(positions) - 1))
+    assert bus.writes == [("move", 20, 491, 528)]
+    output = capsys.readouterr().out
+    assert f"target=491, measured={positions[-1]}" in output
+    assert output.count("Verification retry") == (len(positions) - 1) // 5
+
+
+@pytest.mark.parametrize(
+    "fault", ["torque", "voltage", "temperature", "invalid_position"]
+)
+def test_settling_stops_immediately_on_fault_and_unloads(fault):
+    bus = FakeBus()
+    sleeps = []
+
+    def wait(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 2:
+            if fault == "torque":
+                bus.loaded = False
+            elif fault == "voltage":
+                bus.voltage = 9.5
+            elif fault == "temperature":
+                bus.temperature = 80
+            else:
+                bus.positions[7] = -1
+
+    with pytest.raises(RuntimeError, match="feedback for servo 7"):
+        servo_setup.move_servo(bus, 7, "test", replies(["510"]), wait)
+    assert sleeps == [0.75, 0.1]
+    assert bus.writes[-1] == ("loaded", 7, False)
+    assert not bus.loaded
+
+
+@pytest.mark.parametrize("positions", [[506] * 20, [506, 512, 512] * 6 + [506, 506]])
+def test_move_failure_diagnostics_after_three_retries(positions, capsys):
     bus = FakeBus()
     bus.loaded = True
     readings = iter(positions)
@@ -971,7 +1021,9 @@ def test_move_failure_diagnostics_preserve_initial_failure(positions):
     assert "stored_move=(512, 500)" in message
     assert "torque_on=True" in message
     assert "voltage_v=11.1" in message and "temperature_c=25" in message
-    assert sleeps == [0.75, 0.1, 0.1, 0.1, 0.1]
+    assert "retries=3" in message
+    assert capsys.readouterr().out.count("Verification retry") == 3
+    assert sleeps == [0.75] + [0.1] * 19
     assert bus.writes == [("move", 7, 512, 500)]
 
 

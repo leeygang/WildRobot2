@@ -95,26 +95,13 @@ def hold_zero(targets, *, bus_factory=None, sleep=time.sleep):
 
         def verify():
             for bus, name, sid, target, _, _ in moves:
-                position = bus.read_position(sid)
+                position, _, _ = servo_setup.read_position_feedback(bus, sid)
                 if (
                     position is None
-                    or not 0 <= position <= servo_setup.MAX_UNIT
-                    or abs(position - target) > 5
-                    or bus.read_loaded(sid) is not True
+                    or abs(position - target) > servo_setup.POSITION_TOLERANCE
                 ):
                     raise RuntimeError(
                         f"{name} did not hold zero. Expected {target}, read {position}"
-                    )
-                voltage = bus.read_voltage_v(sid)
-                temperature = bus.read_temperature_c(sid)
-                if (
-                    voltage is None
-                    or not 9.6 <= voltage <= 12.6
-                    or temperature is None
-                    or not 0 <= temperature < 80
-                ):
-                    raise RuntimeError(
-                        f"Unsafe or missing servo health for {name}. {voltage} V, {temperature} C"
                     )
 
         touched = []
@@ -141,7 +128,9 @@ def hold_zero(targets, *, bus_factory=None, sleep=time.sleep):
             for bus, _, sid, target, _, _ in moves:
                 bus.move(sid, target, duration)
             sleep(duration / 1000 + 0.25)
-            verify()
+            servo_setup.wait_for_settled_positions(
+                [(bus, sid, target) for bus, _, sid, target, _, _ in moves], sleep
+            )
             print(
                 "All servo zeros verified. Keep WR2 supported until torque is released.",
                 flush=True,

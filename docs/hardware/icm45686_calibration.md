@@ -58,8 +58,11 @@ All three USB buses must be mapped and all 21 `zero_unit` values measured.
 The menu lists missing zeros and blocks motion if any are unset. Use
 [servo setup option 4](servo_setup.md#calibrate-the-unit-for-joint-zero) to
 measure them. The menu uses the existing HTD-45H setup speed, position mode,
-health and angle-limit checks. It verifies every joint within five encoder
-units. If release cannot be verified, cut motor power.
+health and angle-limit checks. After the move, all joints must be within
+five encoder units for three consecutive sweeps. The menu uses the same
+[settling window and three verification retries](servo_setup.md#calibrate-the-unit-for-joint-zero)
+as servo setup. Drift checks before and after the level capture still fail
+immediately. If release cannot be verified, cut motor power.
 
 ToddlerBot's `tools/calibrate_zero.py` stores joint zero positions separately
 from IMU alignment. WR2 follows the same separation. During leveling it sends

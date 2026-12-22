@@ -119,13 +119,25 @@ position-mode, health and encoder-readback checks apply to each move.
 The target only advances after a successful move; rejected targets leave it
 unchanged. These keys operate on raw units independently of the shared direction.
 
-If position verification fails, the error includes the torque state, voltage,
-temperature and `stored_move=(target_units, duration_ms)` read from the servo.
-While torque is on, it also collects four extra position samples with 100 ms
-pauses to help distinguish a persistent offset from settling or a transient
-readback. These are diagnostics; the original failure still unloads the servos
-and leaves unsaved calibration unchanged. Voltage is a post-move snapshot and
-does not exclude a brief supply dip during movement.
+After a move, options 2 and 4 wait for the commanded duration plus 250 ms.
+Verification requires **three consecutive readings within ±5 units** (±1.2°).
+The initial window allows five readings, with 100 ms between checks. A missing
+position or a miss resets the consecutive count. For example, at target 491,
+`497 → 494 → 494 → 494` passes on the fourth reading.
+
+If the first window ends without three good readings, verification retries
+up to three times, with five readings per retry. The servo keeps its existing
+target. A streak can continue across windows. The maximum is 20 readings
+and 1.9 s of additional pauses, plus USB transaction time. A torque fault,
+invalid encoder value or missing or unsafe voltage or temperature stops the
+move immediately. On exhaustion the tool reports the position history, torque,
+voltage, temperature and stored command when available, then unloads without
+saving. Pressing `s` still requires an immediate in-tolerance readback.
+
+The 100 ms interval follows WildRobot's `runtime/scripts/calibrate.py` read
+retry cadence. The settling requirement comes from the observed WR2 right
+hip pitch response. ToddlerBot's Dynamixel zero capture uses a different
+motor interface. These checks apply only to setup and calibration.
 
 For example, starting from a saved or nominal target of 500, `a`, `a`, `A`, `s` saves:
 

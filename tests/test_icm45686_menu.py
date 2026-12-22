@@ -187,6 +187,31 @@ def test_relevel_holds_every_measured_zero_and_saves_only_on_s(rig, monkeypatch)
     assert run_menu(path, commands())
 
 
+def test_zero_move_waits_for_all_joints_together_without_repeating_commands(rig):
+    _, config, buses = rig
+    targets = servo_zero.zero_targets(config)
+    port, _, sid, target = targets[-1]
+    bus = buses[port]
+    original = bus.read_position
+    positions = iter([target + 6] * 5 + [target + 3] * 3)
+
+    def read_position(servo_id):
+        if servo_id == sid and original(sid) == target:
+            return next(positions)
+        return original(servo_id)
+
+    bus.read_position = read_position
+    sleeps = []
+    with servo_zero.hold_zero(targets, sleep=sleeps.append):
+        assert list(positions) == []
+        assert sleeps[1:] == [0.1] * 7
+        assert all(
+            len([cmd for cmd in b.commands if cmd[0] == "move"]) == 2 * len(b.pos)
+            for b in buses.values()
+        )
+    assert all(not b.enabled and b.closed for b in buses.values())
+
+
 def test_menu_reuses_wizard_poses_and_preserves_them_across_save(rig, monkeypatch):
     path, config, buses = rig
     config["imu"]["calibration"].update(accel_bias_m_s2=None, accel_scale=None)

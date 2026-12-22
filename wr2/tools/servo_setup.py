@@ -25,6 +25,11 @@ TEMPLATE = DESCRIPTION_ROOT / "wr2" / "motors.yml.example"
 TRAVEL_DEG = 240.0
 MAX_UNIT = 1000
 MOVE_SPEED_DEG_S = 20.0  # WildRobot's isolated-servo setup speed.
+POSITION_TOLERANCE = 5  # HTD-45H encoder units, inclusive.
+SETTLE_INTERVAL_S = 0.1
+SETTLE_SAMPLES = 5
+STABLE_READINGS = 3
+VERIFY_RETRIES = 3
 
 
 def detect_usb_serial_ports():
@@ -293,33 +298,72 @@ def load_at_position(bus, servo_id, current):
         raise RuntimeError("Could not verify torque enable")
 
 
+def read_position_feedback(bus, sid):
+    """Only missing or off-target positions can be retried during settling."""
+    measured = bus.read_position(sid)
+    loaded = bus.read_loaded(sid)
+    voltage = bus.read_voltage_v(sid)
+    temperature = bus.read_temperature_c(sid)
+    if (
+        loaded is not True
+        or voltage is None
+        or not 9.6 <= voltage <= 12.6
+        or temperature is None
+        or not 0 <= temperature < 80
+        or (measured is not None and not 0 <= measured <= MAX_UNIT)
+    ):
+        raise RuntimeError(
+            f"Unsafe or missing feedback for servo {sid}: torque_on={loaded}, "
+            f"voltage_v={voltage}, temperature_c={temperature}, measured={measured}"
+        )
+    return measured, voltage, temperature
+
+
+def wait_for_settled_positions(targets, sleep_fn):
+    """Verify one move or a group of moves without resending any commands."""
+    samples = {sid: [] for _, sid, _ in targets}
+    stable = 0
+    for attempt in range(VERIFY_RETRIES + 1):
+        for index in range(SETTLE_SAMPLES):
+            if attempt or index:
+                sleep_fn(SETTLE_INTERVAL_S)
+            all_in_range = True
+            for bus, sid, target in targets:
+                measured, voltage, temperature = read_position_feedback(bus, sid)
+                samples[sid].append(measured)
+                if measured is None or abs(measured - target) > POSITION_TOLERANCE:
+                    all_in_range = False
+                    last_miss = bus, sid, target, voltage, temperature
+            # Carry a consecutive run across retry boundaries, but never across a miss.
+            stable = stable + 1 if all_in_range else 0
+            if stable == STABLE_READINGS:
+                return {sid: readings[-1] for sid, readings in samples.items()}
+        if attempt < VERIFY_RETRIES:
+            _, sid, target, _, _ = last_miss
+            print(
+                f"Servo {sid} still settling at target {target}. "
+                f"Verification retry {attempt + 1}/{VERIFY_RETRIES}.",
+                flush=True,
+            )
+
+    bus, sid, target, voltage, temperature = last_miss
+    try:
+        diagnostic = f"stored_move={bus.read_move_time(sid)}"
+    except Exception as exc:
+        diagnostic = f"diagnostic_error={exc}"
+    raise RuntimeError(
+        f"Position verification failed: target={target}, measured={samples[sid][-1]}; "
+        f"servo_id={sid}, torque_on=True, position_samples={samples[sid]}, "
+        f"{diagnostic}, voltage_v={voltage}, temperature_c={temperature}, retries={VERIFY_RETRIES}, "
+        f"consecutive_good_checks={stable}/{STABLE_READINGS}"
+    )
+
+
 def apply_position_move(bus, servo_id, target, current, duration_ms, sleep_fn):
     load_at_position(bus, servo_id, current)
     bus.move(servo_id, target, duration_ms)
     sleep_fn(duration_ms / 1000 + 0.25)
-    measured = bus.read_position(servo_id)
-    loaded = bus.read_loaded(servo_id)
-    if measured is None or abs(measured - target) > 5 or loaded is not True:
-        samples = [measured]
-        diagnostics = {
-            "servo_id": servo_id,
-            "torque_on": loaded,
-            "position_samples": samples,
-        }
-        try:
-            diagnostics["stored_move"] = bus.read_move_time(servo_id)
-            diagnostics["voltage_v"] = bus.read_voltage_v(servo_id)
-            diagnostics["temperature_c"] = bus.read_temperature_c(servo_id)
-            if loaded is True:
-                for _ in range(4):
-                    sleep_fn(0.1)
-                    samples.append(bus.read_position(servo_id))
-        except Exception as exc:
-            diagnostics["diagnostic_error"] = str(exc)
-        details = ", ".join(f"{name}={value}" for name, value in diagnostics.items())
-        raise RuntimeError(
-            f"Position verification failed: target={target}, measured={measured}; {details}"
-        )
+    measured = wait_for_settled_positions([(bus, servo_id, target)], sleep_fn)[servo_id]
     print(
         f"Confirmed position for servo {servo_id}: target={target}, measured={measured}, error={measured - target} units; torque is on."
     )
@@ -422,7 +466,8 @@ def calibrate_unit(buses, config, config_path, input_fn, sleep_fn):
                 measured = bus.read_position(servo_id)
                 if (
                     measured is None
-                    or abs(measured - target) > 5
+                    or not 0 <= measured <= MAX_UNIT
+                    or abs(measured - target) > POSITION_TOLERANCE
                     or bus.read_loaded(servo_id) is not True
                 ):
                     raise RuntimeError(
