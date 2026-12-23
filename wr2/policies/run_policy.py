@@ -15,7 +15,7 @@ import numpy as np
 from wr2.policies.bundle import OnnxPolicy, PolicyBundle
 from wr2.policies.walk import WalkPolicy
 from wr2.sim.interface import RobotObservation, _vector
-from wr2.sim.real_world import HardwareBuild, RealWorld
+from wr2.sim.real_world import HardwareBuild, RealWorld, startup_target
 
 
 def json_value(value):
@@ -169,23 +169,20 @@ def run_trial(
         backend.start()
         initial = backend.wait_ready()
         initial.validate(len(c.actuator_names))
+        start_position = initial.joint_position_rad.copy()
         if not read_only:
-            if np.any(initial.joint_position_rad < c.lower_rad) or np.any(
-                initial.joint_position_rad > c.upper_rad
-            ):
-                raise RuntimeError(
-                    "Initial measured pose is outside the safe joint range"
-                )
+            start_position = startup_target(c, start_position)
             if (
                 np.arccos(np.clip(-initial.projected_gravity_torso[2], -1, 1))
                 >= max_tilt_rad
             ):
                 raise RuntimeError("Initial torso tilt exceeds the configured limit")
-            backend.arm()
+            held = backend.arm()
+            if held is not None:
+                start_position = held
             state = "prepare"
         else:
             policy.reset()
-        start_position = initial.joint_position_rad.copy()
         previous_target = start_position.copy()
         for index in range(max_steps + (0 if read_only else prepare_steps)):
             start = clock()

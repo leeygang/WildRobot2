@@ -23,7 +23,7 @@ class ServoCalibration:
             raise ValueError(f"Target for {self.name} exceeds electrical servo limits")
         return value
 
-    def safe_units(self, radians, resolution, lower_rad, upper_rad):
+    def unit_limits(self, resolution, lower_rad, upper_rad):
         boundaries = [
             self.zero_unit + self.direction * q / resolution
             for q in (lower_rad, upper_rad)
@@ -32,6 +32,10 @@ class ServoCalibration:
         upper = min(1000, int(np.floor(max(boundaries))))
         if lower > upper:
             raise ValueError(f"No safe electrical command for {self.name}")
+        return lower, upper
+
+    def safe_units(self, radians, resolution, lower_rad, upper_rad):
+        lower, upper = self.unit_limits(resolution, lower_rad, upper_rad)
         return int(np.clip(self.units(radians, resolution), lower, upper))
 
 
@@ -69,6 +73,8 @@ class ServoWorker:
         self.last_write_s = None
         self.last_queue_latency_s = 0.0
         self.last_write_latency_s = 0.0
+        # Enabled only for the bounded supported command-delivery test.
+        self.delivery_trace = None
         self.replaced_targets = 0
         self.write_commands = 0
         self.duplicate_writes_skipped = 0
@@ -156,15 +162,19 @@ class ServoWorker:
                     pending, self.pending = self.pending, None
                     last_submit = self.last_submit_s
                 if arm_target is not None:
-                    # Load at the measured pose, avoiding an old stored goal on torque enable.
+                    # Stage the nearest legal hold, avoiding a stale stored goal on enable.
                     self.armed = True
                     for index, (motor, units) in enumerate(
                         zip(self.motors, arm_target)
                     ):
+                        if self.stop_event.is_set():
+                            return
                         self.bus.move(motor.servo_id, units, self.move_time_ms)
                         with self.lock:
                             self.last_sent[motor.servo_id] = units
                             self.write_commands += 1
+                        if self.stop_event.is_set():
+                            return
                         self.bus.set_loaded(motor.servo_id, True)
                         if self.bus.read_loaded(motor.servo_id) is not True:
                             raise RuntimeError(
@@ -185,6 +195,7 @@ class ServoWorker:
                 if pending is not None:
                     units, submitted = pending
                     delivery_start = time.monotonic()
+                    writes_before = self.write_commands
                     if delivery_start - submitted > self.command_timeout_s:
                         raise RuntimeError("Queued command expired")
                     for motor, value in zip(self.motors, units):
@@ -204,6 +215,16 @@ class ServoWorker:
                         self.last_write_s = time.monotonic()
                         self.last_queue_latency_s = delivery_start - submitted
                         self.last_write_latency_s = self.last_write_s - delivery_start
+                        if self.delivery_trace is not None:
+                            self.delivery_trace.append(
+                                dict(
+                                    submit_s=submitted,
+                                    start_s=delivery_start,
+                                    finish_s=self.last_write_s,
+                                    writes=self.write_commands - writes_before,
+                                    units=units,
+                                )
+                            )
                 motor = self.motors[cursor]
                 begin = time.monotonic()
                 position = self.bus.read_position(motor.servo_id)

@@ -242,7 +242,63 @@ actions are not sent to hardware; it is a timing test, not a balance evaluation.
 They never enable, disable or move servos, including on exit. Fresh valid
 encoder, gyro/quaternion and health samples are required before startup succeeds.
 
-### 3. Supported trials on the Pi, only after qualification
+### 3. Supported command delivery from the Mac
+
+The read-only pass checks the input side. The optional delivery stage
+measures command queuing, serial write completion, encoder response and
+torque release using the installed boards. **This stage moves all 19 servos.**
+
+Secure the torso in a rigid support that carries the robot's weight with
+both feet clear. Allow the limbs and waist to move freely and support
+them through torque release. Keep a physical power cutoff within reach.
+Stop other servo and IMU programs. Start with the servo supply on and
+torque off. Keep the separately controlled head and neck at home.
+
+```bash
+uv run --extra dev python -m wr2.tools.qualify_runtime --host wrdev.local --delivery
+```
+
+Add `--dry-run` for a local preview with no SSH or hardware access. Without
+`--delivery` the original command stays read-only.
+
+1. The Mac collects a fresh 1,500-tick read-only run using the same pinned
+   code, bundle and hardware snapshot as the delivery test. Failure stops
+   the sequence. The Pi checks the bus owners, servo IDs, position modes,
+   configured travel limits and torque-off state.
+2. Inspect the fixture. Press **Enter** to cancel or type **ARM** and press
+   Enter to authorize the single movement. There are no prompts while
+   torque is enabled. Cut power immediately on unexpected motion.
+3. WR2 holds the nearest legal position for 1 s, moves each joint 10 units
+   (2.4°) toward the interior of its allowed range over 0.2 s, holds for
+   1 s, returns over 0.2 s and holds for 1 s. The workers then release and
+   verify torque. The walking policy runs to exercise inference load. Only
+   the fixed test trajectory supplies commands.
+
+Passive encoder readings can lie just outside the model's command range.
+The recorded resting pose needed at most one encoder unit of correction.
+WR2 preserves the measured observations and projects the first hold into
+the model and electrical limits before enabling torque. A correction
+larger than the trained step limit is rejected. This short test also
+limits initial correction to the existing five-unit setup tolerance
+(1.2°). Reposition the supported robot with power off if the pose fails
+preflight. The total displacement from the passive pose can reach 3.6°.
+
+The test uses one raw unit per 20 ms tick (12°/s), below WR2's 20°/s
+setup speed. It checks the last three distinct encoder readings during
+each hold against the five-unit tolerance and requires measurable travel
+in both directions. The workers record actual writes and duplicate holds
+separately. Missing or replaced batches, failed release, and moving batches
+that take longer than one control period from submission to write completion
+fail the test. The normal tilt, health, freshness and loop checks apply.
+
+Review `delivery.json` alongside the read-only `summary.json` in the Mac
+session directory. Check `passed`, `release_verified`, the per-bus timing
+maxima, and the measured positions for all three holds. The detailed
+`delivery_trace` timestamps measure host queueing and serial writes.
+Encoder readings show the mechanical response separately. A pass covers
+this small supported motion only. It leaves `timing.qualified` unchanged.
+
+### 4. Supported trials on the Pi, only after qualification
 
 **A read-only pass leaves `timing.qualified` false.** It cannot establish
 loaded write latency or physical command delivery. Review those measurements

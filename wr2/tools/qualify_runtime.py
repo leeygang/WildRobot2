@@ -1,4 +1,4 @@
-"""Run the WR2 50 Hz read-only policy check on the Pi and review it on the Mac."""
+"""Run WR2 read-only timing and optionally a supported command test from the Mac."""
 
 import argparse
 from datetime import datetime, timezone
@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 
 import numpy as np
 
@@ -20,6 +21,7 @@ STEPS = 1500
 DEFAULT_BUNDLE = Path("results/runtime/wr2_cad20261220_restored40m")
 SOURCES = launcher.SOURCES + (
     "wr2/tools/qualify_runtime.py",
+    "wr2/tools/qualify_delivery.py",
     "wr2/actuation/servo_worker.py",
     "wr2/policies/bundle.py",
     "wr2/policies/run_policy.py",
@@ -151,7 +153,7 @@ def summarize(path, build, contract, steps=STEPS):
     )
 
 
-def run(host, bundle_path, dry_run=False):
+def run(host, bundle_path, dry_run=False, delivery=False):
     bundle = PolicyBundle.load(bundle_path)
     root = launcher.ROOT
     if git(root, "status", "--porcelain", "--", *SOURCES):
@@ -188,10 +190,20 @@ def run(host, bundle_path, dry_run=False):
         bundle=bundle.manifest,
         source_hashes={p: digest(root / p) for p in SOURCES},
     )
+    if delivery:
+        manifest["delivery_command"] = [
+            ".venv/bin/python",
+            "-m",
+            "wr2.tools.qualify_delivery",
+            "--session",
+            str(output),
+        ]
     if dry_run:
         HardwareBuild.load(root / "wr2/descriptions/wr2/motors.yml", bundle.contract)
         print(json.dumps(manifest, indent=2))
         return 0
+    if delivery and not sys.stdin.isatty():
+        raise LoopError("Use an attended terminal for the powered delivery test")
     print(
         f"Read-only run on {remote.target}. Support WR2, power the servos and stop other controllers.",
         flush=True,
@@ -249,10 +261,45 @@ def run(host, bundle_path, dry_run=False):
     write_json(local / "summary.json", result)
     print(json.dumps(result, indent=2))
     print(f"Pi checkout {source}\nPi bundle {output / 'bundle'}")
+    if not result["passed"]:
+        return 1
+    if not delivery:
+        print("Read-only check complete. Torque was not enabled.")
+        return 0
     print(
-        "Review the read-only result before any motion. This command never enables arming."
+        "Read-only check passed. The supported test requires confirmation on the Pi.",
+        flush=True,
     )
-    return 0 if result["passed"] else 1
+    command = (
+        "cd "
+        + shlex.quote(str(source))
+        + " && exec "
+        + shlex.join(manifest["delivery_command"])
+    )
+    status = subprocess.run(
+        ["ssh", *remote.options, "-t", remote.target, command]
+    ).returncode
+    path = local / "delivery.json"
+    if (
+        remote.python(
+            "from pathlib import Path; import sys; p=Path(sys.argv[1]); print(int(p.is_file() and p.stat().st_size>0))",
+            output / path.name,
+        )
+        != "1"
+    ):
+        raise LoopError(
+            "No delivery report. Check the Pi output and confirm torque is off."
+        )
+    remote.copy(path, str(output / path.name), download=True)
+    report = json.loads(path.read_text())
+    print(
+        json.dumps(
+            {k: v for k, v in report.items() if k not in ("ticks", "delivery_trace")},
+            indent=2,
+        )
+    )
+    print(f"Saved {path}. Review before standing. No arming permission was changed.")
+    return 0 if status == 0 and report["passed"] and report["release_verified"] else 1
 
 
 def main():
@@ -260,13 +307,18 @@ def main():
     parser.add_argument("--host", default="wrdev.local")
     parser.add_argument("--bundle", type=Path, default=DEFAULT_BUNDLE)
     parser.add_argument(
+        "--delivery",
+        action="store_true",
+        help="After a fresh read-only pass, offer an attended powered 2.4-degree out-and-back on all 19 servos",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Check the local bundle and mapping without SSH",
     )
     args = parser.parse_args()
     try:
-        raise SystemExit(run(args.host, args.bundle, args.dry_run))
+        raise SystemExit(run(args.host, args.bundle, args.dry_run, args.delivery))
     except (
         LoopError,
         OSError,
@@ -274,7 +326,7 @@ def main():
         KeyError,
         subprocess.SubprocessError,
     ) as exc:
-        parser.exit(1, f"Read-only qualification failed. {exc}\n")
+        parser.exit(1, f"Runtime qualification failed. {exc}\n")
 
 
 if __name__ == "__main__":

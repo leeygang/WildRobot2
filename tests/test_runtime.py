@@ -964,6 +964,258 @@ def test_supported_stand_holds_home_without_invoking_walking_policy(contract):
         )
 
 
+def test_startup_accepts_real_encoder_offsets_without_modifying_feedback(contract):
+    backend, log = MockBackend(contract), Log()
+    policy = WalkPolicy(contract, Actor(), action_delay_steps=0)
+    for name, sign in (
+        ("left_knee_pitch", 1),
+        ("right_knee_pitch", -1),
+        ("right_shoulder_roll", 1),
+    ):
+        backend.position[contract.actuator_names.index(name)] = (
+            sign * contract.command_resolution_rad
+        )
+    raw = backend.position.copy()
+    run_trial(
+        policy,
+        backend,
+        [0, 0, 0],
+        max_steps=3,
+        stand_only=True,
+        logger=log,
+        realtime=False,
+    )
+    ticks = [r for r in log.records if r["event"] == "tick"]
+    np.testing.assert_array_equal(ticks[0]["joint_position_rad"], raw)
+    previous = raw
+    for tick in ticks:
+        target = tick["target_rad"]
+        assert np.all(target >= contract.lower_rad) and np.all(
+            target <= contract.upper_rad
+        )
+        assert np.max(np.abs(target - previous)) <= contract.max_target_step_rad + 1e-7
+        previous = target
+
+
+def test_startup_refuses_jump_beyond_existing_slew_limit(contract):
+    backend = MockBackend(contract)
+    backend.position[contract.actuator_names.index("left_knee_pitch")] = (
+        contract.max_target_step_rad + contract.command_resolution_rad
+    )
+    backend.arm = lambda: pytest.fail("Armed outside the reachable start range")
+    with pytest.raises(RuntimeError, match="left_knee_pitch"):
+        run_trial(
+            WalkPolicy(contract, Actor(), action_delay_steps=0),
+            backend,
+            [0, 0, 0],
+            max_steps=1,
+            logger=Log(),
+            realtime=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "cancel",
+        "bad_limit",
+        "tilt",
+        "stuck",
+        "late",
+        "replaced",
+        "interrupt",
+        "unload",
+    ],
+)
+def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
+    contract, tmp_path, monkeypatch, fault
+):
+    import yaml
+    from wr2.tools import qualify_delivery as delivery
+
+    config = make_hardware(contract, -1).config
+    config["timing"]["qualified"] = False
+    offsets = {
+        "left_knee_pitch": (495, -1),
+        "right_knee_pitch": (525, 1),
+        "right_shoulder_roll": (139, -1),
+    }
+    for name, (zero, _) in offsets.items():
+        config["motors"][name]["zero_unit"] = zero
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    build = HardwareBuild.load(path, contract)
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(time, "monotonic", lambda: clock.now)
+
+    class Worker:
+        error = None
+        armed = closed = False
+        delivery_trace = None
+        replaced_targets = int(fault == "replaced")
+
+        def __init__(self, motors):
+            self.motors = motors
+            self.arm_done = threading.Event()
+            self.pos = np.array(
+                [round(m.zero_unit) + offsets.get(m.name, (0, 0))[1] for m in motors]
+            )
+
+        def start(self):
+            pass
+
+        def snapshot(self):
+            n = len(self.pos)
+            return dict(
+                position_units=self.pos.copy(),
+                position_time_s=np.full(n, clock.now),
+                velocity_units_s=np.zeros(n),
+                health_time_s=np.full((n, 3), clock.now),
+                health=np.tile([29, 12, int(self.armed)], (n, 1)),
+            )
+
+        def arm(self, hold):
+            for motor, value in zip(self.motors, hold):
+                if motor.name in offsets:
+                    assert value == offsets[motor.name][0]
+            self.pos = np.asarray(hold)
+            self.arm_done.set()
+            self.armed = True
+
+        def submit(self, units):
+            writes = int(np.count_nonzero(self.pos != units))
+            self.delivery_trace.append(
+                dict(
+                    units=units,
+                    writes=writes,
+                    submit_s=clock.now,
+                    start_s=clock.now + 0.001,
+                    finish_s=clock.now + (0.030 if fault == "late" else 0.005),
+                )
+            )
+            if fault == "interrupt":
+                raise KeyboardInterrupt()
+            if fault != "stuck":
+                self.pos = np.asarray(units)
+
+        def stop(self):
+            self.armed = False
+
+        def join(self):
+            self.closed = True
+            if fault == "unload":
+                raise RuntimeError("unverified torque release")
+
+    workers = {k: Worker(v) for k, v in build.boards.items()}
+    quat = (
+        np.array([0.0, 1.0, 0.0, 0.0])
+        if fault == "tilt"
+        else np.array([1.0, 0.0, 0.0, 0.0])
+    )
+    imu = SimpleNamespace(
+        start=lambda: None,
+        close=lambda: None,
+        error=None,
+        read=lambda: ImuReading(quat, np.zeros(3), clock.now, clock.now),
+    )
+    backend = RealWorld(contract, build, workers=workers, imu=imu)
+    limits = {name: (0, 1000) for name in config["motors"]}
+    if fault == "bad_limit":
+        limits["left_knee_pitch"] = (500, 1000)
+    actor = Actor()
+    result = delivery.run_check(
+        backend,
+        WalkPolicy(contract, actor, action_delay_steps=0),
+        limits,
+        confirm=lambda _: "" if fault == "cancel" else "ARM",
+        clock=time.monotonic,
+        sleep=lambda dt: setattr(clock, "now", clock.now + dt),
+    )
+    assert result["passed"] == (fault is None), result["errors"]
+    assert result["shutdown_complete"] == (fault != "unload")
+    assert all(w.closed and not w.armed for w in workers.values())
+    assert not build.timing_qualified and not backend.armed
+    if fault in ("bad_limit", "tilt", "cancel"):
+        assert all(not w.arm_done.is_set() for w in workers.values())
+    if fault is None:
+        assert actor.index == delivery.STEPS + 1
+        assert result["release_verified"]
+        for role, worker in workers.items():
+            assert result["metrics"][role]["moving_batches"] == 20
+            trajectory = np.array([b["units"] for b in worker.delivery_trace])
+            assert (np.ptp(trajectory, axis=0) == 10).all()
+            assert np.abs(np.diff(trajectory, axis=0)).max() == 1
+            np.testing.assert_array_equal(trajectory[0], trajectory[-1])
+        assert not yaml.safe_load(path.read_text())["timing"]["qualified"]
+
+
+@pytest.mark.parametrize(
+    "request_motion, passed, launch",
+    [(False, True, False), (True, False, False), (True, True, True)],
+)
+def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
+    tmp_path, monkeypatch, request_motion, passed, launch
+):
+    from wr2.tools import qualify_runtime as runtime
+
+    calls = []
+
+    class Pi:
+        target = "fixture"
+        repository = "/fixture"
+        options = []
+
+        def python(self, *_):
+            return "1"
+
+        def copy(self, local, remote, download=False):
+            if download and local.name == "delivery.json":
+                local.write_text(json.dumps({"passed": True, "release_verified": True}))
+
+    def ssh(args):
+        calls.append(args)
+        return SimpleNamespace(returncode=0)
+
+    bundle = SimpleNamespace(root=tmp_path, manifest={}, contract=object())
+    config = {
+        "imu": {
+            "sensor": "icm45686",
+            "level_quat_wxyz": [1, 0, 0, 0],
+            "calibration": {
+                "gyro_bias_rad_s": [0] * 3,
+                "accel_bias_m_s2": [0] * 3,
+                "accel_scale": [1] * 3,
+            },
+        }
+    }
+    monkeypatch.setattr(runtime, "Remote", lambda host: Pi())
+    monkeypatch.setattr(
+        runtime, "git", lambda root, cmd, *args: "" if cmd == "status" else "test"
+    )
+    monkeypatch.setattr(runtime, "digest", lambda _: "test")
+    monkeypatch.setattr(runtime.PolicyBundle, "load", lambda _: bundle)
+    monkeypatch.setattr(
+        runtime.HardwareBuild, "load", lambda *_: SimpleNamespace(config=config)
+    )
+    monkeypatch.setattr(runtime.launcher, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        runtime.launcher,
+        "prepare_pi",
+        lambda remote, local, manifest: local.mkdir(parents=True),
+    )
+    monkeypatch.setattr(
+        runtime, "summarize", lambda *_: {"passed": passed, "errors": []}
+    )
+    monkeypatch.setattr(runtime.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(runtime.subprocess, "run", ssh)
+    assert runtime.run("fixture", tmp_path, delivery=request_motion) == int(not passed)
+    assert "--read-only" in calls[0][-1]
+    assert len(calls) == 1 + int(launch)
+    if launch:
+        assert "-t" in calls[1] and "wr2.tools.qualify_delivery" in calls[1][-1]
+
+
 def test_read_only_qualification_requires_real_feedback_and_complete_log(
     contract, tmp_path
 ):

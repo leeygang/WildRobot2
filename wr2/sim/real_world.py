@@ -28,6 +28,23 @@ def positive(value, name):
     return float(value)
 
 
+def startup_target(contract, measured):
+    """Project a passive pose into the command range without hiding real feedback."""
+    target = np.clip(measured, contract.lower_rad, contract.upper_rad).astype(
+        np.float32
+    )
+    delta = np.abs(target - measured)
+    if (
+        not np.isfinite(delta).all()
+        or np.max(delta) > contract.max_target_step_rad + 1e-7
+    ):
+        name = contract.actuator_names[int(np.argmax(delta))]
+        raise RuntimeError(
+            f"Reposition {name} under support. Reaching its limit would exceed one command step"
+        )
+    return target
+
+
 @dataclass(frozen=True)
 class HardwareBuild:
     config: dict
@@ -312,27 +329,50 @@ class RealWorld:
         raise RuntimeError(f"Hardware startup failed: {last_error}")
 
     def arm(self):
+        if not self.build.timing_qualified:
+            raise ValueError(
+                "Installed feedback and command timing must be qualified before arming"
+            )
+        return self._hold_start_pose()
+
+    def _hold_start_pose(self, observation=None):
+        """Stage a safe hold on every bus before enabling any of them."""
         if sensor_kind(self.build.config) == "icm45686":
             imu = self.build.config.get("imu", {})
             if imu.get("axis_map") is None or not IcmCalibration.load(imu).calibrated:
                 raise ValueError(
                     "Measure ICM gyro/accelerometer calibration and robot axes before arming"
                 )
-        if not self.build.timing_qualified:
-            raise ValueError(
-                "Installed feedback and command timing must be qualified before arming"
-            )
-        self.read()
-        for worker in self.workers.values():
-            worker.arm(np.round(worker.snapshot()["position_units"]).astype(int))
+        if observation is None:
+            observation = self.read()
+        if (
+            np.arccos(np.clip(-observation.projected_gravity_torso[2], -1, 1))
+            >= self.build.config["timing"]["max_tilt_rad"]
+        ):
+            raise RuntimeError("Initial torso tilt exceeds the configured limit")
+        c = self.contract
+        start = startup_target(c, observation.joint_position_rad)
+        commands = self._target_units(start)
+        for role, units in commands.items():
+            measured = self.last_diagnostics["buses"][role]["position_units"]
+            if not np.all((measured >= 0) & (measured <= 1000)):
+                raise RuntimeError(f"Invalid initial encoder feedback on {role}")
+            if (
+                np.max(np.abs(measured - units)) * c.command_resolution_rad
+                > c.max_target_step_rad + 1e-7
+            ):
+                raise RuntimeError(
+                    f"Initial encoder correction on {role} exceeds one command step"
+                )
+        for role, worker in self.workers.items():
+            worker.arm(commands[role])
         for worker in self.workers.values():
             if not worker.arm_done.wait(2) or worker.error:
                 raise RuntimeError(f"Arming failed on {worker.name}: {worker.error}")
         self.armed = True
+        return start
 
-    def write_joint_targets(self, target_position_rad):
-        if not self.armed:
-            raise RuntimeError("Robot is not armed")
+    def _target_units(self, target_position_rad):
         c = self.contract
         target = _vector(target_position_rad, len(self.actuator_names), "joint target")
         if np.any(target < c.lower_rad) or np.any(target > c.upper_rad):
@@ -350,6 +390,12 @@ class RealWorld:
                         c.upper_rad[index],
                     )
                 )
+        return commands
+
+    def write_joint_targets(self, target_position_rad):
+        if not self.armed:
+            raise RuntimeError("Robot is not armed")
+        commands = self._target_units(target_position_rad)
         for role, values in commands.items():
             self.workers[role].submit(values)
         self.last_diagnostics["target_units"] = commands

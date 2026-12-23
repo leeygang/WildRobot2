@@ -1,0 +1,327 @@
+"""Pi-side, operator-attended command delivery test on a supported WR2."""
+
+import argparse
+from contextlib import closing
+import json
+from pathlib import Path
+import signal
+from statistics import median
+import subprocess
+import sys
+import time
+
+import numpy as np
+
+from wr2.policies.bundle import OnnxPolicy, PolicyBundle
+from wr2.policies.run_policy import json_value
+from wr2.policies.walk import WalkPolicy
+from wr2.sim.real_world import HardwareBuild, RealWorld, startup_target
+from wr2.tools import servo_setup
+from wr2.tools.qualify_runtime import summarize
+
+
+# 0.24 degrees per tick at 50 Hz is 12 degrees/s, below setup's 20 degrees/s.
+TRAVEL = 10
+HOLD = 50
+STEPS = 3 * HOLD + 2 * TRAVEL
+TOLERANCE = servo_setup.POSITION_TOLERANCE
+
+
+def check_buses(build):
+    """Read the actual EEPROM stops before handing each bus to its worker."""
+    limits = {}
+    for role, motors in build.boards.items():
+        port = build.config["boards"][role]["port"]
+        if subprocess.run(["fuser", port], capture_output=True).returncode != 1:
+            raise RuntimeError(f"Busy or inaccessible servo port {port}")
+        with closing(servo_setup.open_bus(port)) as bus:
+            for motor in motors:
+                sid = motor.servo_id
+                bounds = bus.read_angle_limits(sid)
+                mode = bus.read_motor_mode(sid)
+                if (
+                    bus.read_id(sid) != sid
+                    or not mode
+                    or mode[0] != 0
+                    or not bounds
+                    or not 0 <= bounds[0] < bounds[1] <= 1000
+                    or servo_setup.read_torque_state(bus, sid) is not False
+                ):
+                    raise RuntimeError(
+                        f"Check ID, mode, limits and torque-off for {motor.name} (ID {sid})"
+                    )
+                limits[motor.name] = bounds
+    return limits
+
+
+def plan(backend, observation, limits):
+    """Reserve one short excursion toward the interior of each joint's range."""
+    c = backend.contract
+    start = startup_target(c, observation.joint_position_rad)
+    hold = backend._target_units(start)
+    direction = np.zeros(len(start))
+    for role, motors in backend.build.boards.items():
+        state = backend.last_diagnostics["buses"][role]
+        if np.any(state["health"][:, 2] != 0):
+            raise RuntimeError(f"Expected torque off on {role}")
+        for motor, raw, origin in zip(motors, state["position_units"], hold[role]):
+            i = c.actuator_names.index(motor.name)
+            lo, hi = motor.unit_limits(
+                c.command_resolution_rad, c.lower_rad[i], c.upper_rad[i]
+            )
+            low, high = limits[motor.name]
+            lo, hi = max(lo, low), min(hi, high)
+            sign = 1 if hi - origin >= origin - lo else -1
+            if (
+                not low <= raw <= high
+                or abs(raw - origin) > TOLERANCE
+                or not lo <= origin <= hi
+                or not lo <= origin + sign * TRAVEL <= hi
+            ):
+                raise RuntimeError(
+                    f"Reposition {motor.name} under support. No safe delivery stroke"
+                )
+            start[i] = motor.radians(origin, c.command_resolution_rad)
+            direction[i] = motor.direction * sign * c.command_resolution_rad
+    return start, direction
+
+
+def settled_positions(backend, ticks):
+    """Check three distinct encoder samples per joint during the end of a hold."""
+    result = {}
+    for role, motors in backend.build.boards.items():
+        for j, motor in enumerate(motors):
+            samples = {}
+            for tick in reversed(ticks[-HOLD:]):
+                state = tick["buses"][role]
+                samples[state["position_time_s"][j]] = state["position_units"][j]
+                if len(samples) == servo_setup.STABLE_READINGS:
+                    break
+            target = ticks[-1]["target_units"][role][j]
+            if len(samples) < servo_setup.STABLE_READINGS or any(
+                abs(v - target) > TOLERANCE for v in samples.values()
+            ):
+                raise RuntimeError(
+                    f"{motor.name} failed to settle at {target}. Readings {list(samples.values())}"
+                )
+            result[motor.name] = float(median(samples.values()))
+    return result
+
+
+def exercise(
+    backend,
+    policy,
+    limits,
+    report,
+    confirm=input,
+    clock=time.monotonic,
+    sleep=time.sleep,
+):
+    """Run a fixed trajectory only. The walking actor runs for load and never drives a servo."""
+    c = backend.contract
+    timing = backend.build.config["timing"]
+    period = c.control_period_s
+    deadline = period + timing["max_cycle_overrun_s"]
+    ticks = report["ticks"]
+    backend.start()
+    initial = backend.wait_ready()
+    preview, _ = plan(backend, initial, limits)
+    # Initialize ONNX and its observation history before enabling torque.
+    policy.step(initial, (0, 0, 0))
+    policy.reset()
+    answer = confirm(
+        "POWERED TEST. Secure the torso on a rigid support with feet unloaded.\n"
+        "Clear all limbs, stop other controllers and keep the power cutoff in reach.\n"
+        "All 19 servos will hold, move 2.4 degrees toward the interior of their ranges,\n"
+        "return to the legal hold and release torque. Keep clear through release.\n"
+        "Initial alignment can add up to 1.2 degrees. Type ARM to start or Enter to cancel: "
+    )
+    if answer.strip() != "ARM":
+        raise RuntimeError("Cancelled before torque enable")
+    initial = backend.read()
+    start, direction = plan(backend, initial, limits)
+    if np.max(np.abs(start - preview)) > TOLERANCE * c.command_resolution_rad + 1e-7:
+        raise RuntimeError(
+            "Pose changed while waiting for confirmation. No torque enabled."
+        )
+    for worker in backend.workers.values():
+        worker.delivery_trace = []
+    report["start_units"] = backend._target_units(start)
+    report["out_units"] = backend._target_units(start + TRAVEL * direction)
+    backend._hold_start_pose(initial)
+    report["all_torque_enabled"] = True
+    holds = []
+    previous = None
+    for index in range(STEPS):
+        begin = clock()
+        if previous is not None and begin - previous > deadline:
+            raise RuntimeError("Delivery tick deadline exceeded")
+        previous = begin
+        obs = backend.read()
+        for role, worker in backend.workers.items():
+            if worker.replaced_targets:
+                raise RuntimeError(f"Target replaced before delivery on {role}")
+            if worker.delivery_trace:
+                batch = worker.delivery_trace[-1]
+                if batch["writes"] and batch["finish_s"] - batch["submit_s"] > period:
+                    raise RuntimeError(
+                        f"Delivery exceeded one control period on {role}"
+                    )
+        if (
+            np.arccos(np.clip(-obs.projected_gravity_torso[2], -1, 1))
+            >= timing["max_tilt_rad"]
+        ):
+            raise RuntimeError("Torso tilt limit exceeded")
+        if (
+            np.max(np.abs(obs.joint_position_rad - start))
+            > (TRAVEL + TOLERANCE) * c.command_resolution_rad + 1e-7
+        ):
+            raise RuntimeError("Measured movement exceeds the supported test envelope")
+        policy.step(obs, (0, 0, 0))
+        offset = max(0, min(TRAVEL, index - HOLD + 1, STEPS - HOLD - index - 1))
+        if clock() - begin > deadline:
+            raise RuntimeError("Delivery deadline exceeded before submission")
+        backend.write_joint_targets(start + direction * offset)
+        backend.last_diagnostics["tick_s"] = begin
+        backend.last_diagnostics["observation_s"] = obs.time_s
+        ticks.append(backend.last_diagnostics)
+        if index + 1 in (HOLD, 2 * HOLD + TRAVEL, STEPS):
+            holds.append(settled_positions(backend, ticks))
+        if clock() - begin > deadline:
+            raise RuntimeError("Delivery deadline exceeded after submission")
+        # Short waits limit timer coalescing. Never compress the next tick.
+        end = begin + period
+        while (remaining := end - clock()) > 0:
+            sleep(min(remaining, 0.003))
+    report["settled_units"] = holds
+
+
+def assess(backend, report):
+    """Use worker completion times, including batches between observation ticks."""
+    home, out, back = report["settled_units"]
+    ticks = report["ticks"]
+    report["max_tick_interval_s"] = float(np.diff([t["tick_s"] for t in ticks]).max())
+    report["max_imu_age_s"] = max(float(max(t["imu_age_s"])) for t in ticks)
+    if ticks[0]["imu"].get("sensor") == "icm45686":
+        times = np.array([t["observation_s"] - t["imu_age_s"][0] for t in ticks])
+        samples = np.array([t["imu"]["sample_count"] for t in ticks])
+        if np.any(np.diff(times) <= 0) or np.any(np.diff(samples) <= 0):
+            raise RuntimeError("No fresh IMU sample on a delivery tick")
+        report["imu_hz"] = float((samples[-1] - samples[0]) / (times[-1] - times[0]))
+        if not 160 <= report["imu_hz"] <= 240:
+            raise RuntimeError("IMU rate outside 160–240 Hz during delivery")
+    for role, worker in backend.workers.items():
+        batches = worker.delivery_trace
+        moving = [b for b in batches if b["writes"]]
+        if (
+            len(batches) != STEPS
+            or worker.replaced_targets
+            or len(moving) != 2 * TRAVEL
+            or any(b["writes"] != len(worker.motors) for b in moving)
+        ):
+            raise RuntimeError(f"Missing, replaced or partial command batch on {role}")
+        for index, motor in enumerate(worker.motors):
+            name = motor.name
+            sign = np.sign(
+                report["out_units"][role][index] - report["start_units"][role][index]
+            )
+            if (
+                min(sign * (out[name] - home[name]), sign * (out[name] - back[name]))
+                < TRAVEL - TOLERANCE
+            ):
+                raise RuntimeError(f"{name} did not follow both directions of the test")
+        measured = {
+            "moving_batches": len(moving),
+            "individual_writes": sum(b["writes"] for b in moving),
+            "max_queue_s": max(b["start_s"] - b["submit_s"] for b in moving),
+            "max_write_s": max(b["finish_s"] - b["start_s"] for b in moving),
+            "max_submit_to_finish_s": max(
+                b["finish_s"] - b["submit_s"] for b in moving
+            ),
+            "max_encoder_age_s": max(
+                float(max(t["buses"][role]["position_age_s"])) for t in report["ticks"]
+            ),
+            "max_settled_error_units": max(
+                abs(pose[m.name] - report[goal][role][j])
+                for pose, goal in (
+                    (home, "start_units"),
+                    (out, "out_units"),
+                    (back, "start_units"),
+                )
+                for j, m in enumerate(worker.motors)
+            ),
+        }
+        report["metrics"][role] = measured
+        if measured["max_submit_to_finish_s"] > backend.control_period_s:
+            raise RuntimeError(
+                f"{role} took longer than one control period to deliver a target"
+            )
+
+
+def run_check(backend, policy, limits, **kwargs):
+    report = dict(
+        passed=False,
+        errors=[],
+        ticks=[],
+        metrics={},
+        all_torque_enabled=False,
+        shutdown_complete=False,
+    )
+    try:
+        try:
+            exercise(backend, policy, limits, report, **kwargs)
+        finally:
+            backend.close()
+            report["shutdown_complete"] = True
+        for worker in backend.workers.values():
+            if worker.error:
+                raise RuntimeError(worker.error)
+        assess(backend, report)
+        report["passed"] = True
+    except (Exception, KeyboardInterrupt) as exc:
+        report["errors"].append(str(exc) or type(exc).__name__)
+    report["release_verified"] = (
+        report["all_torque_enabled"] and report["shutdown_complete"]
+    )
+    report["delivery_trace"] = {
+        role: w.delivery_trace for role, w in backend.workers.items()
+    }
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--session", type=Path, required=True)
+    session = parser.parse_args().session
+    if not sys.stdin.isatty():
+        parser.error("Powered delivery requires an attended terminal")
+    bundle = PolicyBundle.load(session / "bundle")
+    build = HardwareBuild.load(session / "motors.yml", bundle.contract)
+    if not summarize(session / "ticks.jsonl", build, bundle.contract)["passed"]:
+        parser.error("Read-only qualification failed")
+
+    def stop(signum, frame):
+        raise KeyboardInterrupt(f"Received signal {signum}")
+
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, stop)
+    policy = WalkPolicy(
+        bundle.contract,
+        OnnxPolicy(bundle),
+        action_delay_steps=bundle.contract.training_action_delay_steps,
+    )
+    path = session / "delivery.json"
+    limits = check_buses(build)
+    with path.open("x") as stream:
+        result = run_check(RealWorld(bundle.contract, build), policy, limits)
+        json.dump(result, stream, default=json_value, allow_nan=False)
+    print("Delivery test passed." if result["passed"] else "Delivery test stopped.")
+    for reason in result["errors"]:
+        print(reason)
+    if not result["shutdown_complete"]:
+        print("Cut servo power. Shutdown was not confirmed.")
+    return 0 if result["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
