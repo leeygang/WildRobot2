@@ -220,10 +220,17 @@ including failed retries. `position_recoveries` counts successful retries.
 Both counters include startup. `max_position_read_s` reports the longest
 individual read per bus. `shutdown_complete` records cleanup separately.
 
-This follows WildRobot's `servo_io_worker.py` practice of retrying a missed
-read and aging the last valid sample. ToddlerBot's Dynamixel client supports
-bulk reads. The WR2 HTD-45H bus polls individual IDs and can finish a position
-read once it receives a matching eight-byte frame with a valid checksum.
+WildRobot's `servo_io_worker.py` gives encoder reads priority when the oldest
+position reaches 70% of the configured age limit. WR2 follows that rule at
+70 ms on either leg and 175 ms on the upper body. A pending command also takes
+priority. The worker keeps the delayed health request at the front of the
+queue and services it within one sweep so health checks continue under load.
+
+ToddlerBot's Dynamixel client supports bulk reads. WR2 polls individual
+HTD-45H IDs. For position, voltage, temperature and torque state, the driver
+returns as soon as it receives a checksum-valid frame with the requested ID,
+command and data length (Hiwonder Bus Servo Communication Protocol, Table 4).
+An echo, partial reply or bad checksum cannot refresh the reading.
 
 The template's timing limits are provisional measurement limits. Inspect the
 per-joint and separate IMU ages under all three buses operating together, then

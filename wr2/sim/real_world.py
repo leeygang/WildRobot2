@@ -182,6 +182,7 @@ class RealWorld:
                     bus,
                     motors,
                     command_timeout_s=timing["command_timeout_s"],
+                    max_position_age_s=timing["max_position_age_s"][role],
                     health_interval_s=timing["health_poll_interval_s"],
                     move_time_ms=round(1000 * contract.control_period_s),
                 )

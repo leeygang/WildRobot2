@@ -37,7 +37,15 @@ class ServoCalibration:
 
 class ServoWorker:
     def __init__(
-        self, name, bus, motors, *, command_timeout_s, health_interval_s, move_time_ms
+        self,
+        name,
+        bus,
+        motors,
+        *,
+        command_timeout_s,
+        health_interval_s,
+        move_time_ms,
+        max_position_age_s=0.1,
     ):
         self.name, self.bus, self.motors = name, bus, tuple(motors)
         self.command_timeout_s, self.health_interval_s = (
@@ -45,6 +53,8 @@ class ServoWorker:
             health_interval_s,
         )
         self.move_time_ms = move_time_ms
+        # WildRobot yields health traffic at 70% of the encoder age limit.
+        self.encoder_priority_s = 0.7 * max_position_age_s
         n = len(motors)
         self.position = np.full(n, np.nan)
         self.velocity = np.zeros(n)
@@ -136,7 +146,7 @@ class ServoWorker:
             self.position[index], self.position_time[index] = position, now
 
     def run(self):
-        cursor = health_cursor = 0
+        cursor = health_cursor = health_skips = 0
         retry = False
         next_health = 0.0
         try:
@@ -209,6 +219,16 @@ class ServoWorker:
                 retry = False
                 cursor = (cursor + 1) % len(self.motors)
                 if now >= next_health and not self.stop_event.is_set():
+                    # Give urgent encoders the bus, but keep the due health
+                    # request in its slot and service it within one sweep.
+                    if health_skips < len(self.motors) - 1 and (
+                        now - self.position_time.min() >= self.encoder_priority_s
+                        or self.pending is not None
+                        or self.arm_target is not None
+                    ):
+                        health_skips += 1
+                        continue
+                    health_skips = 0
                     index, field = divmod(health_cursor, 3)
                     sid = self.motors[index].servo_id
                     value = (

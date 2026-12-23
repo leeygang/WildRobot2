@@ -25,6 +25,15 @@ CMD_OR_MOTOR_MODE_READ = 30
 CMD_LOAD_OR_UNLOAD_WRITE = 31
 CMD_LOAD_OR_UNLOAD_READ = 32
 
+# Hiwonder Bus Servo Communication Protocol, Table 4. Each response has
+# six framing bytes in addition to these data bytes.
+FEEDBACK_BYTES = {
+    CMD_POS_READ: 2,
+    CMD_VIN_READ: 2,
+    CMD_TEMP_READ: 1,
+    CMD_LOAD_OR_UNLOAD_READ: 1,
+}
+
 
 def checksum(packet_without_checksum: Iterable[int]) -> int:
     """Return the inverted byte sum used by the Hiwonder protocol."""
@@ -125,27 +134,32 @@ class SerialTransport:
         self._serial.write(packet)
         self._serial.flush()
 
-    def read_position_packet(
-        self, servo_id: int, deadline_s: float
+    def read_feedback_packet(
+        self, servo_id: int, command: int, deadline_s: float
     ) -> ServoPacket | None:
-        """Finish on a complete position reply without waiting for serial silence."""
+        """Finish on a complete feedback reply without waiting for serial silence."""
         self.open()
+        frame_size = 6 + FEEDBACK_BYTES[command]
         data = bytearray()
         while time.monotonic() < deadline_s:
-            # Six framing bytes plus two position bytes. Ignore echoes, corrupt
-            # packets and replies from other IDs without extending the deadline.
-            size = 8 - len(data) if len(data) < 8 else (self._serial.in_waiting or 1)
+            # Ignore echoes, corrupt packets and replies from other IDs
+            # without extending the deadline.
+            size = (
+                frame_size - len(data)
+                if len(data) < frame_size
+                else (self._serial.in_waiting or 1)
+            )
             chunk = self._serial.read(size)
             if not chunk:
                 continue
             data.extend(chunk)
-            if len(data) < 8:
+            if len(data) < frame_size:
                 continue
             for packet in parse_packets(bytes(data)):
                 if (
                     packet.servo_id == servo_id
-                    and packet.command == CMD_POS_READ
-                    and len(packet.params) == 2
+                    and packet.command == command
+                    and len(packet.raw) == frame_size
                 ):
                     return packet
         return None
@@ -200,8 +214,8 @@ class Htd45hBus:
         self.transport.reset_input_buffer()
         self._write(servo_id, command)
         deadline_s = time.monotonic() + self.response_timeout_s
-        if command == CMD_POS_READ and isinstance(self.transport, SerialTransport):
-            return self.transport.read_position_packet(servo_id, deadline_s)
+        if command in FEEDBACK_BYTES and isinstance(self.transport, SerialTransport):
+            return self.transport.read_feedback_packet(servo_id, command, deadline_s)
         raw = self.transport.read_available(
             deadline_s=deadline_s,
             quiet_s=self.quiet_s,

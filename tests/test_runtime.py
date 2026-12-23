@@ -15,7 +15,10 @@ import numpy as np
 import pytest
 
 from wr2.actuation.htd45h import (
+    CMD_LOAD_OR_UNLOAD_READ,
     CMD_POS_READ,
+    CMD_TEMP_READ,
+    CMD_VIN_READ,
     Htd45hBus,
     SerialTransport,
     SerialTransportConfig,
@@ -280,6 +283,73 @@ def test_read_only_worker_leaves_torque_unchanged():
     assert not any(call[0] in ("move", "load") for call in bus.calls)
 
 
+@pytest.mark.parametrize(
+    "limit,expected",
+    [(0.1, ["pos10", "pos15", "temp10"]), (0.25, ["pos10", "temp10"])],
+)
+def test_health_poll_yields_to_aging_encoder_on_its_bus(limit, expected, monkeypatch):
+    # Replay an encoder at 74 ms when the next health request comes due.
+    monkeypatch.setattr(time, "monotonic", lambda: 1.0)
+    bus, calls = Bus(), []
+    worker = ServoWorker(
+        "test",
+        bus,
+        [ServoCalibration(str(sid), sid, -1, 500) for sid in (10, 15)],
+        command_timeout_s=0.1,
+        max_position_age_s=limit,
+        health_interval_s=1,
+        move_time_ms=20,
+    )
+    worker.record_position(1, 500, 0.926)
+
+    def position(sid):
+        calls.append(f"pos{sid}")
+        if len(calls) > 3:
+            worker.stop()
+        return 500
+
+    def temperature(sid):
+        calls.append(f"temp{sid}")
+        worker.stop()
+        return 25
+
+    bus.read_position, bus.read_temperature_c = position, temperature
+    worker.run()
+    assert calls == expected
+    assert worker.snapshot()["health"][0, 0] == 25
+
+
+def test_continuous_encoder_pressure_does_not_starve_health_checks(monkeypatch):
+    now = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    bus, calls = Bus(), []
+    worker = ServoWorker(
+        "left_leg",
+        bus,
+        [ServoCalibration(str(sid), sid, -1, 500) for sid in range(10, 16)],
+        command_timeout_s=0.1,
+        max_position_age_s=0.1,
+        health_interval_s=1,
+        move_time_ms=20,
+    )
+
+    def position(sid):
+        calls.append(sid)
+        now[0] += 0.015
+        if len(calls) > 12:
+            worker.stop()
+        return 500
+
+    def temperature(sid):
+        worker.stop()
+        return 25
+
+    bus.read_position, bus.read_temperature_c = position, temperature
+    worker.run()
+    assert calls == list(range(10, 16))
+    assert worker.snapshot()["health"][0, 0] == 25
+
+
 @pytest.mark.parametrize("reply", [494, None])
 def test_position_miss_retries_once_before_next_motor_without_refreshing_on_failure(
     reply,
@@ -319,16 +389,25 @@ def test_position_miss_retries_once_before_next_motor_without_refreshing_on_fail
 
 
 @pytest.mark.parametrize("fragmented", [False, True])
-def test_serial_position_returns_on_matching_packet_without_trailing_wait(
-    fragmented, monkeypatch
+@pytest.mark.parametrize(
+    "command,params,method,expected",
+    [
+        (CMD_POS_READ, [238, 1], "read_position", 494),
+        (CMD_TEMP_READ, [34], "read_temperature_c", 34),
+        (CMD_VIN_READ, [0x5C, 0x2B], "read_voltage_v", 11.1),
+        (CMD_LOAD_OR_UNLOAD_READ, [0], "read_loaded", False),
+    ],
+)
+def test_serial_feedback_returns_on_matching_packet_without_trailing_wait(
+    fragmented, monkeypatch, command, params, method, expected
 ):
-    response = build_packet(15, CMD_POS_READ, [238, 1])
+    response = build_packet(15, command, params)
     chunks = [response]
     if fragmented:
         chunks = [
-            build_packet(15, CMD_POS_READ),  # Adapter echo.
-            build_packet(10, CMD_POS_READ, [1, 0]),
-            build_packet(15, 27, [2, 0]),
+            build_packet(15, command),  # Adapter echo.
+            build_packet(10, command, params),
+            build_packet(15, 13, params),
             response[:-1] + bytes([response[-1] ^ 1]),
             response[:3],
             b"",
@@ -351,7 +430,7 @@ def test_serial_position_returns_on_matching_packet_without_trailing_wait(
         write=lambda packet: None,
         reset_input_buffer=lambda: None,
     )
-    assert Htd45hBus(transport).read_position(15) == 494
+    assert getattr(Htd45hBus(transport), method)(15) == expected
     assert not chunks
 
 
