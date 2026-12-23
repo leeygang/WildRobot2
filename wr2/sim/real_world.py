@@ -212,8 +212,23 @@ class RealWorld:
             state = worker.snapshot()
             now = time.monotonic()
             ages = now - state["position_time_s"]
-            if np.any(ages < 0) or np.any(ages > timing["max_position_age_s"][role]):
-                raise RuntimeError(f"Stale encoder feedback on {role}: {ages.tolist()}")
+            limit = timing["max_position_age_s"][role]
+            bad = np.flatnonzero(~np.isfinite(ages) | (ages < 0) | (ages > limit))
+            if bad.size:
+                details = []
+                for index in bad:
+                    motor = worker.motors[index]
+                    detail = f"{motor.name} (ID {motor.servo_id}) age {ages[index] * 1000:.2f} ms"
+                    if "position_misses" in state:
+                        detail += (
+                            f", missed reads {state['position_misses'][index]}, "
+                            f"recovered by retry {state['position_recoveries'][index]}"
+                        )
+                    details.append(detail)
+                raise RuntimeError(
+                    f"Stale encoder feedback on {role} (limit {limit * 1000:g} ms): "
+                    + " | ".join(details)
+                )
             health, health_ages = state["health"], now - state["health_time_s"]
             if not np.isfinite(health).all() or np.any(
                 health_ages > timing["max_health_age_s"]

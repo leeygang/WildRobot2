@@ -207,6 +207,24 @@ The report checks the 19 encoder ages, health ages, IMU sample rate and
 freshness, inference and loop timing, zero servo target submissions and
 clean shutdown. With the current settings a tick interval over 25 ms fails.
 
+If an encoder reply is missing, the bus worker checks for stop requests,
+watchdog expiry and pending commands, then retries that servo's position
+read **once** before continuing to the next ID. Only a valid response updates
+the position timestamp. The leg and upper-body freshness limits remain
+100 ms and 250 ms. A stale reading stops the run and names the joint and ID.
+
+On a failed run, the summary retains metrics from completed ticks. The fault
+message gives the age at the rejected tick, which can be higher than the last
+logged age. `position_misses` counts requests with no valid position reply,
+including failed retries. `position_recoveries` counts successful retries.
+Both counters include startup. `max_position_read_s` reports the longest
+individual read per bus. `shutdown_complete` records cleanup separately.
+
+This follows WildRobot's `servo_io_worker.py` practice of retrying a missed
+read and aging the last valid sample. ToddlerBot's Dynamixel client supports
+bulk reads. The WR2 HTD-45H bus polls individual IDs and can finish a position
+read once it receives a matching eight-byte frame with a valid checksum.
+
 The template's timing limits are provisional measurement limits. Inspect the
 per-joint and separate IMU ages under all three buses operating together, then
 characterize command delivery under supported motion. Set operational limits

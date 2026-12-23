@@ -125,6 +125,31 @@ class SerialTransport:
         self._serial.write(packet)
         self._serial.flush()
 
+    def read_position_packet(
+        self, servo_id: int, deadline_s: float
+    ) -> ServoPacket | None:
+        """Finish on a complete position reply without waiting for serial silence."""
+        self.open()
+        data = bytearray()
+        while time.monotonic() < deadline_s:
+            # Six framing bytes plus two position bytes. Ignore echoes, corrupt
+            # packets and replies from other IDs without extending the deadline.
+            size = 8 - len(data) if len(data) < 8 else (self._serial.in_waiting or 1)
+            chunk = self._serial.read(size)
+            if not chunk:
+                continue
+            data.extend(chunk)
+            if len(data) < 8:
+                continue
+            for packet in parse_packets(bytes(data)):
+                if (
+                    packet.servo_id == servo_id
+                    and packet.command == CMD_POS_READ
+                    and len(packet.params) == 2
+                ):
+                    return packet
+        return None
+
     def read_available(self, *, deadline_s: float, quiet_s: float) -> bytes:
         self.open()
         data = bytearray()
@@ -174,8 +199,11 @@ class Htd45hBus:
     def _request(self, servo_id: int, command: int) -> ServoPacket | None:
         self.transport.reset_input_buffer()
         self._write(servo_id, command)
+        deadline_s = time.monotonic() + self.response_timeout_s
+        if command == CMD_POS_READ and isinstance(self.transport, SerialTransport):
+            return self.transport.read_position_packet(servo_id, deadline_s)
         raw = self.transport.read_available(
-            deadline_s=time.monotonic() + self.response_timeout_s,
+            deadline_s=deadline_s,
             quiet_s=self.quiet_s,
         )
         return next(

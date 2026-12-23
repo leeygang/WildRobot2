@@ -14,6 +14,13 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
+from wr2.actuation.htd45h import (
+    CMD_POS_READ,
+    Htd45hBus,
+    SerialTransport,
+    SerialTransportConfig,
+    build_packet,
+)
 from wr2.actuation.servo_worker import ServoCalibration, ServoWorker
 from wr2.policies.bundle import LAYOUT, PolicyBundle, PolicyContract, file_sha256
 from wr2.policies.run_policy import MockBackend, SessionLog, run_trial
@@ -271,6 +278,103 @@ def test_read_only_worker_leaves_torque_unchanged():
     worker.join()
     assert bus.loaded
     assert not any(call[0] in ("move", "load") for call in bus.calls)
+
+
+@pytest.mark.parametrize("reply", [494, None])
+def test_position_miss_retries_once_before_next_motor_without_refreshing_on_failure(
+    reply,
+):
+    bus = Bus()
+    calls = []
+    worker = ServoWorker(
+        "left_leg",
+        bus,
+        [ServoCalibration(str(sid), sid, -1, 500) for sid in (15, 10)],
+        command_timeout_s=0.1,
+        health_interval_s=1,
+        move_time_ms=20,
+    )
+    worker.record_position(0, 495, 1.0)
+
+    def read(sid):
+        calls.append(sid)
+        if sid == 10:
+            worker.stop()
+            return 528
+        if len(calls) > 2:
+            pytest.fail("Retry starved the next servo")
+        return None if len(calls) == 1 else reply
+
+    bus.read_position = read
+    worker.run()
+    assert calls == [15, 15, 10]
+    state = worker.snapshot()
+    assert state["position_misses"].tolist() == [1 if reply else 2, 0]
+    assert state["position_recoveries"].tolist() == [int(reply is not None), 0]
+    if reply is None:
+        assert state["position_time_s"][0] == 1.0 and state["position_units"][0] == 495
+    else:
+        assert state["position_time_s"][0] > 1.0 and state["position_units"][0] == reply
+    assert not any(call[0] in ("move", "load") for call in bus.calls)
+
+
+@pytest.mark.parametrize("fragmented", [False, True])
+def test_serial_position_returns_on_matching_packet_without_trailing_wait(
+    fragmented, monkeypatch
+):
+    response = build_packet(15, CMD_POS_READ, [238, 1])
+    chunks = [response]
+    if fragmented:
+        chunks = [
+            build_packet(15, CMD_POS_READ),  # Adapter echo.
+            build_packet(10, CMD_POS_READ, [1, 0]),
+            build_packet(15, 27, [2, 0]),
+            response[:-1] + bytes([response[-1] ^ 1]),
+            response[:3],
+            b"",
+            response[3:],
+        ]
+    now = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+    def read(size):
+        assert chunks, "Waited after a complete matching response"
+        now[0] += 0.001
+        return chunks.pop(0)
+
+    transport = SerialTransport(SerialTransportConfig("/dev/test"))
+    transport._serial = SimpleNamespace(
+        is_open=True,
+        in_waiting=8,
+        read=read,
+        flush=lambda: None,
+        write=lambda packet: None,
+        reset_input_buffer=lambda: None,
+    )
+    assert Htd45hBus(transport).read_position(15) == 494
+    assert not chunks
+
+
+def test_unmatched_position_traffic_does_not_extend_read_deadline(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+    def read(size):
+        now[0] += 0.001
+        assert now[0] <= 0.009
+        return build_packet(10, CMD_POS_READ, [16, 2])
+
+    transport = SerialTransport(SerialTransportConfig("/dev/test"))
+    transport._serial = SimpleNamespace(
+        is_open=True,
+        in_waiting=8,
+        read=read,
+        flush=lambda: None,
+        write=lambda packet: None,
+        reset_input_buffer=lambda: None,
+    )
+    assert Htd45hBus(transport).read_position(15) is None
+    assert now[0] == pytest.approx(0.008)
 
 
 def test_bus_replaces_pending_targets_and_reports_unverified_unload():
@@ -688,6 +792,19 @@ def test_hardware_stale_feedback_and_inclusive_temperature_stop(contract):
         contract, build, workers=workers, imu=SimpleNamespace(read=imu_read)
     )
     backend.read().validate(21)
+
+    def stale_ankle():
+        result = snapshot(6)
+        result["position_time_s"][-1] = time.monotonic() - 0.1081
+        result["position_misses"] = [0] * 5 + [2]
+        result["position_recoveries"] = [0] * 6
+        return result
+
+    workers["left_leg"].snapshot = stale_ankle
+    with pytest.raises(
+        RuntimeError, match=r"left_ankle_roll \(ID \d+\) age .* ms, missed reads 2"
+    ):
+        backend.read()
     workers["left_leg"].snapshot = lambda: snapshot(6, stale=True)
     with pytest.raises(RuntimeError, match="Stale encoder"):
         backend.read()
@@ -817,6 +934,19 @@ def test_read_only_qualification_requires_real_feedback_and_complete_log(
     summary = check(rows)
     assert summary["passed"] and summary["imu_hz"] == pytest.approx(200)
     assert len(summary["max_position_age_s"]) == 19
+    bus = rows[3]["hardware"]["buses"]["left_leg"]
+    bus.update(
+        position_misses=[0] * 5 + [3],
+        position_recoveries=[0] * 5 + [1],
+        max_position_read_s=0.009,
+    )
+    partial = check(rows[:4] + [dict(event="fault", reason="stale ankle"), rows[-1]])
+    assert not partial["passed"] and partial["ticks"] == 3
+    assert partial["shutdown_complete"] and "stale ankle" in partial["errors"]
+    assert partial["position_misses"]["left_ankle_roll"] == 3
+    assert partial["position_recoveries"]["left_ankle_roll"] == 1
+    assert partial["max_position_read_s"]["left_leg"] == 0.009
+    assert partial["max_position_age_s"]["left_ankle_roll"] == 0.01
     assert not check(rows[:-1])["passed"]
     assert not check(rows[:2] + rows[3:])["passed"]
     rows[2]["hardware"]["buses"]["left_leg"]["write_commands"] = 1

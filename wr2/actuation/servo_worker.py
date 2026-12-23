@@ -49,6 +49,9 @@ class ServoWorker:
         self.position = np.full(n, np.nan)
         self.velocity = np.zeros(n)
         self.position_time = np.full(n, -np.inf)
+        self.position_misses = np.zeros(n, dtype=int)
+        self.position_recoveries = np.zeros(n, dtype=int)
+        self.max_position_read_s = 0.0
         self.health = np.full((n, 3), np.nan)  # temperature, voltage, torque enabled
         self.health_time = np.full((n, 3), -np.inf)
         self.pending = None
@@ -98,6 +101,9 @@ class ServoWorker:
                 "position_units": self.position.copy(),
                 "velocity_units_s": self.velocity.copy(),
                 "position_time_s": self.position_time.copy(),
+                "position_misses": self.position_misses.copy(),
+                "position_recoveries": self.position_recoveries.copy(),
+                "max_position_read_s": self.max_position_read_s,
                 "health": self.health.copy(),
                 "health_time_s": self.health_time.copy(),
                 "last_submit_s": self.last_submit_s,
@@ -110,10 +116,16 @@ class ServoWorker:
                 "sent_units": dict(self.last_sent),
             }
 
-    def record_position(self, index, position, now):
-        if not 0 <= position <= 1000:
+    def record_position(self, index, position, now, *, elapsed_s=0.0, retry=False):
+        if position is not None and not 0 <= position <= 1000:
             raise ValueError(f"Invalid encoder position on {self.name}")
         with self.lock:
+            self.max_position_read_s = max(self.max_position_read_s, elapsed_s)
+            if position is None:
+                self.position_misses[index] += 1
+                return
+            if retry:
+                self.position_recoveries[index] += 1
             if (
                 np.isfinite(self.position_time[index])
                 and now > self.position_time[index]
@@ -125,6 +137,7 @@ class ServoWorker:
 
     def run(self):
         cursor = health_cursor = 0
+        retry = False
         next_health = 0.0
         try:
             while not self.stop_event.is_set():
@@ -182,11 +195,19 @@ class ServoWorker:
                         self.last_queue_latency_s = delivery_start - submitted
                         self.last_write_latency_s = self.last_write_s - delivery_start
                 motor = self.motors[cursor]
+                begin = time.monotonic()
                 position = self.bus.read_position(motor.servo_id)
-                if position is not None:
-                    self.record_position(cursor, position, time.monotonic())
-                cursor = (cursor + 1) % len(self.motors)
                 now = time.monotonic()
+                self.record_position(
+                    cursor, position, now, elapsed_s=now - begin, retry=retry
+                )
+                if position is None and not retry:
+                    # Retry the same ID once before another full bus sweep.
+                    # Recheck stop, watchdog and pending commands first.
+                    retry = True
+                    continue
+                retry = False
+                cursor = (cursor + 1) % len(self.motors)
                 if now >= next_health and not self.stop_event.is_set():
                     index, field = divmod(health_cursor, 3)
                     sid = self.motors[index].servo_id

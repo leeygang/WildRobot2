@@ -40,15 +40,26 @@ def summarize(path, build, contract, steps=STEPS):
     with Path(path).open() as stream:
         rows = [json.loads(line) for line in stream]
     events = [r["event"] for r in rows]
+    ticks = [r for r in rows if r["event"] == "tick"]
+    shutdown = events[-1:] == ["disabled"] and "shutdown_fault" not in events
+    errors.extend(r["reason"] for r in rows if "reason" in r)
+    if events != ["start"] + ["tick"] * steps + ["complete", "disabled"]:
+        errors.append(f"Incomplete read-only run ({len(ticks)}/{steps} ticks)")
+    if not shutdown:
+        errors.append("Clean shutdown was not recorded")
     if (
-        events != ["start"] + ["tick"] * steps + ["complete", "disabled"]
+        not rows
         or rows[0].get("read_only") is not True
-        or rows[0]["max_steps"] != steps
+        or rows[0].get("max_steps") != steps
     ):
-        errors.extend(r["reason"] for r in rows if "reason" in r)
-        errors.append("Missing or incomplete read-only run or shutdown")
-        return dict(passed=False, ticks=events.count("tick"), errors=errors)
-    ticks = rows[1:-2]
+        errors.append("Expected read-only session header is missing")
+        return dict(
+            passed=False, ticks=len(ticks), errors=errors, shutdown_complete=shutdown
+        )
+    if len(ticks) < 2:
+        return dict(
+            passed=False, ticks=len(ticks), errors=errors, shutdown_complete=shutdown
+        )
     if any(
         r["index"] != n
         or len(r["actor_input"]) != contract.observation_size
@@ -57,7 +68,9 @@ def summarize(path, build, contract, steps=STEPS):
         for n, r in enumerate(ticks)
     ):
         errors.append("Invalid inference sequence or hardware target submitted")
-    periods = np.diff([r["time_s"] for r in rows[1:-1]])
+    # Only completed observations have full telemetry. Exclude the fault
+    # timestamp from the control cadence and retain the original fault reason.
+    periods = np.diff([r["time_s"] for r in rows if r["event"] in ("tick", "complete")])
     deadline = contract.control_period_s + limits["max_cycle_overrun_s"]
     if not np.all((periods > 0) & (periods <= deadline)):
         errors.append("Control tick interval exceeded the configured deadline")
@@ -69,14 +82,22 @@ def summarize(path, build, contract, steps=STEPS):
     ):
         errors.append("Observed control period does not match the walking policy")
     positions, health = {}, {}
+    misses, recoveries, max_reads = {}, {}, {}
     for role, motors in build.boards.items():
         bus = [r["hardware"]["buses"][role] for r in ticks]
+        last = bus[-1]
+        if "position_misses" in last:
+            max_reads[role] = last["max_position_read_s"]
+            for index, motor in enumerate(motors):
+                if last["position_misses"][index]:
+                    misses[motor.name] = last["position_misses"][index]
+                    recoveries[motor.name] = last["position_recoveries"][index]
         if any(b["write_commands"] != 0 or b["last_submit_s"] is not None for b in bus):
             errors.append(f"Unexpected servo command on {role}")
         ages = np.asarray([b["position_age_s"] for b in bus])
         health_ages = np.asarray([b["health_age_s"] for b in bus])
-        if ages.shape != (steps, len(motors)) or health_ages.shape != (
-            steps,
+        if ages.shape != (len(ticks), len(motors)) or health_ages.shape != (
+            len(ticks),
             len(motors),
             3,
         ):
@@ -112,13 +133,17 @@ def summarize(path, build, contract, steps=STEPS):
     return dict(
         passed=not errors,
         errors=errors,
-        ticks=steps,
-        scope="Read-only feedback and inference. Command delivery and physical motion remain unqualified.",
+        ticks=len(ticks),
+        shutdown_complete=shutdown,
+        scope="Completed read-only ticks only. Command delivery and physical motion remain unqualified.",
         loop_hz=float(1 / periods.mean()) if periods.mean() > 0 else 0,
         max_tick_interval_s=float(periods.max()),
         max_inference_s=max(r["inference_s"] for r in ticks),
         max_read_s=max(r["read_s"] for r in ticks),
         max_position_age_s=positions,
+        position_misses=misses,
+        position_recoveries=recoveries,
+        max_position_read_s=max_reads,
         max_health_age_s=health,
         imu_hz=rate,
         max_imu_age_s=float(ages.max()),
