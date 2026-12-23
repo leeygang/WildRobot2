@@ -9,6 +9,9 @@ with ToddlerBot-aligned RSL-RL and Brax PPO backends. The Raspberry Pi runtime
 provides CPU ONNX inference, three USB HTD-45H bus workers and calibrated SPI
 ICM-45686 feedback with six-axis orientation fusion.
 Physical calibration and timing qualification precede supported policy trials.
+On the Pi, run `uv run --no-sync python -m wr2.tools.check_hardware` to
+[check the 19 servos and ICM-45686 wiring](docs/design/runtime.md#check-connections-on-the-pi)
+without moving any joints.
 See [runtime setup, export and validation](docs/design/runtime.md) and the
 [Mac commands to verify forward accuracy and collect read-only timing](docs/design/runtime.md#read-only-qualification-and-supported-trials).
 After a read-only pass, use the [operator-attended command delivery test](docs/design/runtime.md#3-supported-command-delivery-from-the-mac)

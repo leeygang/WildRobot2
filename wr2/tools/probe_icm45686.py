@@ -249,6 +249,7 @@ def probe(
     clock=time.monotonic,
     sleep=time.sleep,
     diagnose_timing=False,
+    verbose=True,
 ):
     validate_config(config)
     output = Path(output)
@@ -435,7 +436,8 @@ def probe(
             for event in events:
                 stream.write(json.dumps(event, allow_nan=False) + "\n")
             stream.flush()
-            print(json.dumps(cycle, allow_nan=False), flush=True)
+            if verbose:
+                print(json.dumps(cycle, allow_nan=False), flush=True)
             if summary.get("interrupted"):
                 break
     summary["passed"] = len(summary["cycles"]) == cycles and all(

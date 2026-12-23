@@ -164,6 +164,39 @@ measurement to that tool; legacy BNO builds retain their original interactive
 uv run --no-sync python -m wr2.tools.setup_imu
 ```
 
+## Check connections on the Pi
+
+On `wrdev.local`, support WR2 and keep it still. Power all three USB boards,
+the servos and the IMU. Stop other servo and SPI programs before running the
+check from the WildRobot2 checkout. It uses the runtime environment and
+`fuser` from the Ubuntu `psmisc` package.
+
+```bash
+uv run --no-sync python -m wr2.tools.check_hardware
+```
+
+The check reads the installed `wr2/descriptions/wr2/motors.yml`. Use
+`--config PATH` for a different hardware file. No policy bundle, calibrated
+zero units or IMU calibration is required. The check leaves servo IDs, torque,
+targets, calibration and timing qualification unchanged.
+
+- **Servos.** Each USB board is scanned twice for IDs 0–253. Expect six IDs
+  on each leg and seven on the upper body. The report names missing,
+  misplaced, unexpected or unstable IDs and shows encoder units, supply voltage,
+  temperature and torque state. Check a missing board with
+  `ls -l /dev/serial/by-id/`. An ID scan cannot distinguish two devices
+  sharing one address on a single bus or confirm which linkage an ID moves.
+- **IMU.** The [ICM probe](../hardware/icm45686_board_test.md) checks the
+  device ID, resets and configures the sensor, collects two seconds of raw
+  accelerometer and gyro reports, then checks idle and restart. It checks
+  INT1 on GPIO17 unless `spi.int_pin` is null, in which case it reports that
+  the interrupt check was omitted.
+
+Exit code 0 means both checks passed, 1 means a check failed, and 130 means
+interruption. The command prints a report and saves `summary.json` and raw
+IMU evidence under `results/hardware/<timestamp>/`. Use `--output PATH` to
+choose a new directory. This short check does not qualify 50 Hz runtime timing.
+
 ## Read-only qualification and supported trials
 
 ### 1. Verify forward accuracy from the Mac

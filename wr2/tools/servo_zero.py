@@ -21,8 +21,8 @@ def _hold_timeout(signum, frame):
     raise TimeoutError("Zero hold expired after 90 seconds. Support WR2 and retry.")
 
 
-def zero_targets(config):
-    """Validate the 19 participating joints before any hardware I/O."""
+def servo_inventory(config):
+    """Validate the three bus assignments independently of servo calibration."""
     template = yaml.safe_load(servo_setup.TEMPLATE.read_text())
     motors, boards = config.get("motors", {}), config.get("boards", {})
     required = set(template["motors"]) - UNUSED_JOINTS
@@ -38,7 +38,7 @@ def zero_targets(config):
         for name in UNUSED_JOINTS & motors.keys()
         if type(motors[name].get("id")) is int
     }
-    targets, ports, missing = [], set(), []
+    inventory, ports = {}, set()
     for role, board in boards.items():
         joints = [name for name in board.get("joints", []) if name not in UNUSED_JOINTS]
         expected = set(template["boards"][role]["joints"]) - UNUSED_JOINTS
@@ -52,12 +52,23 @@ def zero_targets(config):
         ):
             raise ValueError(f"Set a distinct USB servo port for {role}")
         ports.add(Path(port).resolve())
+        inventory[role] = {}
         for name in joints:
-            motor = motors[name]
-            sid, zero = motor.get("id"), motor.get("zero_unit")
+            sid = motors[name].get("id")
             if type(sid) is not int or not 0 <= sid <= 253 or sid in ids:
                 raise ValueError(f"Invalid or duplicate servo ID for {name}")
             ids.add(sid)
+            inventory[role][sid] = name
+    return inventory
+
+
+def zero_targets(config):
+    """Validate the 19 participating joints before any hardware I/O."""
+    targets, missing = [], []
+    for role, joints in servo_inventory(config).items():
+        port = config["boards"][role]["port"]
+        for sid, name in joints.items():
+            zero = config["motors"][name].get("zero_unit")
             if (
                 type(zero) not in (float, int)
                 or not math.isfinite(zero)

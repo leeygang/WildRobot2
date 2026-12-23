@@ -144,8 +144,9 @@ def save_config(path, config):
     print(f"Saved board/joint mapping: {path}")
 
 
-def scan_servo_ids(bus):
-    print("Scanning servo IDs 0–253 twice (about four seconds)...")
+def scan_servo_ids(bus, *, verbose=True):
+    if verbose:
+        print("Scanning servo IDs 0–253 twice (about four seconds)...")
     found = set()
     inventories = []
     for _ in range(2):
@@ -160,9 +161,11 @@ def scan_servo_ids(bus):
                 found.add(servo_id)
                 inventory.add(servo_id)
         inventories.append(inventory)
-    if any(inventory != found for inventory in inventories):
+    unstable = inventories[0] ^ inventories[1]
+    if unstable:
         raise RuntimeError(
-            "Servo inventory changed during scanning; check power and wiring"
+            f"Servo inventory changed during scanning for IDs {sorted(unstable)}. "
+            "Check power and wiring."
         )
     return tuple(sorted(found))
 

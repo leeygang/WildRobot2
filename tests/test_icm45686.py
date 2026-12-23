@@ -144,6 +144,32 @@ def capture(path, hardware, config=None, cycles=1, diagnose_timing=False):
     )
 
 
+@pytest.mark.parametrize("fault", [None, "identity", "irq", "irq_stuck", "stall"])
+def test_on_device_wiring_check_exercises_imu_and_releases_spi(
+    hardware, tmp_path, monkeypatch, fault
+):
+    from wr2.tools import check_hardware
+
+    clock, boards, options = hardware
+    if fault:
+        options[fault] = {"identity": 0xFF, "irq": False}.get(fault, True)
+    probe = tool.probe
+
+    def run_probe(*args, **kwargs):
+        return probe(*args, **kwargs, clock=lambda: clock.now, sleep=driver.time.sleep)
+
+    monkeypatch.setattr(tool, "probe", run_probe)
+    monkeypatch.setattr(check_hardware, "check_port", lambda port: None)
+    result = check_hardware.check_imu(
+        {"spi": driver.DEFAULT_SPI, "imu": {"sensor": "icm45686"}}, tmp_path / "imu"
+    )
+    assert result["passed"] is (fault is None)
+    assert boards[0].closed
+    if not fault:
+        assert result["idle_resume_passed"] and result["metrics"]["irq_tested"]
+        assert result["metrics"]["count"] > 300
+
+
 def test_probe_serializes_only_after_sensor_release(hardware, tmp_path, monkeypatch):
     _, boards, _ = hardware
     dumps = tool.json.dumps
