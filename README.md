@@ -15,7 +15,8 @@ without moving any joints. Add `--os-only` to inspect setup without opening the 
 See [runtime setup, export and validation](docs/design/runtime.md) and the
 [Mac commands to verify forward accuracy and collect read-only timing](docs/design/runtime.md#read-only-qualification-and-supported-trials).
 After a read-only pass, use the [operator-attended command delivery test](docs/design/runtime.md#3-supported-command-delivery-from-the-mac)
-with WR2 secured on a fixture.
+with WR2 secured on a fixture. Use the [dedicated elbow comparison](docs/design/runtime.md#dedicated-elbow-comparison)
+to compare the response of servos 32 and 42 under matched loading.
 Use [servo setup](docs/hardware/servo_setup.md) to discover a USB board, program
 isolated servo IDs, and move or calibrate selected HTD-45H servos.
 Use the [ICM-45686 SPI board test](docs/hardware/icm45686_board_test.md)

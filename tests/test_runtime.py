@@ -1014,6 +1014,7 @@ def test_startup_refuses_jump_beyond_existing_slew_limit(contract):
         )
 
 
+@pytest.mark.parametrize("elbows", [False, True])
 @pytest.mark.parametrize(
     "fault",
     [
@@ -1029,10 +1030,10 @@ def test_startup_refuses_jump_beyond_existing_slew_limit(contract):
     ],
 )
 def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
-    contract, tmp_path, monkeypatch, fault
+    contract, tmp_path, monkeypatch, fault, elbows
 ):
     import yaml
-    from wr2.tools import qualify_delivery as delivery
+    from wr2.tools import elbow_comparison, qualify_delivery as delivery
 
     config = make_hardware(contract, -1).config
     config["timing"]["qualified"] = False
@@ -1043,9 +1044,16 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
     }
     for name, (zero, _) in offsets.items():
         config["motors"][name]["zero_unit"] = zero
+    if elbows:
+        config["motors"]["left_elbow_pitch"].update(id=32, zero_unit=475)
+        config["motors"]["right_elbow_pitch"].update(id=42, zero_unit=503)
     path = tmp_path / "motors.yml"
     path.write_text(yaml.safe_dump(config))
     build = HardwareBuild.load(path, contract)
+    if elbows:
+        build = elbow_comparison.elbow_build(build)
+        assert list(build.boards) == ["upper_body"]
+        assert [m.servo_id for m in build.boards["upper_body"]] == [32, 42]
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(time, "monotonic", lambda: clock.now)
 
@@ -1122,12 +1130,16 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
     backend = RealWorld(contract, build, workers=workers, imu=imu)
     limits = {name: (0, 1000) for name in config["motors"]}
     if fault == "bad_limit":
-        limits["left_knee_pitch"] = (500, 1000)
+        if elbows:
+            limits["right_elbow_pitch"] = (0, 532)
+        else:
+            limits["left_knee_pitch"] = (500, 1000)
     actor = Actor()
     result = delivery.run_check(
         backend,
         WalkPolicy(contract, actor, action_delay_steps=0),
         limits,
+        elbows=elbows,
         confirm=lambda _: "" if fault == "cancel" else "ARM",
         clock=time.monotonic,
         sleep=lambda dt: setattr(clock, "now", clock.now + dt),
@@ -1138,7 +1150,28 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
     assert not build.timing_qualified and not backend.armed
     if fault in ("bad_limit", "tilt", "cancel"):
         assert all(not w.arm_done.is_set() for w in workers.values())
-    if fault is None:
+    if fault is None and elbows:
+        assert result["release_verified"] and actor.index == 0
+        assert len(result["strokes"]) == 60
+        assert len(result["samples"]) == 4255
+        cmds = np.array(
+            [row["units"] for row in result["delivery_trace"]["upper_body"]]
+        )
+        relative = cmds - [475, 503]
+        np.testing.assert_array_equal(relative[:, 0], -relative[:, 1])
+        assert (relative.min(axis=0) == -30).all() and (
+            relative.max(axis=0) == 30
+        ).all()
+        assert np.abs(np.diff(cmds, axis=0)).max() == 1
+        for motor in (32, 42):
+            for a in (-30, -20, -10, 10, 20, 30):
+                metric = result["metrics"][f"{motor}/{a:+d}"]
+                assert metric["passed"] == metric["trials"] == 5
+                assert metric["median_return"] == abs(a)
+                assert metric["repeatability_std_units"] == 0
+                assert metric["median_response_ms"] == pytest.approx(35)
+        assert not yaml.safe_load(path.read_text())["timing"]["qualified"]
+    elif fault is None:
         assert actor.index == delivery.STEPS + 1
         assert result["release_verified"]
         for role, worker in workers.items():
@@ -1152,7 +1185,13 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
 
 @pytest.mark.parametrize(
     "request_motion, passed, launch",
-    [(False, True, False), (True, False, False), (True, True, True)],
+    [
+        (None, True, False),
+        ("delivery", False, False),
+        ("delivery", True, True),
+        ("elbows", False, False),
+        ("elbows", True, True),
+    ],
 )
 def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
     tmp_path, monkeypatch, request_motion, passed, launch
@@ -1170,7 +1209,7 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
             return "1"
 
         def copy(self, local, remote, download=False):
-            if download and local.name == "delivery.json":
+            if download and local.name == f"{request_motion}.json":
                 local.write_text(json.dumps({"passed": True, "release_verified": True}))
 
     def ssh(args):
@@ -1209,11 +1248,13 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
     )
     monkeypatch.setattr(runtime.sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(runtime.subprocess, "run", ssh)
-    assert runtime.run("fixture", tmp_path, delivery=request_motion) == int(not passed)
+    mode = {request_motion: True} if request_motion else {}
+    assert runtime.run("fixture", tmp_path, **mode) == int(not passed)
     assert "--read-only" in calls[0][-1]
     assert len(calls) == 1 + int(launch)
     if launch:
         assert "-t" in calls[1] and "wr2.tools.qualify_delivery" in calls[1][-1]
+        assert ("--elbows" in calls[1][-1]) == (request_motion == "elbows")
 
 
 def test_read_only_qualification_requires_real_feedback_and_complete_log(

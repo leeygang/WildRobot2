@@ -108,6 +108,34 @@ def settled_positions(backend, ticks):
     return result
 
 
+def checked_feedback(backend):
+    period = backend.control_period_s
+    timing = backend.build.config["timing"]
+    obs = backend.read()
+    for role, worker in backend.workers.items():
+        if worker.replaced_targets:
+            raise RuntimeError(f"Target replaced before delivery on {role}")
+        if worker.delivery_trace:
+            batch = worker.delivery_trace[-1]
+            if batch["writes"] and batch["finish_s"] - batch["submit_s"] > period:
+                raise RuntimeError(f"Delivery exceeded one control period on {role}")
+    if (
+        np.arccos(np.clip(-obs.projected_gravity_torso[2], -1, 1))
+        >= timing["max_tilt_rad"]
+    ):
+        raise RuntimeError("Torso tilt limit exceeded")
+    return obs
+
+
+def finish_tick(begin, period, deadline, clock, sleep):
+    if clock() - begin > deadline:
+        raise RuntimeError("Delivery deadline exceeded after submission")
+    # Short waits limit timer coalescing. Never compress the next tick.
+    end = begin + period
+    while (remaining := end - clock()) > 0:
+        sleep(min(remaining, 0.003))
+
+
 def exercise(
     backend,
     policy,
@@ -157,21 +185,7 @@ def exercise(
         if previous is not None and begin - previous > deadline:
             raise RuntimeError("Delivery tick deadline exceeded")
         previous = begin
-        obs = backend.read()
-        for role, worker in backend.workers.items():
-            if worker.replaced_targets:
-                raise RuntimeError(f"Target replaced before delivery on {role}")
-            if worker.delivery_trace:
-                batch = worker.delivery_trace[-1]
-                if batch["writes"] and batch["finish_s"] - batch["submit_s"] > period:
-                    raise RuntimeError(
-                        f"Delivery exceeded one control period on {role}"
-                    )
-        if (
-            np.arccos(np.clip(-obs.projected_gravity_torso[2], -1, 1))
-            >= timing["max_tilt_rad"]
-        ):
-            raise RuntimeError("Torso tilt limit exceeded")
+        obs = checked_feedback(backend)
         if (
             np.max(np.abs(obs.joint_position_rad - start))
             > (TRAVEL + TOLERANCE) * c.command_resolution_rad + 1e-7
@@ -187,12 +201,7 @@ def exercise(
         ticks.append(backend.last_diagnostics)
         if index + 1 in (HOLD, 2 * HOLD + TRAVEL, STEPS):
             holds.append(settled_positions(backend, ticks))
-        if clock() - begin > deadline:
-            raise RuntimeError("Delivery deadline exceeded after submission")
-        # Short waits limit timer coalescing. Never compress the next tick.
-        end = begin + period
-        while (remaining := end - clock()) > 0:
-            sleep(min(remaining, 0.003))
+        finish_tick(begin, period, deadline, clock, sleep)
     report["settled_units"] = holds
 
 
@@ -258,7 +267,7 @@ def assess(backend, report):
             )
 
 
-def run_check(backend, policy, limits, **kwargs):
+def run_check(backend, policy, limits, *, elbows=False, **kwargs):
     report = dict(
         passed=False,
         errors=[],
@@ -269,15 +278,20 @@ def run_check(backend, policy, limits, **kwargs):
     )
     try:
         try:
-            exercise(backend, policy, limits, report, **kwargs)
+            if elbows:
+                from wr2.tools import elbow_comparison
+
+                elbow_comparison.exercise(backend, limits, report, **kwargs)
+            else:
+                exercise(backend, policy, limits, report, **kwargs)
         finally:
             backend.close()
             report["shutdown_complete"] = True
         for worker in backend.workers.values():
             if worker.error:
                 raise RuntimeError(worker.error)
-        assess(backend, report)
-        report["passed"] = True
+        if not elbows:
+            assess(backend, report)
     except (Exception, KeyboardInterrupt) as exc:
         report["errors"].append(str(exc) or type(exc).__name__)
     report["release_verified"] = (
@@ -286,13 +300,22 @@ def run_check(backend, policy, limits, **kwargs):
     report["delivery_trace"] = {
         role: w.delivery_trace for role, w in backend.workers.items()
     }
+    # A later stop should not erase earlier complete elbow strokes.
+    if elbows and "samples" in report and report["shutdown_complete"]:
+        try:
+            elbow_comparison.assess(backend, report)
+        except (ValueError, RuntimeError) as exc:
+            report["errors"].append(str(exc))
+    report["passed"] = not report["errors"] and report["release_verified"]
     return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--session", type=Path, required=True)
-    session = parser.parse_args().session
+    parser.add_argument("--elbows", action="store_true")
+    args = parser.parse_args()
+    session = args.session
     if not sys.stdin.isatty():
         parser.error("Powered delivery requires an attended terminal")
     bundle = PolicyBundle.load(session / "bundle")
@@ -305,17 +328,26 @@ def main():
 
     for sig in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, stop)
-    policy = WalkPolicy(
-        bundle.contract,
-        OnnxPolicy(bundle),
-        action_delay_steps=bundle.contract.training_action_delay_steps,
-    )
-    path = session / "delivery.json"
     limits = check_buses(build)
+    if args.elbows:
+        from wr2.tools.elbow_comparison import elbow_build
+
+        build = elbow_build(build)
+        policy = None
+    else:
+        policy = WalkPolicy(
+            bundle.contract,
+            OnnxPolicy(bundle),
+            action_delay_steps=bundle.contract.training_action_delay_steps,
+        )
+    path = session / ("elbows.json" if args.elbows else "delivery.json")
     with path.open("x") as stream:
-        result = run_check(RealWorld(bundle.contract, build), policy, limits)
+        result = run_check(
+            RealWorld(bundle.contract, build), policy, limits, elbows=args.elbows
+        )
         json.dump(result, stream, default=json_value, allow_nan=False)
-    print("Delivery test passed." if result["passed"] else "Delivery test stopped.")
+    label = "Elbow comparison" if args.elbows else "Delivery test"
+    print(f"{label} passed." if result["passed"] else f"{label} did not pass.")
     for reason in result["errors"]:
         print(reason)
     if not result["shutdown_complete"]:

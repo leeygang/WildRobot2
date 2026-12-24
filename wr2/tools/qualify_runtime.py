@@ -22,6 +22,7 @@ DEFAULT_BUNDLE = Path("results/runtime/wr2_cad20261220_restored40m")
 SOURCES = launcher.SOURCES + (
     "wr2/tools/qualify_runtime.py",
     "wr2/tools/qualify_delivery.py",
+    "wr2/tools/elbow_comparison.py",
     "wr2/actuation/servo_worker.py",
     "wr2/policies/bundle.py",
     "wr2/policies/run_policy.py",
@@ -153,7 +154,10 @@ def summarize(path, build, contract, steps=STEPS):
     )
 
 
-def run(host, bundle_path, dry_run=False, delivery=False):
+def run(host, bundle_path, dry_run=False, delivery=False, elbows=False):
+    if delivery and elbows:
+        raise ValueError("Choose either full delivery or the elbow comparison")
+    powered = delivery or elbows
     bundle = PolicyBundle.load(bundle_path)
     root = launcher.ROOT
     if git(root, "status", "--porcelain", "--", *SOURCES):
@@ -190,7 +194,7 @@ def run(host, bundle_path, dry_run=False, delivery=False):
         bundle=bundle.manifest,
         source_hashes={p: digest(root / p) for p in SOURCES},
     )
-    if delivery:
+    if powered:
         manifest["delivery_command"] = [
             ".venv/bin/python",
             "-m",
@@ -198,11 +202,13 @@ def run(host, bundle_path, dry_run=False, delivery=False):
             "--session",
             str(output),
         ]
+        if elbows:
+            manifest["delivery_command"].append("--elbows")
     if dry_run:
         HardwareBuild.load(root / "wr2/descriptions/wr2/motors.yml", bundle.contract)
         print(json.dumps(manifest, indent=2))
         return 0
-    if delivery and not sys.stdin.isatty():
+    if powered and not sys.stdin.isatty():
         raise LoopError("Use an attended terminal for the powered delivery test")
     print(
         f"Read-only run on {remote.target}. Support WR2, power the servos and stop other controllers.",
@@ -263,7 +269,7 @@ def run(host, bundle_path, dry_run=False, delivery=False):
     print(f"Pi checkout {source}\nPi bundle {output / 'bundle'}")
     if not result["passed"]:
         return 1
-    if not delivery:
+    if not powered:
         print("Read-only check complete. Torque was not enabled.")
         return 0
     print(
@@ -279,7 +285,7 @@ def run(host, bundle_path, dry_run=False, delivery=False):
     status = subprocess.run(
         ["ssh", *remote.options, "-t", remote.target, command]
     ).returncode
-    path = local / "delivery.json"
+    path = local / ("elbows.json" if elbows else "delivery.json")
     if (
         remote.python(
             "from pathlib import Path; import sys; p=Path(sys.argv[1]); print(int(p.is_file() and p.stat().st_size>0))",
@@ -294,7 +300,11 @@ def run(host, bundle_path, dry_run=False, delivery=False):
     report = json.loads(path.read_text())
     print(
         json.dumps(
-            {k: v for k, v in report.items() if k not in ("ticks", "delivery_trace")},
+            {
+                k: v
+                for k, v in report.items()
+                if k not in ("ticks", "delivery_trace", "samples", "strokes")
+            },
             indent=2,
         )
     )
@@ -306,10 +316,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="wrdev.local")
     parser.add_argument("--bundle", type=Path, default=DEFAULT_BUNDLE)
-    parser.add_argument(
+    motion = parser.add_mutually_exclusive_group()
+    motion.add_argument(
         "--delivery",
         action="store_true",
         help="After a fresh read-only pass, offer an attended powered 2.4-degree out-and-back on all 19 servos",
+    )
+    motion.add_argument(
+        "--elbows",
+        action="store_true",
+        help="After read-only timing, compare just the two supported elbows at ±10, ±20 and ±30 units",
     )
     parser.add_argument(
         "--dry-run",
@@ -318,7 +334,9 @@ def main():
     )
     args = parser.parse_args()
     try:
-        raise SystemExit(run(args.host, args.bundle, args.dry_run, args.delivery))
+        raise SystemExit(
+            run(args.host, args.bundle, args.dry_run, args.delivery, args.elbows)
+        )
     except (
         LoopError,
         OSError,

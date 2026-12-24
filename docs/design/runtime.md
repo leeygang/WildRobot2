@@ -357,6 +357,67 @@ maxima, and the measured positions for all three holds. The detailed
 Encoder readings show the mechanical response separately. A pass covers
 this small supported motion only. It leaves `timing.qualified` unchanged.
 
+### Dedicated elbow comparison
+
+Use this diagnostic for repeatable short travel on right elbow pitch (ID 42).
+It compares the left elbow (ID 32) at the same time. It leaves calibration,
+qualification and the full delivery test unchanged.
+
+1. With servo power off, secure the torso and both upper arms to a fixture.
+   Keep the feet unloaded. Match the forearm orientation and loading on the
+   two sides. Remove contact with supports, cables and the body throughout
+   the stroke. Allow **at least 10° of clearance each way** from elbow zero.
+   Make sure both forearms can safely settle when torque releases.
+2. Start near calibrated zero, within five encoder units (1.2°) on each
+   elbow. On this build left zero is 475 and right zero is 503. Power all
+   19 servos for reads, with torque off. Stop other servo and IMU programs.
+   Have an operator at the power cutoff.
+3. From the Mac repository root run
+
+   ```bash
+   uv run --extra dev python -m wr2.tools.qualify_runtime --host wrdev.local --elbows
+   ```
+
+   Add `--dry-run` for an offline preview. The live run begins with the same
+   1,500 read-only ticks and servo preflight as `--delivery`. The powered
+   stage opens only the upper-body bus and IMU. Its worker contains only
+   IDs 32 and 42. The remaining 17 joints stay unpowered by the test.
+4. Press Enter to cancel or type **ARM** and press Enter when clear. After
+   alignment, each elbow moves from calibrated zero to an offset and back.
+   The first stroke increases the left raw position and decreases the right
+   as in the original delivery test. Each pair then reverses those signs.
+   Cut power immediately on unexpected movement.
+
+| Excursion | Left endpoints | Right endpoints | Repetitions |
+|---|---|---|---|
+| ±10 units (2.4°) | 465, 485 | 493, 513 | 5 each way |
+| ±20 units (4.8°) | 455, 495 | 483, 523 | 5 each way |
+| ±30 units (7.2°) | 445, 505 | 473, 533 | 5 each way |
+
+The two elbows follow mirrored ramps at one unit per 20 ms, with a one-second
+hold at every endpoint and center. The powered sequence lasts about 85 s.
+The bus worker checks torque release before reporting the results.
+
+Review `elbows.json` in `results/runtime/qualification/<session>/` on the Mac.
+The adjacent `summary.json` covers only the read-only run. In the comparison
+report, a key such as `42/-10` means a raw offset of −10 from right elbow
+zero. Each `strokes` entry gives settled positions, travel, signed error
+and response time for a single out-and-back. The reported response is the
+delay from completion of the first moving write batch to a change of two
+encoder units confirmed by a second distinct sample. It includes polling
+delay. Unobserved responses are null. Repeatability is the standard deviation
+of the five settled endpoints. The center hysteresis estimate compares the
+two returns to the same center from opposite sides, following WR2's
+[matched-command hysteresis analysis](../../wr2/tools/servo_sysid/analysis/hysteresis.py).
+The result includes the effects of load and controller behavior.
+
+The last three distinct encoder samples must settle within five units.
+Short travel (less than excursion minus five in either direction) is recorded
+as a failed stroke and the diagnostic continues if the safety checks pass.
+An unsafe reading, missed deadline or failed settling check stops motion.
+Keep `timing.qualified` false and review the comparison before repeating full
+delivery. This diagnostic never runs the walking policy during motion.
+
 ### 4. Supported trials on the Pi, only after qualification
 
 **A read-only pass leaves `timing.qualified` false.** It cannot establish
