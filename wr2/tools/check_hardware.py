@@ -1,4 +1,4 @@
-"""Check the installed WR2 servo buses and ICM-45686 directly on the Pi.
+"""Check the OS, WR2 servo buses and ICM-45686 directly on the Pi.
 
 Run with the robot supported and still. The servo buses receive only reads.
 The IMU probe resets and configures the sensor for a short raw-data capture.
@@ -12,12 +12,10 @@ import json
 from pathlib import Path
 import subprocess
 
-import yaml
+from wr2.tools.pi_os import check_os
 
-from wr2.sensing.icm45686 import validate_config
-from wr2.sensing.icm45686_imu import sensor_kind
-from wr2.tools import probe_icm45686, servo_setup
-from wr2.tools.servo_zero import servo_inventory
+
+DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "descriptions/wr2/motors.yml"
 
 
 def check_port(port):
@@ -36,6 +34,8 @@ def check_port(port):
 
 
 def check_board(port, expected, assignments):
+    from wr2.tools import servo_setup
+
     result = dict(port=port, expected=expected, detected=[], readings=[], errors=[])
     errors = result["errors"]
     try:
@@ -85,6 +85,8 @@ def check_board(port, expected, assignments):
 
 
 def check_servos(config):
+    from wr2.tools.servo_zero import servo_inventory
+
     inventory = servo_inventory(config)
     assignments = {
         sid: f"expected on {role} for {joint}"
@@ -120,6 +122,10 @@ def check_servos(config):
 
 
 def check_imu(config, output):
+    from wr2.sensing.icm45686 import validate_config
+    from wr2.sensing.icm45686_imu import sensor_kind
+    from wr2.tools import probe_icm45686
+
     if sensor_kind(config) != "icm45686":
         raise ValueError("Expected ICM-45686 in motors.yml. Check imu.sensor and spi.")
     spi = config["spi"]
@@ -152,16 +158,27 @@ def check_imu(config, output):
     return cycle
 
 
-def run(config_path, output):
-    config = yaml.safe_load(config_path.read_text())
-    if not isinstance(config, dict) or config.get("schema_version") != 1:
-        raise ValueError("Unsupported hardware configuration schema")
+def run(config_path, output, *, os_only=False):
+    # Keep the OS diagnostics usable even before the runtime extra is installed.
+    try:
+        import yaml
+    except ImportError:
+        config = {}
+    else:
+        try:
+            config = yaml.safe_load(config_path.read_text())
+        except yaml.YAMLError as error:
+            raise ValueError(f"Invalid hardware configuration. {error}") from error
+        if not isinstance(config, dict) or config.get("schema_version") != 1:
+            raise ValueError("Unsupported hardware configuration schema")
     output.mkdir(parents=True, exist_ok=False)
-    results = {}
+    results = {"os": check_os(config)}
     for name, check in (
         ("servos", lambda: check_servos(config)),
         ("imu", lambda: check_imu(config, output / "imu")),
     ):
+        if os_only or not config:
+            break
         try:
             results[name] = check()
         except (
@@ -179,15 +196,21 @@ def run(config_path, output):
     summary.write_text(
         json.dumps(dict(passed=passed, **results), indent=2, allow_nan=False) + "\n"
     )
+    label = "OS" if os_only else "Hardware"
     print(
-        f"Hardware check {'PASSED' if passed else 'FAILED'}. Report saved to {summary}"
+        f"{label} check {'PASSED' if passed else 'FAILED'}. Report saved to {summary}"
     )
     return passed
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=servo_setup.DEFAULT_CONFIG)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument(
+        "--os-only",
+        action="store_true",
+        help="Check OS, runtime dependencies and device access without opening any buses",
+    )
     parser.add_argument(
         "--output", type=Path, help="New directory for the report and raw IMU samples"
     )
@@ -196,11 +219,11 @@ def main():
         timezone.utc
     ).strftime("%Y%m%d_%H%M%S_%f")
     try:
-        return 0 if run(args.config, output) else 1
+        return 0 if run(args.config, output, os_only=args.os_only) else 1
     except KeyboardInterrupt:
         print("Hardware check interrupted.")
         return 130
-    except (OSError, ValueError, yaml.YAMLError) as error:
+    except (OSError, ValueError) as error:
         parser.exit(1, f"Hardware check failed. {error}\n")
 
 

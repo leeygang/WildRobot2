@@ -1,6 +1,7 @@
 """Exercise the Pi wiring check without opening physical devices."""
 
 import json
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -8,6 +9,7 @@ import pytest
 import yaml
 
 from wr2.tools import check_hardware as check
+from wr2.tools import pi_os, servo_setup
 
 
 class ReadOnlyBus:
@@ -39,7 +41,7 @@ class ReadOnlyBus:
 
 @pytest.fixture
 def rig(tmp_path, monkeypatch):
-    config = yaml.safe_load(check.servo_setup.TEMPLATE.read_text())
+    config = yaml.safe_load(servo_setup.TEMPLATE.read_text())
     ids = {
         "left_leg": [10, 11, 12, 13, 14, 15],
         "right_leg": [20, 21, 22, 23, 24, 25],
@@ -55,7 +57,8 @@ def rig(tmp_path, monkeypatch):
     output = tmp_path / "check"
     path.write_text(yaml.safe_dump(config))
     monkeypatch.setattr(check, "check_port", lambda port: None)
-    monkeypatch.setattr(check.servo_setup, "open_bus", buses.__getitem__)
+    monkeypatch.setattr(servo_setup, "open_bus", buses.__getitem__)
+    monkeypatch.setattr(check, "check_os", lambda config: {"passed": True})
     monkeypatch.setattr(check, "check_imu", lambda config, output: {"passed": True})
     monkeypatch.setattr(
         sys, "argv", ["check_hardware", "--config", str(path), "--output", str(output)]
@@ -127,9 +130,7 @@ def test_duplicate_configuration_cannot_pass_or_open_a_bus(rig, monkeypatch):
     config = yaml.safe_load(path.read_text())
     config["motors"]["left_ankle_roll"]["id"] = 14
     path.write_text(yaml.safe_dump(config))
-    monkeypatch.setattr(
-        check.servo_setup, "open_bus", lambda _: pytest.fail("Opened bus")
-    )
+    monkeypatch.setattr(servo_setup, "open_bus", lambda _: pytest.fail("Opened bus"))
     assert check.main() == 1
     result = json.loads(summary.read_text())
     assert "duplicate" in result["servos"]["errors"][0]
@@ -145,7 +146,121 @@ def test_busy_device_fails_before_any_servo_request(tmp_path, monkeypatch):
         lambda *a, **kw: SimpleNamespace(returncode=0, stdout="123"),
     )
     monkeypatch.setattr(
-        check.servo_setup, "open_bus", lambda _: pytest.fail("Opened busy port")
+        servo_setup, "open_bus", lambda _: pytest.fail("Opened busy port")
     )
     result = check.check_board(str(port), {15: "left_ankle_roll"}, {})
     assert not result["passed"] and "123" in result["errors"][0]
+
+
+@pytest.fixture
+def pi(monkeypatch):
+    monkeypatch.setattr(pi_os.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(pi_os.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(
+        pi_os.platform,
+        "freedesktop_os_release",
+        lambda: {"PRETTY_NAME": "Ubuntu"},
+        raising=False,
+    )
+    monkeypatch.setattr(
+        pi_os.shutil, "which", lambda cmd: "/usr/bin/fuser" if cmd == "fuser" else None
+    )
+    monkeypatch.setattr(
+        pi_os,
+        "_read",
+        lambda path: "performance" if path.endswith("governor") else None,
+    )
+    monkeypatch.setattr(
+        pi_os,
+        "_device",
+        lambda path, hint, errors: dict(resolved=path, read_write=True),
+    )
+    provider = SimpleNamespace(
+        Serial=object, get_available_providers=lambda: ["CPUExecutionProvider"]
+    )
+    monkeypatch.setattr(pi_os.importlib, "import_module", lambda name: provider)
+    return provider
+
+
+def test_os_only_uses_configured_interfaces_without_touching_buses(
+    rig, pi, monkeypatch
+):
+    path, summary, _ = rig
+    config = yaml.safe_load(path.read_text())
+    config["spi"]["int_pin"] = None
+    path.write_text(yaml.safe_dump(config))
+    monkeypatch.setattr(check, "check_os", pi_os.check_os)
+    monkeypatch.setattr(check, "check_servos", lambda *_: pytest.fail("Opened USB"))
+    monkeypatch.setattr(check, "check_imu", lambda *_: pytest.fail("Opened SPI"))
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--os-only"])
+    assert check.main() == 0
+    result = json.loads(summary.read_text())
+    assert set(result) == {"os", "passed"} and result["passed"]
+    assert result["os"]["cpu_governor"] == "performance"
+    assert set(result["os"]["devices"]) == {
+        "spi",
+        "left_leg",
+        "right_leg",
+        "upper_body",
+    }
+    assert "RPi.GPIO" not in result["os"]["packages"]
+
+
+def test_os_failures_do_not_hide_working_hardware(rig, pi, monkeypatch):
+    _, summary, buses = rig
+    monkeypatch.setattr(check, "check_os", pi_os.check_os)
+    monkeypatch.setattr(pi_os.shutil, "which", lambda _: None)
+    pi.get_available_providers = lambda: []
+    assert check.main() == 1
+    result = json.loads(summary.read_text())
+    assert not result["passed"] and not result["os"]["passed"]
+    assert result["servos"]["passed"] and result["imu"]["passed"]
+    assert all(bus.closed for bus in buses.values())
+    errors = " ".join(result["os"]["errors"])
+    assert "psmisc" in errors and "CPUExecutionProvider" in errors
+    assert "RPi.GPIO" in result["os"]["packages"] and "gpio" in result["os"]["devices"]
+
+
+def test_device_check_distinguishes_missing_and_denied_access(tmp_path, monkeypatch):
+    errors = []
+    node = tmp_path / "spi0"
+    assert not pi_os._device(str(node), "Enable SPI", errors)["read_write"]
+    assert "Enable SPI" in errors[0]
+    node.touch()
+    monkeypatch.setattr(pi_os.os, "access", lambda path, mode: False)
+    assert not pi_os._device(str(node), "Enable SPI", errors)["read_write"]
+    assert "read/write" in errors[-1] and "group" in errors[-1]
+
+
+def test_firmware_throttle_flags_warn_without_failing_os_setup(rig, pi, monkeypatch):
+    monkeypatch.setattr(pi_os.shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+    monkeypatch.setattr(
+        pi_os.subprocess, "check_output", lambda *a, **kw: "throttled=0x40001\n"
+    )
+    report = pi_os.check_os(yaml.safe_load(rig[0].read_text()))
+    assert report["passed"] and report["throttled"] == "0x40001"
+    assert report["warnings"] == [
+        "Active undervoltage",
+        "Earlier throttling since boot",
+    ]
+
+
+def test_os_check_explains_missing_runtime_before_importing_drivers(tmp_path):
+    output = tmp_path / "os"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-S",
+            "-m",
+            "wr2.tools.check_hardware",
+            "--os-only",
+            "--output",
+            str(output),
+        ],
+        text=True,
+        capture_output=True,
+    )
+    assert proc.returncode == 1 and "Traceback" not in proc.stderr
+    result = json.loads((output / "summary.json").read_text())
+    assert not result["passed"] and result["os"]["packages"]["yaml"] is None
+    assert "uv sync --locked" in proc.stdout

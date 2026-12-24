@@ -180,6 +180,12 @@ The check reads the installed `wr2/descriptions/wr2/motors.yml`. Use
 zero units or IMU calibration is required. The check leaves servo IDs, torque,
 targets, calibration and timing qualification unchanged.
 
+- **OS setup.** Check Linux, Python 3.10 or newer, `fuser`, the runtime
+  imports and ONNX Runtime CPU support. Inspect the current user's read/write
+  access to the three configured serial ports, `/dev/spidev0.0` and, for
+  INT1, `/dev/gpiomem`. The report includes the Pi model, distribution,
+  kernel, architecture and group membership. Missing devices and denied
+  permissions have separate diagnostics. Run as the user who runs the policy.
 - **Servos.** Each USB board is scanned twice for IDs 0–253. Expect six IDs
   on each leg and seven on the upper body. The report names missing,
   misplaced, unexpected or unstable IDs and shows encoder units, supply voltage,
@@ -192,10 +198,25 @@ targets, calibration and timing qualification unchanged.
   INT1 on GPIO17 unless `spi.int_pin` is null, in which case it reports that
   the interrupt check was omitted.
 
-Exit code 0 means both checks passed, 1 means a check failed, and 130 means
-interruption. The command prints a report and saves `summary.json` and raw
-IMU evidence under `results/hardware/<timestamp>/`. Use `--output PATH` to
-choose a new directory. This short check does not qualify 50 Hz runtime timing.
+To inspect setup without opening the buses or resetting the IMU, use
+
+```bash
+uv run --no-sync python -m wr2.tools.check_hardware --os-only
+```
+
+The OS check still needs the USB adapters connected to verify their device
+paths. It reports the CPU governor and temperature when available and decodes
+current and previous undervoltage or throttling from
+[`vcgencmd get_throttled`](https://www.raspberrypi.com/documentation/computers/os.html#vcgencmd).
+These readings are advisory. If SPI0 is missing, check
+[SPI enablement](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#spi)
+and reboot after changing the boot configuration.
+
+Exit code 0 means all requested checks passed, 1 means a check failed, and
+130 means interruption. The command saves `summary.json` under
+`results/hardware/<timestamp>/` with a separate `os` section. The full run
+also saves raw IMU evidence. Use `--output PATH` to choose a new directory.
+This short check does not qualify 50 Hz runtime timing.
 
 ## Read-only qualification and supported trials
 
