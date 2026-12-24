@@ -168,11 +168,12 @@ uv run --no-sync python -m wr2.tools.setup_imu
 
 On `wrdev.local`, support WR2 and keep it still. Power all three USB boards,
 the servos and the IMU. Stop other servo and SPI programs before running the
-check from the WildRobot2 checkout. It uses the runtime environment and
-`fuser` from the Ubuntu `psmisc` package.
+check from the WildRobot2 checkout. It uses `fuser` from the Debian/Ubuntu
+`psmisc` package. This command installs the locked runtime dependencies
+on first use, including when `.venv` is empty.
 
 ```bash
-uv run --no-sync python -m wr2.tools.check_hardware
+uv run --locked --python 3.10 --extra runtime python -m wr2.tools.check_hardware
 ```
 
 The check reads the installed `wr2/descriptions/wr2/motors.yml`. Use
@@ -201,8 +202,12 @@ targets, calibration and timing qualification unchanged.
 To inspect setup without opening the buses or resetting the IMU, use
 
 ```bash
-uv run --no-sync python -m wr2.tools.check_hardware --os-only
+uv run --locked --python 3.10 --extra runtime python -m wr2.tools.check_hardware --os-only
 ```
+
+Use `--no-sync` only after installing the runtime dependencies. If PyYAML
+is missing, the checker cannot read `motors.yml` and skips the configured
+USB and GPIO checks. Install the dependencies before editing port mappings.
 
 The OS check still needs the USB adapters connected to verify their device
 paths. It reports the CPU governor and temperature when available and decodes

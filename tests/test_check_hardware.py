@@ -245,7 +245,10 @@ def test_firmware_throttle_flags_warn_without_failing_os_setup(rig, pi, monkeypa
     ]
 
 
-def test_os_check_explains_missing_runtime_before_importing_drivers(tmp_path):
+@pytest.mark.parametrize("os_only", [False, True])
+def test_missing_yaml_skips_configured_checks_without_claiming_unassigned_ports(
+    tmp_path, os_only
+):
     output = tmp_path / "os"
     proc = subprocess.run(
         [
@@ -253,7 +256,7 @@ def test_os_check_explains_missing_runtime_before_importing_drivers(tmp_path):
             "-S",
             "-m",
             "wr2.tools.check_hardware",
-            "--os-only",
+            *(["--os-only"] if os_only else []),
             "--output",
             str(output),
         ],
@@ -264,3 +267,19 @@ def test_os_check_explains_missing_runtime_before_importing_drivers(tmp_path):
     result = json.loads((output / "summary.json").read_text())
     assert not result["passed"] and result["os"]["packages"]["yaml"] is None
     assert "uv sync --locked" in proc.stdout
+    assert "PyYAML" in proc.stdout and "Set the USB port" not in proc.stdout
+    assert "Set the USB port" not in json.dumps(result)
+    assert set(result["os"]["devices"]) == {"spi"}
+    if os_only:
+        assert "servos" not in result and "imu" not in result
+    else:
+        assert result["servos"]["skipped"] and result["imu"]["skipped"]
+
+
+def test_loaded_config_still_reports_a_missing_port(rig, pi):
+    path, _, _ = rig
+    config = yaml.safe_load(path.read_text())
+    config["boards"]["left_leg"]["port"] = None
+    report = pi_os.check_os(config)
+    assert not report["passed"]
+    assert report["errors"] == ["Set the USB port for left_leg in motors.yml"]

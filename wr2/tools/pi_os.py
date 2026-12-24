@@ -107,7 +107,7 @@ def check_os(config):
     if not info["fuser"]:
         errors.append("Install psmisc for the fuser device ownership check")
 
-    spi = config.get("spi") or {}
+    spi = (config or {}).get("spi") or {}
     if not isinstance(spi, dict):
         errors.append("Invalid SPI configuration in motors.yml")
         spi = {}
@@ -135,18 +135,21 @@ def check_os(config):
         )
 
     devices = {}
-    boards = config.get("boards")
-    if not isinstance(boards, dict):
-        boards = {}
-    for role in ("left_leg", "right_leg", "upper_body"):
-        board = boards.get(role)
-        port = board.get("port") if isinstance(board, dict) else None
-        if isinstance(port, str) and port.startswith("/dev/"):
-            devices[role] = _device(
-                port, "Check USB power, cable and /dev/serial/by-id/.", errors
-            )
-        else:
-            errors.append(f"Set the USB port for {role} in motors.yml")
+    if config is None:
+        errors.append(
+            "PyYAML is unavailable. USB port mappings and GPIO settings were not checked."
+        )
+    else:
+        boards = config.get("boards")
+        for role in ("left_leg", "right_leg", "upper_body"):
+            board = boards.get(role) if isinstance(boards, dict) else None
+            port = board.get("port") if isinstance(board, dict) else None
+            if isinstance(port, str) and port.startswith("/dev/"):
+                devices[role] = _device(
+                    port, "Check USB power, cable and /dev/serial/by-id/.", errors
+                )
+            else:
+                errors.append(f"Set the USB port for {role} in motors.yml")
     devices["spi"] = _device(
         "/dev/spidev0.0",
         "Enable SPI0 (dtparam=spi=on in /boot/firmware/config.txt) and reboot.",
@@ -174,10 +177,8 @@ def check_os(config):
         f"  CPU governor={info['cpu_governor'] or 'unavailable'}  temperature={cpu_temp}  "
         f"throttled={info['throttled'] or 'unavailable'}"
     )
-    print(
-        "  Runtime modules  "
-        + ", ".join(name for name, version in packages.items() if version)
-    )
+    available = ", ".join(name for name, version in packages.items() if version)
+    print(f"  Runtime modules  {available or 'none available'}")
     for name, device in devices.items():
         print(
             f"  {name}  {device['resolved']}  read/write={'yes' if device['read_write'] else 'no'}"

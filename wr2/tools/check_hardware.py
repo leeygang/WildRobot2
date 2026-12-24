@@ -163,7 +163,7 @@ def run(config_path, output, *, os_only=False):
     try:
         import yaml
     except ImportError:
-        config = {}
+        config = None
     else:
         try:
             config = yaml.safe_load(config_path.read_text())
@@ -177,8 +177,13 @@ def run(config_path, output, *, os_only=False):
         ("servos", lambda: check_servos(config)),
         ("imu", lambda: check_imu(config, output / "imu")),
     ):
-        if os_only or not config:
+        if os_only:
             break
+        if config is None:
+            reason = "Hardware configuration could not be read."
+            print(f"[SKIP] {name}  {reason}")
+            results[name] = dict(passed=False, skipped=True, reason=reason)
+            continue
         try:
             results[name] = check()
         except (
