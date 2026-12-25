@@ -27,6 +27,11 @@ from wr2.tools.servo_setup import VERIFY_RETRIES
 
 # Keep the existing 3.6-degree standing limit independent of future diagnostic strokes.
 MAX_TRACKING_UNITS = 15
+PAUSE_UNITS = 10
+TICKS_PER_STEP = 2  # One 0.24 degree step per 40 ms at 50 Hz.
+MAX_PAUSE_TICKS = HOLD  # One second for a joint to catch up.
+MAX_PAUSED_PER_RAMP = 3 * MAX_PAUSE_TICKS
+STAND_SECONDS = 5.0
 
 
 def review_return(delivery, build, c):
@@ -296,11 +301,17 @@ def plan(backend, obs, limits, *, delivery_review=None):
 
 
 def ramp_steps(c, rows):
-    # ToddlerBot stand preparation, extended to the one-unit/tick speed tested on WR2.
-    return max(
-        math.ceil(2 * c.normalization_scale / c.control_period_s),
+    # Keep ToddlerBot's scaled preparation minimum, extending it for large moves.
+    return TICKS_PER_STEP * max(
+        math.ceil(2 * c.normalization_scale / (c.control_period_s * TICKS_PER_STEP)),
         max(abs(row["home"] - row["start"]) for row in rows.values()),
     )
+
+
+def needs_pause(phase, error, waiting):
+    if phase not in ("prepare", "return"):
+        return False
+    return error > TOLERANCE if waiting else error >= PAUSE_UNITS
 
 
 def preview(rows, period, steps, hold):
@@ -318,7 +329,11 @@ def preview(rows, period, steps, hold):
         )
     lines.extend(
         (
-            f"Move to home in {steps * period:.2f}s, hold {hold * period:.2f}s, return in {steps * period:.2f}s.",
+            f"Allow at least {steps * period:.2f}s each way (6 degrees/s maximum).",
+            f"At {PAUSE_UNITS} units of error all targets pause until every joint is within {TOLERANCE}.",
+            f"Allow up to {MAX_PAUSE_TICKS} ticks per pause (~{MAX_PAUSE_TICKS * period:g}s), "
+            f"{MAX_PAUSED_PER_RAMP} paused ticks total each way (~{MAX_PAUSED_PER_RAMP * period:g}s).",
+            f"Check home for {HOLD * period:.2f}s, then hold for {hold * period:.2f}s before returning.",
             f"ID 42 stays at home during return. Verify for {HOLD * period:.2f}s, then release torque.",
             "A fault skips the return and triggers torque release. No active balance.",
             "Type ARM to start or press Enter to cancel: ",
@@ -341,12 +356,13 @@ def exercise(
     c = backend.contract
     period = c.control_period_s
     deadline = period + backend.build.config["timing"]["max_cycle_overrun_s"]
-    hold = math.ceil(5 * c.normalization_scale / period)
+    hold = math.ceil(STAND_SECONDS / period)
     report.update(
         scope="Stage A suspended pose only. No weight bearing, balance or walking.",
         delivery_session=delivery_session,
         settled_units={},
         limits=limits,
+        pauses=[],
     )
     notice = ""
     if delivery_review:
@@ -374,33 +390,47 @@ def exercise(
             raise RuntimeError(f"{name} moved during confirmation. No torque enabled")
     steps = ramp_steps(c, rows)
     report.update(
-        joints=rows, ramp_ticks=steps, hold_ticks=hold, return_hold_ticks=HOLD
+        joints=rows,
+        ramp_ticks=steps,
+        verify_ticks=HOLD,
+        hold_ticks=hold,
+        return_hold_ticks=HOLD,
     )
+    starts = backend._target_units(start)
     for worker in backend.workers.values():
         worker.delivery_trace = []
     backend._hold_start_pose(obs)
     report["all_torque_enabled"] = True
     ticks = report["ticks"]
     previous = start
-    elbow = c.actuator_names.index(RIGHT_ELBOW)
     checked = dict.fromkeys(backend.workers, 0)
     last_sample = None
     for phase, origin, goal, count in (
         ("prepare", start, home, steps),
+        ("verify", home, home, HOLD),
         ("stand", home, home, hold),
         ("return", home, back, steps),
         ("settle", back, back, HOLD),
     ):
-        for index in range(count):
+        index = paused_ticks = 0
+        pause = None
+        while index < count:
             begin = clock()
             if ticks and begin - ticks[-1]["tick_s"] > deadline:
                 raise RuntimeError("Standing tick deadline exceeded")
             obs = checked_feedback(backend)
             diag = backend.last_diagnostics
+            # Compare encoder units to the last quantized targets actually submitted.
+            prior = ticks[-1]["target_units"] if ticks else starts
+            peak = -1
             # Check every completed batch, even when two finished between observations.
             for role, worker in backend.workers.items():
-                for motor, raw in zip(
-                    worker.motors, diag["buses"][role]["position_units"]
+                state = diag["buses"][role]
+                for motor, raw, desired, age in zip(
+                    worker.motors,
+                    state["position_units"],
+                    prior[role],
+                    state["position_age_s"],
                 ):
                     if (
                         delivery_review
@@ -415,6 +445,16 @@ def exercise(
                         raise RuntimeError(
                             f"{motor.name} feedback outside installed limits"
                         )
+                    error = abs(raw - desired)
+                    if (
+                        phase in ("return", "settle")
+                        and motor.name == RIGHT_ELBOW
+                        and error > TOLERANCE
+                    ):
+                        raise RuntimeError("Servo 42 moved outside the home hold")
+                    if error > peak:
+                        peak = error
+                        worst = motor.name, motor.servo_id, desired, raw, age
                 trace = worker.delivery_trace
                 end = len(trace)
                 for batch in trace[checked[role] : end]:
@@ -430,23 +470,59 @@ def exercise(
             ):
                 raise RuntimeError("No fresh IMU sample during standing")
             last_sample = sample
-            error = np.abs(obs.joint_position_rad - previous) / c.command_resolution_rad
-            if phase in ("return", "settle") and error[elbow] > TOLERANCE + 1e-4:
-                raise RuntimeError("Servo 42 moved outside the home hold")
-            limit = (
-                TOLERANCE if phase == "stand" and index >= HOLD else MAX_TRACKING_UNITS
+            limit = TOLERANCE if phase == "stand" else MAX_TRACKING_UNITS
+            waiting = needs_pause(phase, peak, pause is not None)
+            expired = waiting and (
+                paused_ticks >= MAX_PAUSED_PER_RAMP
+                or (pause is not None and pause["ticks"] >= MAX_PAUSE_TICKS)
             )
-            if error.max() > limit + 1e-4:
-                j = int(error.argmax())
-                raise RuntimeError(
-                    f"{c.actuator_names[j]} tracking error {error[j]:.1f} units in {phase}"
+            if peak > limit or expired or (waiting and pause is None):
+                name, sid, desired, raw, age = worst
+                event = dict(
+                    phase=phase,
+                    tick=len(ticks),
+                    joint=name,
+                    id=sid,
+                    target_units=desired,
+                    measured_units=raw,
+                    error_units=peak,
+                    encoder_age_s=age,
                 )
-            target = origin + ((index + 1) / count) * (goal - origin)
+                if peak > limit or expired:
+                    report["tracking_fault"] = event
+                    if peak > limit:
+                        raise RuntimeError(
+                            f"{name} tracking error {peak:.1f} units in {phase}"
+                        )
+                    raise RuntimeError(
+                        f"{name} failed to catch up in {phase}. Error {peak:g} units"
+                    )
+                pause = dict(event, ticks=0, resumed=False)
+                report["pauses"].append(pause)
+            if waiting:
+                # Keep submitting the same target for the watchdog. Bus workers skip duplicate writes.
+                target = previous
+                paused_ticks += 1
+                pause["ticks"] += 1
+            else:
+                if pause is not None:
+                    pause["resumed"] = True
+                    pause = None
+                index += 1
+                if phase in ("prepare", "return"):
+                    target = (
+                        previous
+                        if index % TICKS_PER_STEP
+                        else origin + (index / count) * (goal - origin)
+                    )
+                else:
+                    target = goal
             if clock() - begin > deadline:
                 raise RuntimeError("Standing deadline exceeded before submission")
             backend.write_joint_targets(target)
             diag.update(
                 phase=phase,
+                paused=waiting,
                 tick_s=begin,
                 observation_s=obs.time_s,
                 tilt_rad=float(
@@ -455,7 +531,7 @@ def exercise(
             )
             ticks.append(diag)
             previous = target
-            if phase in ("stand", "settle") and index == count - 1:
+            if phase in ("verify", "stand", "settle") and index == count:
                 pose, failed = check_hold(backend, report, [], None)
                 report["settled_units"][phase] = pose
                 if failed:
@@ -467,11 +543,38 @@ def assess(report, build, c):
     """Verify the recorded command trace and encoder results on the Pi and Mac."""
     ticks = report["ticks"]
     n = ramp_steps(c, report["joints"])
-    hold = math.ceil(5 * c.normalization_scale / c.control_period_s)
+    hold = math.ceil(STAND_SECONDS / c.control_period_s)
     timing = build.config["timing"]
-    phases = ["prepare"] * n + ["stand"] * hold + ["return"] * n + ["settle"] * HOLD
-    if [t["phase"] for t in ticks] != phases:
+    phases = (
+        ["prepare"] * n
+        + ["verify"] * HOLD
+        + ["stand"] * hold
+        + ["return"] * n
+        + ["settle"] * HOLD
+    )
+    active = np.array([not t["paused"] for t in ticks], dtype=bool)
+    completed = [t for t in ticks if not t["paused"]]
+    if [t["phase"] for t in completed] != phases:
         raise RuntimeError("Incomplete suspended standing sequence")
+    # Recompute the three fresh readings at each endpoint, including before
+    # the five-second hold. A saved median alone cannot establish freshness.
+    endpoints = (
+        ("verify", n + HOLD, "home", HOLD),
+        ("stand", n + HOLD + hold, "home", hold),
+        ("settle", len(phases), "back", HOLD),
+    )
+    for phase, end, _, _ in endpoints:
+        pose, failed = check_hold(
+            SimpleNamespace(build=build), {"ticks": completed[:end]}, [], None
+        )
+        if failed or pose != report["settled_units"][phase]:
+            raise RuntimeError(f"Unverified standing position in {phase}")
+    report["pause_ticks"] = int(np.count_nonzero(~active))
+    report["phase_ticks"] = {
+        phase: sum(t["phase"] == phase for t in ticks)
+        for phase in ("prepare", "verify", "stand", "return", "settle")
+    }
+    peak = np.zeros(len(ticks))
     imu_times = np.array([t["observation_s"] - t["imu_age_s"][0] for t in ticks])
     counts = np.array([t["imu"]["sample_count"] for t in ticks])
     if np.any(np.diff(imu_times) <= 0) or np.any(np.diff(counts) <= 0):
@@ -511,6 +614,15 @@ def assess(report, build, c):
         changes = np.diff(np.vstack((starts, commands)), axis=0)
         if np.abs(changes).max() > 1:
             raise RuntimeError(f"Standing command step exceeds one unit on {role}")
+        moving = changes[active]
+        if (
+            np.any(changes[~active])
+            or np.any(moving[:n:TICKS_PER_STEP])
+            or np.any(moving[n + HOLD + hold : -HOLD : TICKS_PER_STEP])
+        ):
+            raise RuntimeError(
+                f"Unexpected standing command during a pause or dwell on {role}"
+            )
         if not np.array_equal(
             np.count_nonzero(changes, axis=1), [b["writes"] for b in batches]
         ):
@@ -536,23 +648,15 @@ def assess(report, build, c):
                         f"Reviewed {motor.name} left standing home tolerance"
                     )
         tracking = np.abs(feedback - np.vstack((starts, commands[:-1])))
-        if (
-            tracking.max() > MAX_TRACKING_UNITS
-            or tracking[n + HOLD : n + hold].max() > TOLERANCE
-        ):
+        peak = np.maximum(peak, tracking.max(axis=1))
+        hold_tracking = tracking[active][n + HOLD : n + HOLD + hold]
+        if tracking.max() > MAX_TRACKING_UNITS or hold_tracking.max() > TOLERANCE:
             raise RuntimeError(f"Standing tracking failed on {role}")
-        for phase, end, key, duration in (
-            ("stand", n + hold, "home", hold),
-            ("settle", len(ticks), "back", HOLD),
-        ):
+        commands = commands[active]
+        for phase, end, key, duration in endpoints:
             goal = [r[key] for r in rows]
             if not np.all(commands[end - duration : end] == goal):
                 raise RuntimeError(f"Incorrect {phase} targets on {role}")
-            if any(
-                abs(report["settled_units"][phase][m.name] - v) > TOLERANCE
-                for m, v in zip(motors, goal)
-            ):
-                raise RuntimeError(f"Standing tracking failed on {role}")
         health = np.asarray([s["health"] for s in states])
         if (
             not np.all(health[:, :, 2] == 1)
@@ -566,7 +670,27 @@ def assess(report, build, c):
             max_submit_to_finish_s=latency,
             max_encoder_age_s=float(ages.max()),
             max_tracking_error_units=float(tracking.max()),
-            max_hold_error_units=float(tracking[n + HOLD : n + hold].max()),
+            max_hold_error_units=float(hold_tracking.max()),
             min_voltage_v=float(health[:, :, 1].min()),
             max_temperature_c=float(health[:, :, 0].max()),
         )
+
+    # Independently replay the pacing decisions from encoder feedback on both hosts.
+    progress = consecutive = 0
+    totals = {"prepare": 0, "return": 0}
+    for tick, error in zip(ticks, peak):
+        phase = tick["phase"]
+        if (
+            progress >= len(phases)
+            or phase != phases[progress]
+            or (tick["paused"] != needs_pause(phase, error, consecutive > 0))
+        ):
+            raise RuntimeError("Standing pause does not match measured tracking error")
+        if tick["paused"]:
+            consecutive += 1
+            totals[phase] += 1
+            if consecutive > MAX_PAUSE_TICKS or totals[phase] > MAX_PAUSED_PER_RAMP:
+                raise RuntimeError("Standing pause exceeded time limit")
+        else:
+            consecutive = 0
+            progress += 1

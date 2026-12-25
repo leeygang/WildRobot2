@@ -1925,6 +1925,12 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "late",
         "missing_command",
         "stuck",
+        "catch_up",
+        "return_lag",
+        "excess_error",
+        "repeated_lag",
+        "paused_stale",
+        "unsettled_home",
         "drift",
         "elbow_return_drift",
         "reviewed",
@@ -1979,18 +1985,21 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         def snapshot(self):
             n = len(self.pos)
             now = clock.now
+            stale = self.armed and (
+                fault == "stale"
+                or (fault == "paused_stale" and len(self.delivery_trace) > 30)
+            )
             return dict(
                 position_units=self.pos.copy(),
                 velocity_units_s=np.zeros(n),
-                position_time_s=np.full(
-                    n, now - (1 if self.armed and fault == "stale" else 0)
-                ),
+                position_time_s=np.full(n, now - int(stale)),
                 health=np.tile([28.0, 12.0, float(self.armed)], (n, 1)),
                 health_time_s=np.full((n, 3), now),
             )
 
         def arm(self, hold):
             self.pos = np.array(hold)
+            self.last_sent = self.pos.copy()
             self.armed = True
             self.arm_done.set()
 
@@ -2001,20 +2010,32 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             self.delivery_trace.append(
                 dict(
                     units=units,
-                    writes=int(np.count_nonzero(self.pos != units)),
+                    writes=int(np.count_nonzero(self.last_sent != units)),
                     submit_s=clock.now,
                     start_s=clock.now + 0.001,
                     finish_s=clock.now
                     + (0.023 if fault == "late" and i == 5 else 0.004),
                 )
             )
+            self.last_sent = np.array(units)
             for j, m in enumerate(self.motors):
-                if fault == "stuck" and m.name == "left_knee_pitch":
-                    continue
                 self.pos[j] = units[j]
-                if fault == "drift" and m.name == "left_knee_pitch" and i > 230:
-                    self.pos[j] -= 6
-                if fault == "elbow_return_drift" and m.servo_id == 42 and i == 400:
+                if m.name == "left_knee_pitch":
+                    if fault in ("stuck", "paused_stale"):
+                        self.pos[j] = 495
+                    if fault == "catch_up" and 39 <= i < 48:
+                        self.pos[j] -= 10 if i < 43 else 6
+                    if fault == "return_lag" and 660 <= i < 670:
+                        self.pos[j] += 11
+                    if fault == "excess_error" and i == 48:
+                        self.pos[j] -= 16
+                    if fault == "repeated_lag" and i >= 40 and i % 11 != 0:
+                        self.pos[j] -= 10
+                    if fault == "unsettled_home" and i >= 330:
+                        self.pos[j] -= 6
+                    if fault == "drift" and i == 401:
+                        self.pos[j] -= 6
+                if fault == "elbow_return_drift" and m.servo_id == 42 and i == 680:
                     self.pos[j] += 6
                 if fault == "review_drift" and m.name == "left_hip_roll" and i == 20:
                     self.pos[j] += 6
@@ -2087,7 +2108,8 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         clock=time.monotonic,
         sleep=lambda dt: setattr(clock, "now", clock.now + dt),
     )
-    assert result["passed"] == (fault in (None, "reviewed")), result["errors"]
+    success = fault in (None, "reviewed", "catch_up", "return_lag")
+    assert result["passed"] == success, result["errors"]
     assert all(w.closed and not w.armed for w in workers.values())
     assert not backend.armed and not build.timing_qualified
     assert yaml.safe_load(path.read_text()) == config
@@ -2098,7 +2120,21 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     assert result["release_verified"] == (fault != "unload")
     if fault == "reviewed":
         assert result["delivery_review"] == review
-    elif fault:
+    elif not success:
+        if fault == "stuck":
+            assert "catch up" in result["errors"][0]
+            assert sum(t["paused"] for t in result["ticks"]) == 50
+        if fault == "repeated_lag":
+            assert sum(t["paused"] for t in result["ticks"]) == 150
+        if fault == "excess_error":
+            assert "16.0 units" in result["errors"][0]
+            assert result["tracking_fault"]["joint"] == "left_knee_pitch"
+            assert not result["pauses"]
+        if fault == "paused_stale":
+            assert "Stale encoder" in result["errors"][0] and result["pauses"]
+        if fault == "unsettled_home":
+            assert "Failed to settle in verify" in result["errors"][0]
+            assert all(t["phase"] != "stand" for t in result["ticks"])
         if fault == "elbow_return_drift":
             assert "Servo 42" in result["errors"][0]
             assert result["ticks"][-1]["phase"] == "return"
@@ -2106,9 +2142,26 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             assert all(t["phase"] != "return" for t in result["ticks"])
         return
     assert len(result["joints"]) == 19
-    assert len(result["ticks"]) == 2 * result["ramp_ticks"] + 208 + 50
-    assert result["ramp_ticks"] >= 165
+    paused = [i for i, t in enumerate(result["ticks"]) if t["paused"]]
+    assert len(paused) == {"catch_up": 9, "return_lag": 10}.get(fault, 0)
+    assert len(result["ticks"]) == 2 * result["ramp_ticks"] + 50 + 250 + 50 + len(
+        paused
+    )
+    assert result["ramp_ticks"] == 330
+    assert sum(t["phase"] == "stand" for t in result["ticks"]) == 250
+    for i in paused:
+        assert (
+            result["ticks"][i]["target_units"] == result["ticks"][i - 1]["target_units"]
+        )
+        assert all(
+            trace[i]["writes"] == 0 for trace in result["delivery_trace"].values()
+        )
+    if paused:
+        assert result["pauses"][0]["joint"] == "left_knee_pitch"
+        assert result["pauses"][0]["ticks"] == len(paused)
+        assert result["pauses"][0]["resumed"]
     for name, row in result["joints"].items():
+        assert result["settled_units"]["verify"][name] == row["home"]
         assert result["settled_units"]["stand"][name] == row["home"]
         assert result["settled_units"]["settle"][name] == row["back"]
         assert row["back"] == (503 if name == "right_elbow_pitch" else row["start"])
@@ -2116,6 +2169,17 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     assert result["joints"]["right_elbow_pitch"]["start"] == 513
     saved = json.loads(json.dumps(result, default=json_value, allow_nan=False))
     qualify_stand.assess(saved, build, contract)
+    if paused:
+        assert saved["pause_ticks"] == len(paused)
+        saved["ticks"][paused[0]]["paused"] = False
+        with pytest.raises(RuntimeError, match="Incomplete"):
+            qualify_stand.assess(saved, build, contract)
+        saved["ticks"][paused[0]]["paused"] = True
+    if fault is None:
+        saved["settled_units"]["verify"]["left_knee_pitch"] -= 1
+        with pytest.raises(RuntimeError, match="Unverified standing position"):
+            qualify_stand.assess(saved, build, contract)
+        saved["settled_units"]["verify"]["left_knee_pitch"] += 1
     saved["delivery_trace"]["right_leg"][12]["units"][1] += 1
     with pytest.raises(RuntimeError, match="differ"):
         qualify_stand.assess(saved, build, contract)
