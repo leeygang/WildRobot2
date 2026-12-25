@@ -22,6 +22,7 @@ DEFAULT_BUNDLE = Path("results/runtime/wr2_cad20261220_restored40m")
 SOURCES = launcher.SOURCES + (
     "wr2/tools/qualify_runtime.py",
     "wr2/tools/qualify_delivery.py",
+    "wr2/tools/qualify_stand.py",
     "wr2/tools/elbow_comparison.py",
     "wr2/actuation/servo_worker.py",
     "wr2/policies/bundle.py",
@@ -187,12 +188,15 @@ def run(
     elbows=False,
     hold_42=False,
     diagnose_timing=False,
+    stand=False,
 ):
     if hold_42 and not delivery:
         raise ValueError("--hold-42 requires --delivery")
-    if delivery and elbows:
-        raise ValueError("Choose either full delivery or the elbow comparison")
-    powered = delivery or elbows
+    if sum((delivery, elbows, stand)) > 1:
+        raise ValueError(
+            "Choose either delivery, the elbow comparison or suspended standing"
+        )
+    powered = delivery or elbows or stand
     bundle = PolicyBundle.load(bundle_path)
     root = launcher.ROOT
     if git(root, "status", "--porcelain", "--", *SOURCES):
@@ -243,8 +247,18 @@ def run(
             manifest["delivery_command"].append("--elbows")
         if hold_42:
             manifest["delivery_command"].append("--hold-42")
+        if stand:
+            manifest["delivery_command"].append("--stand")
     if dry_run:
-        HardwareBuild.load(root / "wr2/descriptions/wr2/motors.yml", bundle.contract)
+        build = HardwareBuild.load(
+            root / "wr2/descriptions/wr2/motors.yml", bundle.contract
+        )
+        if stand:
+            from wr2.tools.qualify_stand import delivery_evidence
+
+            manifest["delivery_evidence"] = delivery_evidence(
+                root / base, build, bundle, host=host
+            )
         print(json.dumps(manifest, indent=2))
         return 0
     if powered and not sys.stdin.isatty():
@@ -311,6 +325,12 @@ def run(
     if not powered:
         print("Read-only check complete. Torque was not enabled.")
         return 0
+    if stand:
+        print(
+            "STAGE A. Suspend WR2 securely by the torso, both feet clear of the floor. "
+            "Keep all joints clear and the motor power cutoff within reach.",
+            flush=True,
+        )
     print(
         "Read-only check passed. The supported test requires confirmation on the Pi.",
         flush=True,
@@ -324,7 +344,9 @@ def run(
     status = subprocess.run(
         ["ssh", *remote.options, "-t", remote.target, command]
     ).returncode
-    path = local / ("elbows.json" if elbows else "delivery.json")
+    path = local / (
+        "stand.json" if stand else "elbows.json" if elbows else "delivery.json"
+    )
     if (
         remote.python(
             "from pathlib import Path; import sys; p=Path(sys.argv[1]); print(int(p.is_file() and p.stat().st_size>0))",
@@ -333,10 +355,19 @@ def run(
         != "1"
     ):
         raise LoopError(
-            "No delivery report. Check the Pi output and confirm torque is off."
+            "No powered test report. Check the Pi output and confirm torque is off."
         )
     remote.copy(path, str(output / path.name), download=True)
     report = json.loads(path.read_text())
+    if stand and report["passed"]:
+        from wr2.tools.qualify_stand import assess
+
+        try:
+            assess(report, build, bundle.contract)
+        except (ValueError, RuntimeError, KeyError) as exc:
+            raise LoopError(
+                f"Standing trace verification failed for {path}. {exc}"
+            ) from exc
     print(
         json.dumps(
             {
@@ -347,7 +378,9 @@ def run(
             indent=2,
         )
     )
-    print(f"Saved {path}. Review before standing. No arming permission was changed.")
+    print(
+        f"Saved {path}. Review before further motion. No arming permission was changed."
+    )
     return 0 if status == 0 and report["passed"] and report["release_verified"] else 1
 
 
@@ -360,6 +393,11 @@ def main():
         "--delivery",
         action="store_true",
         help="After a fresh read-only pass, offer an attended powered 2.4-degree out-and-back on all 19 servos",
+    )
+    motion.add_argument(
+        "--stand",
+        action="store_true",
+        help="After read-only timing, offer one attended suspended home pose, hold and return",
     )
     motion.add_argument(
         "--elbows",
@@ -392,10 +430,11 @@ def main():
                 args.elbows,
                 args.hold_42,
                 args.diagnose_timing,
+                stand=args.stand,
             )
         )
     except (
-        LoopError,
+        RuntimeError,
         OSError,
         ValueError,
         KeyError,

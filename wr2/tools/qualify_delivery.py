@@ -470,7 +470,9 @@ def assess(backend, report):
             )
 
 
-def run_check(backend, policy, limits, *, elbows=False, hold_42=False, **kwargs):
+def run_check(
+    backend, policy, limits, *, elbows=False, hold_42=False, stand=False, **kwargs
+):
     report = dict(
         passed=False,
         errors=[],
@@ -481,30 +483,38 @@ def run_check(backend, policy, limits, *, elbows=False, hold_42=False, **kwargs)
     )
     try:
         try:
-            if elbows and hold_42:
-                raise ValueError("Cannot hold servo 42 during elbow comparison")
-            if elbows:
+            if sum((stand, elbows, hold_42)) > 1:
+                raise ValueError("Choose one powered qualification mode")
+            if stand:
+                from wr2.tools import qualify_stand
+
+                qualify_stand.exercise(backend, limits, report, **kwargs)
+            elif elbows:
                 from wr2.tools import elbow_comparison
 
                 elbow_comparison.exercise(backend, limits, report, **kwargs)
             else:
                 exercise(backend, policy, limits, report, hold_42=hold_42, **kwargs)
         finally:
-            backend.close()
-            report["shutdown_complete"] = True
+            try:
+                backend.close()
+                report["shutdown_complete"] = True
+            finally:
+                report["delivery_trace"] = {
+                    role: w.delivery_trace for role, w in backend.workers.items()
+                }
         for worker in backend.workers.values():
             if worker.error:
                 raise RuntimeError(worker.error)
-        if not elbows:
+        if stand:
+            qualify_stand.assess(report, backend.build, backend.contract)
+        elif not elbows:
             assess(backend, report)
     except (Exception, KeyboardInterrupt) as exc:
         report["errors"].append(str(exc) or type(exc).__name__)
     report["release_verified"] = (
         report["all_torque_enabled"] and report["shutdown_complete"]
     )
-    report["delivery_trace"] = {
-        role: w.delivery_trace for role, w in backend.workers.items()
-    }
     held = report.get("held_home")
     if held and "alignment_ticks" in held:
         trace = report["delivery_trace"]["upper_body"] or ()
@@ -532,6 +542,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--elbows", action="store_true")
     mode.add_argument("--hold-42", action="store_true")
+    mode.add_argument("--stand", action="store_true")
     args = parser.parse_args()
     session = args.session
     if not sys.stdin.isatty():
@@ -546,8 +557,20 @@ def main():
 
     for sig in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, stop)
+    options = {}
+    if args.stand:
+        from wr2.tools.qualify_stand import delivery_evidence
+
+        try:
+            options["delivery_session"] = delivery_evidence(
+                session.parent, build, bundle
+            )
+        except (ValueError, KeyError, OSError) as exc:
+            parser.error(f"Standing preflight failed. No torque enabled. {exc}")
     limits = check_buses(build)
-    if args.elbows:
+    if args.stand:
+        policy = None
+    elif args.elbows:
         from wr2.tools.elbow_comparison import elbow_build
 
         build = elbow_build(build)
@@ -558,7 +581,13 @@ def main():
             OnnxPolicy(bundle),
             action_delay_steps=bundle.contract.training_action_delay_steps,
         )
-    path = session / ("elbows.json" if args.elbows else "delivery.json")
+    path = session / (
+        "stand.json"
+        if args.stand
+        else "elbows.json"
+        if args.elbows
+        else "delivery.json"
+    )
     with path.open("x") as stream:
         result = run_check(
             RealWorld(bundle.contract, build),
@@ -566,10 +595,14 @@ def main():
             limits,
             elbows=args.elbows,
             hold_42=args.hold_42,
+            stand=args.stand,
+            **options,
         )
         json.dump(result, stream, default=json_value, allow_nan=False)
     label = "Elbow comparison" if args.elbows else "Delivery test"
-    if args.hold_42:
+    if args.stand:
+        label = "Suspended standing test"
+    elif args.hold_42:
         label = "18-servo delivery with ID 42 holding home"
     print(f"{label} passed." if result["passed"] else f"{label} did not pass.")
     for reason in result["errors"]:
