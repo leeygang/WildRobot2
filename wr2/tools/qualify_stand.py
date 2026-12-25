@@ -3,6 +3,7 @@
 import json
 import math
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import yaml
@@ -12,41 +13,206 @@ from wr2.sensing.icm45686_imu import MAX_SAMPLE_GAP_S
 from wr2.tools.qualify_delivery import (
     HOLD,
     RIGHT_ELBOW,
+    STEPS,
     TOLERANCE,
     TRAVEL,
     check_hold,
     checked_feedback,
     finish_tick,
+    position_failure,
+    stroke_offset,
 )
+from wr2.tools.servo_setup import VERIFY_RETRIES
 
 
-def delivery_evidence(root, build, bundle, *, host=None):
-    """Use the most recent delivery on this Pi. Never skip a failure for an older pass."""
+# Keep the existing 3.6-degree standing limit independent of future diagnostic strokes.
+MAX_TRACKING_UNITS = 15
+
+
+def review_return(delivery, build, c):
+    """Recheck the raw short-stroke record without changing its failed verdict."""
+    ticks = delivery["ticks"]
+    trace = delivery["delivery_trace"]
+    retries = delivery["position_retries"]
+    held = delivery["held_home"]
+    n = held["alignment_ticks"]
+    if (
+        delivery["passed"] is not False
+        or not held["settled"]
+        or held["joint"] != RIGHT_ELBOW
+        or held["id"] != 42
+        or held["max_error_units"] > TOLERANCE
+        or len(retries) != VERIFY_RETRIES
+        or len(ticks) != n + STEPS + HOLD * VERIFY_RETRIES
+    ):
+        raise ValueError("Expected a completed home hold and only return retries")
+    period = c.control_period_s
+    timing = build.config["timing"]
+    intervals = np.diff([t["tick_s"] for t in ticks])
+    samples = np.array([t["imu"]["sample_count"] for t in ticks])
+    stamps = np.array([t["observation_s"] - t["imu_age_s"][0] for t in ticks])
+    imu_ages = np.asarray([t["imu_age_s"] for t in ticks])
+    if (
+        not np.all(
+            (intervals > 0) & (intervals <= period + timing["max_cycle_overrun_s"])
+        )
+        or not np.all(
+            (imu_ages >= 0)
+            & (imu_ages <= min(timing["max_imu_age_s"], MAX_SAMPLE_GAP_S))
+        )
+        or not np.all(np.diff(samples) > 0)
+        or not np.all(np.diff(stamps) > 0)
+        or not 160 <= (samples[-1] - samples[0]) / (stamps[-1] - stamps[0]) <= 240
+    ):
+        raise ValueError("Delivery control or IMU timing failure")
+
+    # On the final failed check shutdown can cancel the last duplicate hold.
+    # Require every motion and retry write, including their completion times.
+    workers = {}
+    retry_ticks = {r["tick"] for r in retries}
+    for role, motors in build.boards.items():
+        batches = trace[role]
+        states = [t["buses"][role] for t in ticks]
+        ages = np.array([s["position_age_s"] for s in states])
+        health = np.array([s["health"] for s in states])
+        if (
+            len(batches) not in (len(ticks), len(ticks) - 1)
+            or any(s["replaced_targets"] for s in states)
+            or not np.all(health[:, :, 2] == 1)
+            or not np.all(health[:, :, 0] < c.temperature_shutdown_c)
+            or not np.all(
+                (health[:, :, 1] >= c.voltage_range_v[0])
+                & (health[:, :, 1] <= c.voltage_range_v[1])
+            )
+            or not np.all((ages >= 0) & (ages <= timing["max_position_age_s"][role]))
+        ):
+            raise ValueError(f"Missing delivery feedback or commands on {role}")
+        start = np.asarray(delivery["start_units"][role])
+        delta = np.asarray(delivery["out_units"][role]) - start
+        signs = np.sign(delta)
+        if any(
+            abs(v) != (0 if m.name == RIGHT_ELBOW else TRAVEL)
+            for m, v in zip(motors, delta)
+        ):
+            raise ValueError(f"Wrong delivery travel on {role}")
+        tick_before = start.copy()
+        if role == "upper_body":
+            j = next(j for j, m in enumerate(motors) if m.name == RIGHT_ELBOW)
+            if (
+                motors[j].servo_id != held["id"]
+                or start[j] != held["target_units"]
+                or n != abs(held["alignment_start_units"] - start[j])
+                or any(
+                    abs(s["position_units"][j] - start[j]) > TOLERANCE
+                    for s in states[n + HOLD :]
+                )
+            ):
+                raise ValueError("Held elbow did not stay at home")
+            tick_before[j] = held["alignment_start_units"]
+        for i, tick in enumerate(ticks):
+            step = i - n
+            expected = start + signs * stroke_offset(step)
+            if step < 0 and role == "upper_body":
+                expected[j] += np.sign(
+                    held["alignment_start_units"] - held["target_units"]
+                ) * (-step - 1)
+            if not np.array_equal(tick["target_units"][role], expected):
+                raise ValueError(f"Unexpected target on {role}")
+            if i == len(batches):
+                break
+            batch = batches[i]
+            if (
+                batch["units"] != tick["target_units"][role]
+                or not 0 <= batch["finish_s"] - batch["submit_s"] <= period
+            ):
+                raise ValueError(f"Late or incorrect delivery on {role}")
+            if i not in retry_ticks and batch["writes"] != np.count_nonzero(
+                expected != tick_before
+            ):
+                raise ValueError(f"Partial delivery on {role}")
+            tick_before = expected
+        workers[role] = SimpleNamespace(delivery_trace=batches)
+    backend = SimpleNamespace(build=build, workers=workers, control_period_s=period)
+    holds = []
+    for end in (n + HOLD, n + 2 * HOLD + TRAVEL):
+        pose, failed = check_hold(
+            backend,
+            dict(delivery, ticks=ticks[:end], held_home=dict(held)),
+            holds,
+            None,
+        )
+        if failed:
+            raise ValueError("Initial or outward delivery hold failed")
+        holds.append(pose)
+    if holds != delivery["settled_units"]:
+        raise ValueError("Recorded delivery holds differ from feedback")
+    for attempt in range(VERIFY_RETRIES + 1):
+        end = n + STEPS + attempt * HOLD
+        retry = retries[attempt - 1] if attempt else None
+        if retry and (
+            retry["hold"] != "return"
+            or retry["tick"] != end - HOLD
+            or retry["attempt"] != attempt
+            or not failed
+        ):
+            raise ValueError("Inconsistent delivery retry history")
+        check = dict(delivery, ticks=ticks[:end])
+        # check_hold records after-readings. Compare against a separate copy.
+        replay = (
+            dict(retry, joints={k: dict(v) for k, v in failed.items()})
+            if retry
+            else None
+        )
+        _, failed = check_hold(backend, check, holds, replay)
+        if replay != retry or any(
+            max(abs(v - miss["target_units"]) for v in miss["before_units"]) > TOLERANCE
+            or miss["travel_units"] != TRAVEL - TOLERANCE - 1
+            for miss in failed.values()
+        ):
+            raise ValueError(
+                "Return error exceeds one encoder count or failed settling"
+            )
+    if len(failed) != 1:
+        raise ValueError("Expected a single one-count return shortfall")
+    name, miss = next(iter(failed.items()))
+    if delivery["errors"] != [position_failure(name, miss, VERIFY_RETRIES)]:
+        raise ValueError("Unexpected delivery fault")
+    return dict(
+        joint=name, id=miss["id"], travel_units=miss["travel_units"], passed=False
+    )
+
+
+def delivery_evidence(root, build, bundle, *, host=None, reviewed_delivery=None):
+    """Default to a strict latest pass. A named review also requires the preceding pass."""
+    evidence = {}
     for path in sorted(root.glob("*/delivery.json"), reverse=True):
         previous = path.parent
-        if host is None:  # Pi sessions contain the actual deployed bundle.
+        if host is None:
             prior = json.loads((previous / "bundle/manifest.json").read_text())
-        else:  # Mac dry run uses the saved launcher manifest.
+        else:
             manifest = json.loads((previous / "manifest.json").read_text())
             if manifest["host"] != host:
                 continue
             prior = manifest["bundle"]
         delivery = json.loads(path.read_text())
-        if (
-            any(
-                delivery.get(k) is not True
-                for k in (
-                    "passed",
-                    "all_torque_enabled",
-                    "release_verified",
-                    "shutdown_complete",
-                )
+        reviewing = reviewed_delivery is not None and not evidence
+        if reviewing and previous.name != reviewed_delivery:
+            raise ValueError(
+                "--reviewed-delivery must name the latest delivery on this Pi"
             )
-            or delivery.get("errors") != []
-            or set(delivery["metrics"]) != set(build.boards)
+        if any(
+            delivery.get(k) is not True
+            for k in ("all_torque_enabled", "release_verified", "shutdown_complete")
+        ) or (
+            not reviewing
+            and (
+                delivery.get("passed") is not True
+                or delivery.get("errors") != []
+                or set(delivery["metrics"]) != set(build.boards)
+            )
         ):
             raise ValueError(
-                f"Latest delivery {previous.name} did not pass with verified release"
+                f"Delivery {previous.name} did not pass with verified release"
             )
         if prior["sha256"] != bundle.manifest["sha256"] or (
             yaml.safe_load((previous / "motors.yml").read_text()) != build.config
@@ -54,11 +220,16 @@ def delivery_evidence(root, build, bundle, *, host=None):
             raise ValueError(
                 "Policy or hardware configuration changed. Repeat supported delivery"
             )
-        return previous.name
+        if reviewing:
+            evidence["delivery_review"] = dict(
+                session=previous.name, **review_return(delivery, build, bundle.contract)
+            )
+            continue
+        return dict(delivery_session=previous.name, **evidence)
     raise ValueError("Complete and review supported delivery before suspended standing")
 
 
-def plan(backend, obs, limits):
+def plan(backend, obs, limits, *, delivery_review=None):
     """Check the full monotone path against the model and installed electrical stops."""
     c = backend.contract
     initial = startup_target(c, obs.joint_position_rad)
@@ -86,6 +257,15 @@ def plan(backend, obs, limits):
             if abs(raw - start) > TOLERANCE:
                 raise RuntimeError(
                     f"Reposition {name} closer to its legal range with power off"
+                )
+            if (
+                delivery_review
+                and name == delivery_review["joint"]
+                and (abs(raw - goal) > TOLERANCE or abs(start - goal) > TOLERANCE)
+            ):
+                raise RuntimeError(
+                    f"Reviewed {name} must already be within {TOLERANCE} units of standing "
+                    f"target {goal}, measured {raw:g}. No torque enabled."
                 )
             initial[i] = motor.radians(start, c.command_resolution_rad)
             home[i] = motor.radians(goal, c.command_resolution_rad)
@@ -153,6 +333,7 @@ def exercise(
     report,
     *,
     delivery_session,
+    delivery_review=None,
     confirm=input,
     clock=time.monotonic,
     sleep=time.sleep,
@@ -167,15 +348,27 @@ def exercise(
         settled_units={},
         limits=limits,
     )
+    notice = ""
+    if delivery_review:
+        report["delivery_review"] = delivery_review
+        notice = (
+            f"Suspended test only. Delivery {delivery_review['session']} failed short travel "
+            f"on {delivery_review['joint']}. Prior pass {delivery_session}.\n"
+            f"This joint must stay within {TOLERANCE} units of standing home throughout.\n"
+        )
     backend.start()
     backend.wait_ready()
-    _, _, _, before = plan(backend, checked_feedback(backend), limits)
+    _, _, _, before = plan(
+        backend, checked_feedback(backend), limits, delivery_review=delivery_review
+    )
     report["preview"] = before
     steps = ramp_steps(c, before)
-    if confirm(preview(before, period, steps, hold)).strip() != "ARM":
+    if confirm(notice + preview(before, period, steps, hold)).strip() != "ARM":
         raise RuntimeError("Cancelled before torque enable")
     obs = checked_feedback(backend)
-    start, home, back, rows = plan(backend, obs, limits)
+    start, home, back, rows = plan(
+        backend, obs, limits, delivery_review=delivery_review
+    )
     for name, row in rows.items():
         if abs(row["measured"] - before[name]["measured"]) > TOLERANCE:
             raise RuntimeError(f"{name} moved during confirmation. No torque enabled")
@@ -209,6 +402,14 @@ def exercise(
                 for motor, raw in zip(
                     worker.motors, diag["buses"][role]["position_units"]
                 ):
+                    if (
+                        delivery_review
+                        and motor.name == delivery_review["joint"]
+                        and abs(raw - rows[motor.name]["home"]) > TOLERANCE
+                    ):
+                        raise RuntimeError(
+                            f"Reviewed {motor.name} left standing home tolerance"
+                        )
                     low, high = limits[motor.name]
                     if not low <= raw <= high:
                         raise RuntimeError(
@@ -233,7 +434,7 @@ def exercise(
             if phase in ("return", "settle") and error[elbow] > TOLERANCE + 1e-4:
                 raise RuntimeError("Servo 42 moved outside the home hold")
             limit = (
-                TOLERANCE if phase == "stand" and index >= HOLD else TRAVEL + TOLERANCE
+                TOLERANCE if phase == "stand" and index >= HOLD else MAX_TRACKING_UNITS
             )
             if error.max() > limit + 1e-4:
                 j = int(error.argmax())
@@ -319,9 +520,24 @@ def assess(report, build, c):
         if not np.all((ages >= 0) & (ages <= timing["max_position_age_s"][role])):
             raise RuntimeError(f"Stale standing feedback on {role}")
         feedback = np.array([s["position_units"] for s in states])
+        review = report.get("delivery_review")
+        for j, motor in enumerate(motors):
+            if review and review["joint"] == motor.name:
+                home = motor.units(
+                    c.observation_home_rad[c.actuator_names.index(motor.name)],
+                    c.command_resolution_rad,
+                )
+                if (
+                    review["id"] != motor.servo_id
+                    or np.abs(feedback[:, j] - home).max() > TOLERANCE
+                    or np.abs(commands[:, j] - home).max() > TOLERANCE
+                ):
+                    raise RuntimeError(
+                        f"Reviewed {motor.name} left standing home tolerance"
+                    )
         tracking = np.abs(feedback - np.vstack((starts, commands[:-1])))
         if (
-            tracking.max() > TRAVEL + TOLERANCE
+            tracking.max() > MAX_TRACKING_UNITS
             or tracking[n + HOLD : n + hold].max() > TOLERANCE
         ):
             raise RuntimeError(f"Standing tracking failed on {role}")

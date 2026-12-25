@@ -1434,6 +1434,7 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
             assert hip["after_units"] == [478] * 3
             assert "moved 4 units toward 481" in result["errors"][0]
             assert "3 retries" in result["errors"][0]
+            check_short_return_review(result, build, contract)
         elif fault == "retry_late":
             assert "Delivery exceeded" in result["errors"][0]
         elif fault == "retry_stale":
@@ -1520,6 +1521,8 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         ("elbows", True, True),
         ("stand", False, False),
         ("stand", True, True),
+        ("review", False, False),
+        ("review", True, True),
     ],
 )
 def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
@@ -1528,6 +1531,7 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
     from wr2.tools import qualify_runtime as runtime
 
     calls = []
+    evidence = {"delivery_session": "prior", "delivery_review": {"session": "latest"}}
 
     class Pi:
         target = "fixture"
@@ -1543,7 +1547,9 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
                 "elbows.json",
                 "stand.json",
             ):
-                local.write_text(json.dumps({"passed": True, "release_verified": True}))
+                local.write_text(
+                    json.dumps(dict(passed=True, release_verified=True, **evidence))
+                )
 
     def ssh(args):
         calls.append(args)
@@ -1588,6 +1594,11 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
     mode = {request_motion: True} if request_motion else {}
     if request_motion == "hold_42":
         mode["delivery"] = True
+    if request_motion == "review":
+        monkeypatch.setattr(
+            "wr2.tools.qualify_stand.delivery_evidence", lambda *a, **kw: evidence
+        )
+        mode = dict(stand=True, reviewed_delivery="latest")
     trace = request_motion is None
     assert runtime.run("fixture", tmp_path, diagnose_timing=trace, **mode) == int(
         not passed
@@ -1595,12 +1606,51 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
     assert "--read-only" in calls[0][-1]
     assert ("--diagnose-timing" in calls[0][-1]) == trace
     assert len(calls) == 1 + int(launch)
-    assert len(reviewed) == int(launch and request_motion == "stand")
+    assert len(reviewed) == int(launch and mode.get("stand", False))
     if launch:
         assert "-t" in calls[1] and "wr2.tools.qualify_delivery" in calls[1][-1]
         assert ("--elbows" in calls[1][-1]) == (request_motion == "elbows")
         assert ("--hold-42" in calls[1][-1]) == (request_motion == "hold_42")
-        assert ("--stand" in calls[1][-1]) == (request_motion == "stand")
+        assert ("--stand" in calls[1][-1]) == mode.get("stand", False)
+        assert ("--reviewed-delivery latest" in calls[1][-1]) == (
+            request_motion == "review"
+        )
+        if request_motion == "review":
+            assert " --delivery " not in calls[1][-1]
+
+
+def check_short_return_review(result, build, contract):
+    from wr2.policies.run_policy import json_value
+    from wr2.tools.qualify_stand import review_return
+
+    log = json.loads(json.dumps(result, default=json_value))
+    for i, tick in enumerate(log["ticks"]):
+        tick["imu"]["sample_count"] = i * 4
+        for bus in tick["buses"].values():
+            bus["replaced_targets"] = 0
+    # A failed endpoint check can interrupt the last duplicate hold at shutdown.
+    for trace in log["delivery_trace"].values():
+        trace.pop()
+    saved = json.dumps(log)
+    review = review_return(log, build, contract)
+    assert review["joint"] == "right_hip_pitch" and review["travel_units"] == 4
+    assert json.dumps(log) == saved and log["passed"] is False
+    for key, value in [("finish_s", 9999), ("writes", 0)]:
+        damaged = json.loads(saved)
+        damaged["delivery_trace"]["left_leg"][60][key] = value
+        with pytest.raises(ValueError):
+            review_return(damaged, build, contract)
+    log["errors"].append("unrelated fault")
+    with pytest.raises(ValueError, match="fault"):
+        review_return(log, build, contract)
+    log = json.loads(saved)
+    log["ticks"][4]["buses"]["left_leg"]["position_age_s"][0] = 1.0
+    with pytest.raises(ValueError, match="feedback"):
+        review_return(log, build, contract)
+    log = json.loads(saved)
+    log["position_retries"][-1]["joints"]["right_hip_pitch"]["after_units"] = [481] * 3
+    with pytest.raises(ValueError):
+        review_return(log, build, contract)
 
 
 def test_hold_42_is_only_a_delivery_modifier():
@@ -1612,6 +1662,8 @@ def test_hold_42_is_only_a_delivery_modifier():
         run("fixture", None, hold_42=True, delivery=True, elbows=True)
     with pytest.raises(ValueError, match="either"):
         run("fixture", None, delivery=True, stand=True)
+    with pytest.raises(ValueError, match="requires --stand"):
+        run("fixture", None, delivery=True, reviewed_delivery="latest")
 
 
 def test_read_only_qualification_requires_real_feedback_and_complete_log(
@@ -1833,8 +1885,12 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         metrics={k: {} for k in build.boards},
     )
     (path / "delivery.json").write_text(json.dumps(report))
-    assert delivery_evidence(tmp_path, build, bundle) == path.name
-    assert delivery_evidence(tmp_path, build, bundle, host="wrdev.local") == path.name
+    assert delivery_evidence(tmp_path, build, bundle) == dict(
+        delivery_session=path.name
+    )
+    assert delivery_evidence(tmp_path, build, bundle, host="wrdev.local") == dict(
+        delivery_session=path.name
+    )
     with pytest.raises(ValueError, match="delivery"):
         delivery_evidence(tmp_path, build, bundle, host="other")
     build.config["zero"] += 1
@@ -1852,6 +1908,10 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
     )
     with pytest.raises(ValueError, match="verified release"):
         delivery_evidence(tmp_path, build, bundle)
+    with pytest.raises(ValueError, match="latest"):
+        delivery_evidence(tmp_path, build, bundle, reviewed_delivery=path.name)
+    with pytest.raises(ValueError, match="verified release"):
+        delivery_evidence(tmp_path, build, bundle, reviewed_delivery=newer.name)
 
 
 @pytest.mark.parametrize(
@@ -1867,6 +1927,10 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "stuck",
         "drift",
         "elbow_return_drift",
+        "reviewed",
+        "review_far",
+        "review_moved",
+        "review_drift",
         "tilt",
         "stale",
         "imu_repeat",
@@ -1952,6 +2016,8 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                     self.pos[j] -= 6
                 if fault == "elbow_return_drift" and m.servo_id == 42 and i == 400:
                     self.pos[j] += 6
+                if fault == "review_drift" and m.name == "left_hip_roll" and i == 20:
+                    self.pos[j] += 6
 
         def stop(self):
             self.armed = False
@@ -1964,6 +2030,18 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 self.delivery_trace.pop()
 
     workers = {role: Worker(ms) for role, ms in build.boards.items()}
+    review = None
+    if fault and fault.startswith("review"):
+        leg = workers["left_leg"]
+        roll = next(i for i, m in enumerate(leg.motors) if m.name == "left_hip_roll")
+        leg.pos[roll] += 6 if fault == "review_far" else 4
+        review = dict(
+            session="latest",
+            joint="left_hip_roll",
+            id=leg.motors[roll].servo_id,
+            travel_units=4,
+            passed=False,
+        )
     imu = SimpleNamespace(start=lambda: None, close=lambda: None, error=None)
 
     def read():
@@ -1992,6 +2070,10 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         assert "neck_yaw" not in prompt and "ARM" in prompt
         if fault == "moved":
             workers["left_leg"].pos[0] += 7
+        if review:
+            assert "failed short travel" in prompt
+        if fault == "review_moved":
+            leg.pos[roll] += 2
         return "" if fault == "cancel" else "ARM"
 
     result = qualify_delivery.run_check(
@@ -2000,20 +2082,23 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         limits,
         stand=True,
         delivery_session="prior",
+        delivery_review=review,
         confirm=confirm,
         clock=time.monotonic,
         sleep=lambda dt: setattr(clock, "now", clock.now + dt),
     )
-    assert result["passed"] == (fault is None), result["errors"]
+    assert result["passed"] == (fault in (None, "reviewed")), result["errors"]
     assert all(w.closed and not w.armed for w in workers.values())
     assert not backend.armed and not build.timing_qualified
     assert yaml.safe_load(path.read_text()) == config
-    if fault in ("cancel", "moved", "eeprom", "wrong_id"):
+    if fault in ("cancel", "moved", "eeprom", "wrong_id", "review_far", "review_moved"):
         assert not any(w.arm_done.is_set() for w in workers.values())
         assert not result["release_verified"]
         return
     assert result["release_verified"] == (fault != "unload")
-    if fault:
+    if fault == "reviewed":
+        assert result["delivery_review"] == review
+    elif fault:
         if fault == "elbow_return_drift":
             assert "Servo 42" in result["errors"][0]
             assert result["ticks"][-1]["phase"] == "return"
