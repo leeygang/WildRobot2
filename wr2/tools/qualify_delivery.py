@@ -100,29 +100,73 @@ def plan(backend, observation, limits, *, held=None):
     return start, direction
 
 
-def settled_positions(backend, ticks, *, held=None):
-    """Check three distinct encoder samples per joint during the end of a hold."""
+def check_hold(backend, report, holds, retry):
+    """Measure a hold while its target is still active, before any reversal."""
+    ticks = report["ticks"]
+    held = report.get("held_home")
     result = {}
+    failed = {}
     for role, motors in backend.build.boards.items():
+        after = ticks[-HOLD]["tick_s"]
+        if retry:
+            # The first batch in this extra hold must reissue only the requested IDs.
+            batches = backend.workers[role].delivery_trace
+            index = retry["tick"]
+            if len(batches) <= index:
+                raise RuntimeError(f"Missing position retry on {role}")
+            batch = batches[index]
+            ids = tuple(m.servo_id for m in motors if m.name in retry["joints"])
+            if (
+                tuple(batch["retry_ids"]) != ids
+                or batch["writes"] != len(ids)
+                or batch["units"] != batches[index - 1]["units"]
+                or (
+                    ids
+                    and batch["finish_s"] - batch["submit_s"] > backend.control_period_s
+                )
+            ):
+                raise RuntimeError(f"Incorrect or late position retry on {role}")
+            after = batch["finish_s"]
         for j, motor in enumerate(motors):
             samples = {}
             for tick in reversed(ticks[-HOLD:]):
                 state = tick["buses"][role]
-                samples[state["position_time_s"][j]] = state["position_units"][j]
+                stamp = state["position_time_s"][j]
+                if stamp <= after:
+                    break
+                samples[stamp] = state["position_units"][j]
                 if len(samples) == servo_setup.STABLE_READINGS:
                     break
+            if len(samples) < servo_setup.STABLE_READINGS:
+                raise RuntimeError(f"Insufficient fresh feedback for {motor.name}")
             target = ticks[-1]["target_units"][role][j]
             readings = [float(v) for v in reversed(samples.values())]
-            if held and motor.name == held["joint"]:
+            name = motor.name
+            result[name] = median(readings)
+            if not holds and held and name == held["joint"]:
                 held["settling_units"] = readings
-            if len(readings) < servo_setup.STABLE_READINGS or any(
-                abs(v - target) > TOLERANCE for v in readings
-            ):
-                raise RuntimeError(
-                    f"{motor.name} failed to settle at {target}. Readings {readings}"
+            travel = None
+            if holds and not (held and name == held["joint"]):
+                previous = report["start_units" if len(holds) == 1 else "out_units"][
+                    role
+                ][j]
+                travel = float(
+                    np.sign(target - previous) * (result[name] - holds[-1][name])
                 )
-            result[motor.name] = median(readings)
-    return result
+            in_range = all(abs(v - target) <= TOLERANCE for v in readings)
+            passed = in_range and (travel is None or travel >= TRAVEL - TOLERANCE)
+            if retry and name in retry["joints"]:
+                retry["joints"][name].update(
+                    after_units=readings, after_travel_units=travel, passed=passed
+                )
+            if not passed:
+                failed[name] = dict(
+                    id=motor.servo_id,
+                    target_units=target,
+                    before_units=readings,
+                    travel_units=travel,
+                )
+    return result, failed
 
 
 def checked_feedback(backend):
@@ -214,6 +258,7 @@ def exercise(
         "Clear all limbs, stop other controllers and keep the power cutoff in reach.\n"
         f"{motion}"
         "return to the legal hold and release torque. Keep clear through release.\n"
+        f"If a joint falls short, WR2 can resend its target up to {servo_setup.VERIFY_RETRIES} times per hold (1 s each).\n"
         "The initial hold can correct up to 1.2 degrees to reach legal limits.\n"
         "Type ARM to start or Enter to cancel: "
     )
@@ -244,10 +289,13 @@ def exercise(
     report["out_units"] = backend._target_units(start + TRAVEL * direction)
     backend._hold_start_pose(initial)
     report["all_torque_enabled"] = True
-    holds = []
+    holds = report["settled_units"] = []
+    retries = report["position_retries"] = []
+    retry = None
     previous = None
     # Negative indices cover the ramp. Tick zero begins the standard one-second hold.
-    for index in range(-len(alignment), STEPS):
+    index = -len(alignment)
+    while index < STEPS:
         begin = clock()
         if previous is not None and begin - previous > deadline:
             raise RuntimeError("Delivery tick deadline exceeded")
@@ -265,7 +313,7 @@ def exercise(
                 reference[elbow_i] = elbow.radians(
                     alignment[index], c.command_resolution_rad
                 )
-            if index < HOLD:
+            if index < HOLD and not held.get("settled"):
                 if not lo - TOLERANCE <= raw <= hi + TOLERANCE:
                     raise RuntimeError(
                         f"Servo 42 outside alignment path. Measured {raw:g}"
@@ -287,16 +335,47 @@ def exercise(
         offset = max(0, min(TRAVEL, index - HOLD + 1, STEPS - HOLD - index - 1))
         if clock() - begin > deadline:
             raise RuntimeError("Delivery deadline exceeded before submission")
-        backend.write_joint_targets(reference + direction * offset)
+        target = reference + direction * offset
+        if retry and len(ticks) == retry["tick"]:
+            backend.write_joint_targets(target, retry_joints=retry["joints"])
+        else:
+            backend.write_joint_targets(target)
         backend.last_diagnostics["tick_s"] = begin
         backend.last_diagnostics["observation_s"] = obs.time_s
         ticks.append(backend.last_diagnostics)
-        if index + 1 in (HOLD, 2 * HOLD + TRAVEL, STEPS):
-            holds.append(
-                settled_positions(backend, ticks, held=held if not holds else None)
-            )
+        index += 1
+        if index in (HOLD, 2 * HOLD + TRAVEL, STEPS):
+            pose, failed = check_hold(backend, report, holds, retry)
+            if held and not holds:
+                held["settled"] = RIGHT_ELBOW not in failed
+            if not failed:
+                holds.append(pose)
+                retry = None
+            else:
+                attempt = retry["attempt"] if retry else 0
+                if attempt == servo_setup.VERIFY_RETRIES:
+                    name, miss = next(iter(failed.items()))
+                    target_units = miss["target_units"]
+                    travel = miss["travel_units"]
+                    reason = f"failed to settle at {target_units}"
+                    if travel is not None and travel < TRAVEL - TOLERANCE:
+                        reason = (
+                            f"moved {travel:g} units toward {target_units}, "
+                            f"below the {TRAVEL - TOLERANCE}-unit minimum"
+                        )
+                    raise RuntimeError(
+                        f"{name} {reason} after {attempt} retries. Readings {miss['before_units']}"
+                    )
+                retry = dict(
+                    hold=("initial", "out", "return")[len(holds)],
+                    attempt=attempt + 1,
+                    tick=len(ticks),
+                    joints=failed,
+                )
+                retries.append(retry)
+                # Repeat only the constant target, keeping all watchdogs active.
+                index -= HOLD
         finish_tick(begin, period, deadline, clock, sleep)
-    report["settled_units"] = holds
 
 
 def assess(backend, report):
@@ -314,6 +393,7 @@ def assess(backend, report):
         if not 160 <= report["imu_hz"] <= 240:
             raise RuntimeError("IMU rate outside 160–240 Hz during delivery")
     alignment_ticks = report.get("held_home", {}).get("alignment_ticks", 0)
+    retry_ticks = {entry["tick"] for entry in report.get("position_retries", [])}
     for role, worker in backend.workers.items():
         alignment = worker.delivery_trace[:alignment_ticks]
         batches = worker.delivery_trace[alignment_ticks:]
@@ -332,9 +412,13 @@ def assess(backend, report):
             ):
                 raise RuntimeError(f"Unexpected or late alignment command on {role}")
         moving_count = len(worker.motors) - int(held is not None)
-        moving = [b for b in batches if b["writes"]]
+        moving = [
+            b
+            for i, b in enumerate(batches, alignment_ticks)
+            if b["writes"] and i not in retry_ticks
+        ]
         if (
-            len(batches) != STEPS
+            len(batches) != STEPS + HOLD * len(retry_ticks)
             or worker.replaced_targets
             or len(moving) != 2 * TRAVEL
             or any(b["writes"] != moving_count for b in moving)
@@ -358,6 +442,9 @@ def assess(backend, report):
             "moving_servos": moving_count,
             "moving_batches": len(moving),
             "individual_writes": sum(b["writes"] for b in moving),
+            "position_retry_writes": sum(
+                worker.delivery_trace[i]["writes"] for i in retry_ticks
+            ),
             "max_queue_s": max(b["start_s"] - b["submit_s"] for b in moving),
             "max_write_s": max(b["finish_s"] - b["start_s"] for b in moving),
             "max_submit_to_finish_s": max(

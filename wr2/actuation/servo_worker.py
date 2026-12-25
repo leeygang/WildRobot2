@@ -120,16 +120,26 @@ class ServoWorker:
         with self.lock:
             self.arm_target = tuple(units)
 
-    def submit(self, units):
+    def submit(self, units, *, retry_ids=()):
         now = time.monotonic()
         with self.lock:
             if self.error or self.stop_event.is_set():
                 raise RuntimeError(f"Servo bus {self.name} is stopped: {self.error}")
             if not self.armed:
                 raise RuntimeError(f"Servo bus {self.name} is not armed")
+            if retry_ids:
+                if self.delivery_trace is None:
+                    raise RuntimeError("Position retries require a delivery test")
+                if any(
+                    self.last_sent.get(motor.servo_id) != value
+                    for motor, value in zip(self.motors, units)
+                ):
+                    raise RuntimeError(
+                        "A position retry must keep the existing targets"
+                    )
             if self.pending is not None:
                 self.replaced_targets += 1
-            self.pending = (tuple(units), now)
+            self.pending = (tuple(units), now, tuple(retry_ids))
             self.last_submit_s = now
 
     def snapshot(self):
@@ -213,7 +223,7 @@ class ServoWorker:
                 ):
                     raise RuntimeError("Command watchdog expired")
                 if pending is not None:
-                    units, submitted = pending
+                    units, submitted, retry_ids = pending
                     delivery_start = time.monotonic()
                     self.delivery_deadline_s = submitted + min(
                         self.command_timeout_s, self.move_time_ms / 1000
@@ -226,7 +236,10 @@ class ServoWorker:
                             break
                         if time.monotonic() - submitted > self.command_timeout_s:
                             raise RuntimeError("Command expired during target delivery")
-                        if self.last_sent.get(motor.servo_id) != value:
+                        if (
+                            motor.servo_id in retry_ids
+                            or self.last_sent.get(motor.servo_id) != value
+                        ):
                             self.bus.move(motor.servo_id, value, self.move_time_ms)
                             with self.lock:
                                 self.last_sent[motor.servo_id] = value
@@ -246,6 +259,7 @@ class ServoWorker:
                                     finish_s=self.last_write_s,
                                     writes=self.write_commands - writes_before,
                                     units=units,
+                                    retry_ids=retry_ids,
                                 )
                             )
                     self.delivery_deadline_s = None

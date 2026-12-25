@@ -406,12 +406,17 @@ class RealWorld:
                 )
         return commands
 
-    def write_joint_targets(self, target_position_rad):
+    def write_joint_targets(self, target_position_rad, *, retry_joints=()):
         if not self.armed:
             raise RuntimeError("Robot is not armed")
         commands = self._target_units(target_position_rad)
         for role, values in commands.items():
-            self.workers[role].submit(values)
+            worker = self.workers[role]
+            if retry_joints:
+                ids = tuple(m.servo_id for m in worker.motors if m.name in retry_joints)
+                worker.submit(values, retry_ids=ids)
+            else:
+                worker.submit(values)
         self.last_diagnostics["target_units"] = commands
 
     def close(self):

@@ -243,6 +243,32 @@ class Bus:
         self.record("close")
 
 
+def test_only_requested_servo_reissues_unchanged_target_in_delivery():
+    bus = Bus()
+    worker = ServoWorker(
+        "test",
+        bus,
+        [ServoCalibration("hip", 20, -1, 491), ServoCalibration("knee", 23, -1, 525)],
+        command_timeout_s=0.1,
+        health_interval_s=1,
+        move_time_ms=20,
+    )
+    worker.armed = True
+    worker.last_sent = {20: 481, 23: 525}
+    with pytest.raises(RuntimeError, match="delivery"):
+        worker.submit([481, 525], retry_ids=(20,))
+    worker.delivery_trace = []
+    with pytest.raises(RuntimeError, match="existing targets"):
+        worker.submit([482, 525], retry_ids=(20,))
+    worker.submit([481, 525], retry_ids=(20,))
+    bus.read_position = lambda _: worker.stop()
+    worker.run()
+    assert worker.error is None
+    assert [values for op, _, values in bus.calls if op == "move"] == [(20, 481, 20)]
+    assert worker.delivery_trace[0]["retry_ids"] == (20,)
+    assert worker.duplicate_writes_skipped == 1
+
+
 def test_bus_watchdog_unloads_without_a_running_policy():
     bus = Bus()
     motor = ServoCalibration("test", 1, 1, 500)
@@ -1083,9 +1109,22 @@ def test_startup_refuses_jump_beyond_existing_slew_limit(contract):
     + [
         ("hold_42", fault)
         for fault in (
-            "wrong_id", "offset_below", "at_home", "delayed_home",
-            "frozen_home", "stuck_home", "home_drift", "moved_before_arm",
-            "home_unreachable", "alignment_late", "alignment_drift",
+            "wrong_id",
+            "offset_below",
+            "at_home",
+            "delayed_home",
+            "frozen_home",
+            "stuck_home",
+            "home_drift",
+            "moved_before_arm",
+            "home_unreachable",
+            "alignment_late",
+            "alignment_drift",
+            "short_return",
+            "retry_return",
+            "retry_out",
+            "retry_late",
+            "retry_stale",
         )
     ],
 )
@@ -1096,6 +1135,13 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
     from wr2.tools import elbow_comparison, qualify_delivery as delivery
 
     elbows, hold_42 = mode == "elbows", mode == "hold_42"
+    hip_retry = fault in (
+        "short_return",
+        "retry_return",
+        "retry_out",
+        "retry_late",
+        "retry_stale",
+    )
     config = make_hardware(contract, -1).config
     config["timing"]["qualified"] = False
     offsets = {
@@ -1109,6 +1155,13 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         config["motors"]["left_elbow_pitch"].update(id=32, zero_unit=475)
         config["motors"]["right_elbow_pitch"].update(id=42, zero_unit=503)
     if hold_42:
+        if hip_retry:
+            # Reproduce the recorded ID 20 targets 481 -> 471 -> 481.
+            for motor in config["motors"].values():
+                if motor["id"] == 20:
+                    motor["id"] = 60
+            config["motors"]["right_hip_pitch"].update(id=20, zero_unit=491)
+            offsets["right_hip_pitch"] = (491, -10)
         displacement = {"offset_below": -32, "at_home": 0}.get(fault, 10)
         offsets["right_elbow_pitch"] = (503, displacement)
         if fault == "wrong_id":
@@ -1132,6 +1185,7 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         def __init__(self, motors):
             self.motors = motors
             self.arm_done = threading.Event()
+            self.retries = []
             self.pos = np.array(
                 [round(m.zero_unit) + offsets.get(m.name, (0, 0))[1] for m in motors]
             )
@@ -1142,6 +1196,8 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         def snapshot(self):
             n = len(self.pos)
             timestamps = np.full(n, clock.now)
+            if self.retries and fault == "retry_stale":
+                timestamps[:] = self.retries[0][0]
             if fault == "frozen_home":
                 for i, motor in enumerate(self.motors):
                     if motor.servo_id == 42:
@@ -1156,8 +1212,12 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
 
         def arm(self, hold):
             for i, (motor, value) in enumerate(zip(self.motors, hold)):
-                if hold_42 and motor.servo_id == 42:
-                    assert value == self.pos[i]  # Stage the actual position before torque.
+                if (hold_42 and motor.servo_id == 42) or (
+                    hip_retry and motor.servo_id == 20
+                ):
+                    assert (
+                        value == self.pos[i]
+                    )  # Stage the actual position before torque.
                 elif motor.name in offsets:
                     assert value == offsets[motor.name][0]
             self.pos = np.asarray(hold)
@@ -1165,14 +1225,22 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
             self.arm_done.set()
             self.armed = True
 
-        def submit(self, units):
-            writes = int(np.count_nonzero(self.last_target != units))
+        def submit(self, units, *, retry_ids=()):
+            if retry_ids:
+                np.testing.assert_array_equal(self.last_target, units)
+                self.retries.append((clock.now, retry_ids))
+            writes = int(np.count_nonzero(self.last_target != units)) + len(retry_ids)
             self.last_target = np.asarray(units)
-            late = fault == "late" or (fault == "alignment_late" and not self.delivery_trace)
+            late = fault == "late" or (
+                fault == "alignment_late" and not self.delivery_trace
+            )
+            if retry_ids and fault == "retry_late":
+                late = True
             self.delivery_trace.append(
                 dict(
                     units=units,
                     writes=writes,
+                    retry_ids=retry_ids,
                     submit_s=clock.now,
                     start_s=clock.now + 0.001,
                     finish_s=clock.now + (0.030 if late else 0.005),
@@ -1180,9 +1248,22 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
             )
             if fault == "interrupt":
                 raise KeyboardInterrupt()
-            if fault != "stuck":
+            # Separate a stuck stroke from a stuck alignment ("stuck_home").
+            if fault != "stuck" or (
+                hold_42 and len(self.delivery_trace) <= abs(displacement)
+            ):
                 self.pos = np.asarray(units)
             for i, motor in enumerate(self.motors):
+                if hip_retry and motor.servo_id == 20:
+                    if units[i] == 471:
+                        self.pos[i] = (
+                            477 if fault == "retry_out" and not self.retries else 474
+                        )
+                    if units[i] == 481 and len(self.delivery_trace) > 100:
+                        if fault == "short_return" or (
+                            fault != "retry_out" and len(self.retries) < 3
+                        ):
+                            self.pos[i] = 478
                 if motor.servo_id != 42:
                     continue
                 if fault == "home_drift" and len(self.delivery_trace) == 65:
@@ -1244,7 +1325,14 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         clock=time.monotonic,
         sleep=lambda dt: setattr(clock, "now", clock.now + dt),
     )
-    success = fault in (None, "offset_below", "at_home", "delayed_home")
+    success = fault in (
+        None,
+        "offset_below",
+        "at_home",
+        "delayed_home",
+        "retry_return",
+        "retry_out",
+    )
     assert result["passed"] == success, result["errors"]
     assert result["shutdown_complete"] == (fault != "unload")
     assert all(w.closed and not w.armed for w in workers.values())
@@ -1270,7 +1358,46 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         assert "right_elbow_pitch failed to settle at 503" in result["errors"][0]
         assert result["held_home"]["settling_units"] == [513] * 3
         assert result["held_home"]["alignment_writes"] == 10
-        assert len(result["ticks"]) == 10 + delivery.HOLD
+        assert len(result["ticks"]) == 10 + 4 * delivery.HOLD
+        assert len(result["position_retries"]) == 3
+    if hip_retry:
+        attempts = result["position_retries"]
+        expected = 3 if fault in ("short_return", "retry_return") else 1
+        assert len(attempts) == expected
+        assert [ids for _, ids in workers["right_leg"].retries] == [(20,)] * expected
+        assert not workers["left_leg"].retries and not workers["upper_body"].retries
+        assert result["release_verified"]
+        for i, row in enumerate(attempts, 1):
+            assert row["attempt"] == i
+            assert row["hold"] == ("out" if fault == "retry_out" else "return")
+            hip = row["joints"]["right_hip_pitch"]
+            assert hip["target_units"] == (471 if fault == "retry_out" else 481)
+            if fault != "retry_out":
+                assert hip["before_units"] == [478, 478, 478]
+                assert hip["travel_units"] == 4
+        if fault == "short_return":
+            assert hip["after_units"] == [478] * 3
+            assert "moved 4 units toward 481" in result["errors"][0]
+            assert "3 retries" in result["errors"][0]
+        elif fault == "retry_late":
+            assert "Delivery exceeded" in result["errors"][0]
+        elif fault == "retry_stale":
+            assert "Stale encoder" in result["errors"][0]
+        else:
+            assert hip["passed"]
+            assert result["metrics"]["right_leg"]["individual_writes"] == 120
+            assert result["metrics"]["right_leg"]["position_retry_writes"] == expected
+        return
+    if fault == "stuck" and not elbows:
+        assert len(result["position_retries"]) == 3
+        for row in result["position_retries"]:
+            assert row["hold"] == "out"
+            assert len(row["joints"]) == (18 if hold_42 else 19)
+            if hold_42:
+                assert "right_elbow_pitch" not in row["joints"]
+        assert result["release_verified"]
+    if success and not elbows:
+        assert result["position_retries"] == []
     if fault == "frozen_home":
         assert "Stale encoder feedback" in result["errors"][0]
     if fault == "alignment_late":

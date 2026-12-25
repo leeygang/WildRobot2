@@ -350,7 +350,7 @@ neither `--delivery` nor `--elbows` the command stays read-only.
    the sequence. The Pi checks the bus owners, servo IDs, position modes,
    configured travel limits and torque-off state.
 2. Inspect the fixture. Press **Enter** to cancel or type **ARM** and press
-   Enter to authorize the single movement. There are no prompts while
+   Enter to authorize the stroke and any position retries. There are no prompts while
    torque is enabled. Cut power immediately on unexpected motion.
 3. WR2 holds the nearest legal position for 1 s, moves each joint 10 units
    (2.4°) toward the interior of its allowed range over 0.2 s, holds for
@@ -369,15 +369,34 @@ preflight. The total displacement from the passive pose can reach 3.6°.
 
 The test uses one raw unit per 20 ms tick (12°/s), below WR2's 20°/s
 setup speed. It checks the last three distinct encoder readings during
-each hold against the five-unit tolerance and requires measurable travel
-in both directions. The workers record actual writes and duplicate holds
+each hold against the five-unit tolerance. The median must also move at
+least five units in the commanded direction on both legs of the stroke.
+The workers record actual writes and duplicate holds
 separately. Missing or replaced batches, failed release, and moving batches
 that take longer than one control period from submission to write completion
 fail the test. The normal tilt, health, freshness and loop checks apply.
 
+If either position check fails, the bus worker resends the unchanged target
+once to each affected servo. The other servos hold their targets. The test
+continues at 50 Hz for one second, then checks three distinct encoder samples
+received after the write. It stops retrying as soon as the checks pass.
+Each of the three holds allows up to three retries, adding at most nine
+seconds of powered hold time. If the last retry fails, the test stops and
+releases torque. Stale feedback and safety faults stop the test immediately.
+
+ToddlerBot sends grouped Dynamixel targets in `DynamixelClient::sync_write`.
+WR2 skips identical HTD targets during normal operation. Only the attended
+delivery test overrides that behavior for a failed joint. The previous
+target stays fixed throughout the retry, with no extra reversal or overshoot
+command. This leaves the walking policy and the paired elbow comparison
+unchanged.
+
 Review `delivery.json` alongside the read-only `summary.json` in the Mac
 session directory. Check `passed`, `release_verified`, the per-bus timing
-maxima, and the measured positions for all three holds. The detailed
+maxima, and the measured positions for all three holds. `position_retries`
+shows the phase, target, before/after readings, travel and outcome.
+`position_retry_writes` counts these resends separately from stroke writes
+and `io_retries` counts communication retries. The detailed
 `delivery_trace` timestamps measure host queueing and serial writes.
 Encoder readings show the mechanical response separately. A pass covers
 this small supported motion only. It leaves `timing.qualified` unchanged.
@@ -408,15 +427,16 @@ while waiting for confirmation cancels the test.
    ToddlerBot's preparation trajectory from initial to reference positions
    in `toddlerbot/policies/mjx_policy.py`, using WR2's supported test speed.
 3. WR2 holds for one second. The final three distinct elbow readings must
-   all be within five units of home (498–508 for a target of 503). A failure
-   stops the test before the other 18 servos begin their 2.4° stroke.
+   all be within five units of home (498–508 for a target of 503). The
+   initial hold allows up to three position retries. If the elbow still
+   falls short, the test stops before the other 18 servos begin their stroke.
    During the stroke, any elbow hold error above five units stops the test.
    Cut power on unexpected motion, binding or heating.
 
 In `delivery.json`, check `held_home.preflight_units` for the two passive
 readings, `alignment_ticks` and `alignment_writes` for the planned and
 delivered ramp, and `settling_units` for the three readings. The 120 movement
-writes per bus for the stroke exclude alignment. A pass covers only this
+writes per bus for the stroke exclude alignment and retries. A pass covers only this
 alignment and hold for ID 42. Its earlier travel failure remains open.
 Review the results before further powered trials and leave `timing.qualified`
 false. Omitting `--hold-42` exercises all 19 joints.
