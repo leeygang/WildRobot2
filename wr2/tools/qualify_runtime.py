@@ -189,7 +189,10 @@ def run(
     hold_42=False,
     diagnose_timing=False,
     stand=False,
+    reviewed_delivery=None,
 ):
+    if reviewed_delivery is not None and not stand:
+        raise ValueError("--reviewed-delivery requires --stand")
     if hold_42 and not delivery:
         raise ValueError("--hold-42 requires --delivery")
     if sum((delivery, elbows, stand)) > 1:
@@ -249,6 +252,10 @@ def run(
             manifest["delivery_command"].append("--hold-42")
         if stand:
             manifest["delivery_command"].append("--stand")
+            if reviewed_delivery is not None:
+                manifest["delivery_command"].extend(
+                    ["--reviewed-delivery", reviewed_delivery]
+                )
     if dry_run:
         build = HardwareBuild.load(
             root / "wr2/descriptions/wr2/motors.yml", bundle.contract
@@ -256,9 +263,16 @@ def run(
         if stand:
             from wr2.tools.qualify_stand import delivery_evidence
 
-            manifest["delivery_evidence"] = delivery_evidence(
-                root / base, build, bundle, host=host
+            evidence = delivery_evidence(
+                root / base,
+                build,
+                bundle,
+                host=host,
+                reviewed_delivery=reviewed_delivery,
             )
+            manifest["delivery_evidence"] = evidence["delivery_session"]
+            if "delivery_review" in evidence:
+                manifest["delivery_review"] = evidence["delivery_review"]
         print(json.dumps(manifest, indent=2))
         return 0
     if powered and not sys.stdin.isatty():
@@ -277,6 +291,16 @@ def run(
     )
     remote.copy(local / "motors.yml", str(output / "motors.yml"), download=True)
     build = HardwareBuild.load(local / "motors.yml", bundle.contract)
+    if reviewed_delivery is not None:
+        from wr2.tools.qualify_stand import delivery_evidence
+
+        evidence = delivery_evidence(
+            root / base, build, bundle, host=host, reviewed_delivery=reviewed_delivery
+        )
+        print(
+            f"Reviewed delivery {reviewed_delivery} for suspended standing only. "
+            f"Prior pass {evidence['delivery_session']}. No delivery stroke will run."
+        )
     imu = build.config["imu"]
     if (
         imu.get("sensor") != "icm45686"
@@ -363,6 +387,10 @@ def run(
         from wr2.tools.qualify_stand import assess
 
         try:
+            if reviewed_delivery is not None and any(
+                report[k] != value for k, value in evidence.items()
+            ):
+                raise ValueError("Pi standing evidence differs from the Mac")
             assess(report, build, bundle.contract)
         except (ValueError, RuntimeError, KeyError) as exc:
             raise LoopError(
@@ -405,6 +433,11 @@ def main():
         help="After read-only timing, compare just the two supported elbows at ±10, ±20 and ±30 units",
     )
     parser.add_argument(
+        "--reviewed-delivery",
+        metavar="SESSION",
+        help="For --stand only, review the latest one-count return shortfall alongside its preceding pass",
+    )
+    parser.add_argument(
         "--hold-42",
         action="store_true",
         help="With --delivery, slowly align right elbow ID 42 to home, then hold it while the other 18 servos move",
@@ -431,6 +464,7 @@ def main():
                 args.hold_42,
                 args.diagnose_timing,
                 stand=args.stand,
+                reviewed_delivery=args.reviewed_delivery,
             )
         )
     except (
@@ -438,6 +472,8 @@ def main():
         OSError,
         ValueError,
         KeyError,
+        IndexError,
+        TypeError,
         subprocess.SubprocessError,
     ) as exc:
         parser.exit(1, f"Runtime qualification failed. {exc}\n")

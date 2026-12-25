@@ -197,6 +197,23 @@ def finish_tick(begin, period, deadline, clock, sleep):
         sleep(min(remaining, 0.003))
 
 
+def stroke_offset(index):
+    """Target displacement for one tick, excluding alignment and extra holds."""
+    return max(0, min(TRAVEL, index - HOLD + 1, STEPS - HOLD - index - 1))
+
+
+def position_failure(name, miss, attempt):
+    target = miss["target_units"]
+    travel = miss["travel_units"]
+    reason = f"failed to settle at {target}"
+    if travel is not None and travel < TRAVEL - TOLERANCE:
+        reason = (
+            f"moved {travel:g} units toward {target}, "
+            f"below the {TRAVEL - TOLERANCE}-unit minimum"
+        )
+    return f"{name} {reason} after {attempt} retries. Readings {miss['before_units']}"
+
+
 def exercise(
     backend,
     policy,
@@ -332,7 +349,7 @@ def exercise(
         ):
             raise RuntimeError("Measured movement exceeds the supported test envelope")
         policy.step(obs, (0, 0, 0))
-        offset = max(0, min(TRAVEL, index - HOLD + 1, STEPS - HOLD - index - 1))
+        offset = stroke_offset(index)
         if clock() - begin > deadline:
             raise RuntimeError("Delivery deadline exceeded before submission")
         target = reference + direction * offset
@@ -355,17 +372,7 @@ def exercise(
                 attempt = retry["attempt"] if retry else 0
                 if attempt == servo_setup.VERIFY_RETRIES:
                     name, miss = next(iter(failed.items()))
-                    target_units = miss["target_units"]
-                    travel = miss["travel_units"]
-                    reason = f"failed to settle at {target_units}"
-                    if travel is not None and travel < TRAVEL - TOLERANCE:
-                        reason = (
-                            f"moved {travel:g} units toward {target_units}, "
-                            f"below the {TRAVEL - TOLERANCE}-unit minimum"
-                        )
-                    raise RuntimeError(
-                        f"{name} {reason} after {attempt} retries. Readings {miss['before_units']}"
-                    )
+                    raise RuntimeError(position_failure(name, miss, attempt))
                 retry = dict(
                     hold=("initial", "out", "return")[len(holds)],
                     attempt=attempt + 1,
@@ -543,7 +550,10 @@ def main():
     mode.add_argument("--elbows", action="store_true")
     mode.add_argument("--hold-42", action="store_true")
     mode.add_argument("--stand", action="store_true")
+    parser.add_argument("--reviewed-delivery")
     args = parser.parse_args()
+    if args.reviewed_delivery is not None and not args.stand:
+        parser.error("--reviewed-delivery requires --stand")
     session = args.session
     if not sys.stdin.isatty():
         parser.error("Powered delivery requires an attended terminal")
@@ -562,10 +572,17 @@ def main():
         from wr2.tools.qualify_stand import delivery_evidence
 
         try:
-            options["delivery_session"] = delivery_evidence(
-                session.parent, build, bundle
+            options = delivery_evidence(
+                session.parent, build, bundle, reviewed_delivery=args.reviewed_delivery
             )
-        except (ValueError, KeyError, OSError) as exc:
+        except (
+            ValueError,
+            KeyError,
+            OSError,
+            RuntimeError,
+            IndexError,
+            TypeError,
+        ) as exc:
             parser.error(f"Standing preflight failed. No torque enabled. {exc}")
     limits = check_buses(build)
     if args.stand:

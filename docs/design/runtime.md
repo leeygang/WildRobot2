@@ -530,7 +530,7 @@ uv run --extra dev python -m wr2.tools.qualify_runtime \
   --host wrdev.local --stand --diagnose-timing
 ```
 
-1. The Mac and Pi repeat the 1,500-tick read-only check. The Pi requires
+1. The Mac and Pi repeat the 1,500-tick read-only check. By default the Pi requires
    the latest delivery on that Pi to have passed with verified release,
    matching hardware configuration and the same policy bundle. It checks
    actual servo IDs, torque, position modes, EEPROM limits and telemetry.
@@ -564,6 +564,34 @@ The adjacent `summary.json` covers the read-only stage. Inspect `passed`,
 The Mac rechecks a passing trace. A suspended pass covers only this pose
 under full external support. It leaves `timing.qualified` unchanged and
 does not demonstrate weight bearing, active balance or walking.
+
+#### Resume after reviewing a short return
+
+For suspended standing only, the operator can name the latest reviewed
+delivery session when a single joint returned one encoder count short of
+the travel threshold. For the December 25 left hip roll result, run this
+from the Mac with the same fixture and precautions as above.
+
+```bash
+uv run --extra dev python -m wr2.tools.qualify_runtime \
+  --host wrdev.local --stand --diagnose-timing \
+  --reviewed-delivery 20261225_204549_569770
+```
+
+The Mac and Pi check the named delivery and the immediately preceding pass
+against the hardware configuration and policy bundle. The review checks
+the recorded strokes, timing, fresh feedback, all three return retries,
+endpoint accuracy and verified torque release. A different failure, a
+newer delivery, or a missing prior pass blocks this path.
+
+The original delivery stays failed. The standing test repeats its read-only
+preflight and starts from the current pose after **ARM**. The reviewed joint
+must already be within five units of standing home before and after
+confirmation and stay within that band throughout motion. For ID 11 this
+means 503–513 around a target of 508 with the reviewed configuration.
+The test records both sessions in `stand.json` under `delivery_session`
+and `delivery_review`. It never repeats the powered delivery stroke or
+changes authorization for walking.
 
 ### 5. General runtime trials on the Pi, only after qualification
 
