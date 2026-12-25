@@ -25,6 +25,7 @@ TRAVEL = 10
 HOLD = 50
 STEPS = 3 * HOLD + 2 * TRAVEL
 TOLERANCE = servo_setup.POSITION_TOLERANCE
+RIGHT_ELBOW = "right_elbow_pitch"
 
 
 def check_buses(build):
@@ -54,10 +55,10 @@ def check_buses(build):
     return limits
 
 
-def plan(backend, observation, limits):
-    """Reserve one short excursion toward the interior of each joint's range."""
+def plan(backend, observation, limits, *, home_joint=None):
+    """Reserve a safe excursion or the fixed home target for each powered joint."""
     c = backend.contract
-    start = startup_target(c, observation.joint_position_rad)
+    start = startup_target(c, observation.joint_position_rad, home_joint=home_joint)
     hold = backend._target_units(start)
     direction = np.zeros(len(start))
     for role, motors in backend.build.boards.items():
@@ -72,6 +73,17 @@ def plan(backend, observation, limits):
             low, high = limits[motor.name]
             lo, hi = max(lo, low), min(hi, high)
             sign = 1 if hi - origin >= origin - lo else -1
+            if motor.name == home_joint:
+                sign = 0
+                if origin != round(motor.zero_unit) or not lo <= origin <= hi:
+                    raise RuntimeError(
+                        "Servo 42 calibrated zero must match a reachable policy home"
+                    )
+                if abs(raw - origin) > TOLERANCE:
+                    raise RuntimeError(
+                        f"Power off and reposition servo 42 within {TOLERANCE} units of home {origin}. "
+                        f"Measured {raw:g}."
+                    )
             if (
                 not low <= raw <= high
                 or abs(raw - origin) > TOLERANCE
@@ -144,6 +156,7 @@ def exercise(
     confirm=input,
     clock=time.monotonic,
     sleep=time.sleep,
+    hold_42=False,
 ):
     """Run a fixed trajectory only. The walking actor runs for load and never drives a servo."""
     c = backend.contract
@@ -151,23 +164,61 @@ def exercise(
     period = c.control_period_s
     deadline = period + timing["max_cycle_overrun_s"]
     ticks = report["ticks"]
+    home_joint = RIGHT_ELBOW if hold_42 else None
+    motion = "All 19 servos will hold, move 2.4 degrees toward the interior of their ranges,\n"
+    if hold_42:
+        upper = backend.build.boards["upper_body"]
+        held_index = next(
+            (
+                j
+                for j, m in enumerate(upper)
+                if m.name == RIGHT_ELBOW and m.servo_id == 42
+            ),
+            None,
+        )
+        if held_index is None:
+            raise ValueError(
+                "--hold-42 requires right_elbow_pitch mapped to upper-body ID 42"
+            )
+        home_units = round(upper[held_index].zero_unit)
+        report["held_home"] = dict(
+            joint=RIGHT_ELBOW, id=42, target_units=home_units, max_error_units=0
+        )
+        report["scope"] = (
+            "18 moving servos and ID 42 holding home. Right elbow travel remains unqualified."
+        )
+        motion = (
+            f"All 19 servos will enable torque. ID 42 will hold home at {home_units} units.\n"
+            "The other 18 servos will move 2.4 degrees,\n"
+        )
     backend.start()
     initial = backend.wait_ready()
-    preview, _ = plan(backend, initial, limits)
+    preview, _ = plan(backend, initial, limits, home_joint=home_joint)
+    if hold_42:
+        # The commanded home is constant, so compare raw feedback across ARM.
+        elbow_before = backend.last_diagnostics["buses"]["upper_body"][
+            "position_units"
+        ][held_index]
     # Initialize ONNX and its observation history before enabling torque.
     policy.step(initial, (0, 0, 0))
     policy.reset()
     answer = confirm(
         "POWERED TEST. Secure the torso on a rigid support with feet unloaded.\n"
         "Clear all limbs, stop other controllers and keep the power cutoff in reach.\n"
-        "All 19 servos will hold, move 2.4 degrees toward the interior of their ranges,\n"
+        f"{motion}"
         "return to the legal hold and release torque. Keep clear through release.\n"
         "Initial alignment can add up to 1.2 degrees. Type ARM to start or Enter to cancel: "
     )
     if answer.strip() != "ARM":
         raise RuntimeError("Cancelled before torque enable")
     initial = backend.read()
-    start, direction = plan(backend, initial, limits)
+    start, direction = plan(backend, initial, limits, home_joint=home_joint)
+    if hold_42:
+        elbow_now = backend.last_diagnostics["buses"]["upper_body"]["position_units"][
+            held_index
+        ]
+        if abs(elbow_now - elbow_before) > TOLERANCE:
+            raise RuntimeError("Servo 42 moved during confirmation. No torque enabled.")
     if np.max(np.abs(start - preview)) > TOLERANCE * c.command_resolution_rad + 1e-7:
         raise RuntimeError(
             "Pose changed while waiting for confirmation. No torque enabled."
@@ -176,7 +227,7 @@ def exercise(
         worker.delivery_trace = []
     report["start_units"] = backend._target_units(start)
     report["out_units"] = backend._target_units(start + TRAVEL * direction)
-    backend._hold_start_pose(initial)
+    backend._hold_start_pose(initial, home_joint=home_joint)
     report["all_torque_enabled"] = True
     holds = []
     previous = None
@@ -186,6 +237,20 @@ def exercise(
             raise RuntimeError("Delivery tick deadline exceeded")
         previous = begin
         obs = checked_feedback(backend)
+        if hold_42:
+            state = backend.last_diagnostics["buses"]["upper_body"]
+            raw = float(state["position_units"][held_index])
+            temp = float(state["health"][held_index, 0])
+            held = report["held_home"]
+            held.setdefault("start_temperature_c", temp)
+            held["max_temperature_c"] = max(temp, held.get("max_temperature_c", temp))
+            held["max_error_units"] = max(
+                held["max_error_units"], abs(raw - home_units)
+            )
+            if held["max_error_units"] > TOLERANCE:
+                raise RuntimeError(
+                    f"Servo 42 moved outside the home hold. Target {home_units}, measured {raw:g}"
+                )
         if (
             np.max(np.abs(obs.joint_position_rad - start))
             > (TRAVEL + TOLERANCE) * c.command_resolution_rad + 1e-7
@@ -221,16 +286,22 @@ def assess(backend, report):
             raise RuntimeError("IMU rate outside 160–240 Hz during delivery")
     for role, worker in backend.workers.items():
         batches = worker.delivery_trace
+        held = report.get("held_home") if role == "upper_body" else None
+        moving_count = len(worker.motors) - int(held is not None)
         moving = [b for b in batches if b["writes"]]
         if (
             len(batches) != STEPS
             or worker.replaced_targets
             or len(moving) != 2 * TRAVEL
-            or any(b["writes"] != len(worker.motors) for b in moving)
+            or any(b["writes"] != moving_count for b in moving)
         ):
             raise RuntimeError(f"Missing, replaced or partial command batch on {role}")
         for index, motor in enumerate(worker.motors):
             name = motor.name
+            if held and name == held["joint"]:
+                if any(b["units"][index] != held["target_units"] for b in batches):
+                    raise RuntimeError("Unexpected motion command for held servo 42")
+                continue
             sign = np.sign(
                 report["out_units"][role][index] - report["start_units"][role][index]
             )
@@ -240,6 +311,7 @@ def assess(backend, report):
             ):
                 raise RuntimeError(f"{name} did not follow both directions of the test")
         measured = {
+            "moving_servos": moving_count,
             "moving_batches": len(moving),
             "individual_writes": sum(b["writes"] for b in moving),
             "max_queue_s": max(b["start_s"] - b["submit_s"] for b in moving),
@@ -267,7 +339,7 @@ def assess(backend, report):
             )
 
 
-def run_check(backend, policy, limits, *, elbows=False, **kwargs):
+def run_check(backend, policy, limits, *, elbows=False, hold_42=False, **kwargs):
     report = dict(
         passed=False,
         errors=[],
@@ -278,12 +350,14 @@ def run_check(backend, policy, limits, *, elbows=False, **kwargs):
     )
     try:
         try:
+            if elbows and hold_42:
+                raise ValueError("Cannot hold servo 42 during elbow comparison")
             if elbows:
                 from wr2.tools import elbow_comparison
 
                 elbow_comparison.exercise(backend, limits, report, **kwargs)
             else:
-                exercise(backend, policy, limits, report, **kwargs)
+                exercise(backend, policy, limits, report, hold_42=hold_42, **kwargs)
         finally:
             backend.close()
             report["shutdown_complete"] = True
@@ -313,7 +387,9 @@ def run_check(backend, policy, limits, *, elbows=False, **kwargs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--session", type=Path, required=True)
-    parser.add_argument("--elbows", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--elbows", action="store_true")
+    mode.add_argument("--hold-42", action="store_true")
     args = parser.parse_args()
     session = args.session
     if not sys.stdin.isatty():
@@ -343,10 +419,16 @@ def main():
     path = session / ("elbows.json" if args.elbows else "delivery.json")
     with path.open("x") as stream:
         result = run_check(
-            RealWorld(bundle.contract, build), policy, limits, elbows=args.elbows
+            RealWorld(bundle.contract, build),
+            policy,
+            limits,
+            elbows=args.elbows,
+            hold_42=args.hold_42,
         )
         json.dump(result, stream, default=json_value, allow_nan=False)
     label = "Elbow comparison" if args.elbows else "Delivery test"
+    if args.hold_42:
+        label = "18-servo delivery with ID 42 holding home"
     print(f"{label} passed." if result["passed"] else f"{label} did not pass.")
     for reason in result["errors"]:
         print(reason)

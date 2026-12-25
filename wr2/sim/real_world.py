@@ -28,11 +28,16 @@ def positive(value, name):
     return float(value)
 
 
-def startup_target(contract, measured):
+def startup_target(contract, measured, *, home_joint=None):
     """Project a passive pose into the command range without hiding real feedback."""
     target = np.clip(measured, contract.lower_rad, contract.upper_rad).astype(
         np.float32
     )
+    if home_joint is not None:
+        i = contract.actuator_names.index(home_joint)
+        if i in contract.active_indices:
+            raise ValueError(f"Cannot fix an active policy joint at home: {home_joint}")
+        target[i] = contract.observation_home_rad[i]
     delta = np.abs(target - measured)
     if (
         not np.isfinite(delta).all()
@@ -335,7 +340,7 @@ class RealWorld:
             )
         return self._hold_start_pose()
 
-    def _hold_start_pose(self, observation=None):
+    def _hold_start_pose(self, observation=None, *, home_joint=None):
         """Stage a safe hold on every bus before enabling any of them."""
         if sensor_kind(self.build.config) == "icm45686":
             imu = self.build.config.get("imu", {})
@@ -351,7 +356,7 @@ class RealWorld:
         ):
             raise RuntimeError("Initial torso tilt exceeds the configured limit")
         c = self.contract
-        start = startup_target(c, observation.joint_position_rad)
+        start = startup_target(c, observation.joint_position_rad, home_joint=home_joint)
         commands = self._target_units(start)
         for role, units in commands.items():
             measured = self.last_diagnostics["buses"][role]["position_units"]

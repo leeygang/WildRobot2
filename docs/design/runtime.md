@@ -317,8 +317,8 @@ torque off. Keep the separately controlled head and neck at home.
 uv run --extra dev python -m wr2.tools.qualify_runtime --host wrdev.local --delivery
 ```
 
-Add `--dry-run` for a local preview with no SSH or hardware access. Without
-`--delivery` the original command stays read-only.
+Add `--dry-run` for a local preview with no SSH or hardware access. With
+neither `--delivery` nor `--elbows` the command stays read-only.
 
 1. The Mac collects a fresh 1,500-tick read-only run using the same pinned
    code, bundle and hardware snapshot as the delivery test. Failure stops
@@ -356,6 +356,38 @@ maxima, and the measured positions for all three holds. The detailed
 `delivery_trace` timestamps measure host queueing and serial writes.
 Encoder readings show the mechanical response separately. A pass covers
 this small supported motion only. It leaves `timing.qualified` unchanged.
+
+### Repeat with 18 moving servos and the right elbow holding home
+
+From the Mac repository root, use the same fixture and cutoff precautions
+as above. Let the right elbow cool first. Keep all 19 servos connected,
+powered and initially torque off. Support the right forearm without resisting
+its alignment to home, and keep it clear through torque release.
+
+```bash
+uv run --extra dev python -m wr2.tools.qualify_runtime --host wrdev.local --delivery --hold-42
+```
+
+The launcher repeats the read-only check. Confirm that the powered prompt
+says **ID 42 will hold home**, then type **ARM** when clear. Press Enter
+to cancel. **All 19 servos enable torque.** The right elbow can move up to
+five units (1.2°) to reach its calibrated home. Its target stays fixed from
+the first hold until release. The other 18 servos perform the standard
+2.4° out-and-back stroke. Omitting `--hold-42` exercises all 19 joints.
+
+This follows the [walking policy](../../wr2/policies/walk.py), which holds
+inactive joints at the recorded home pose. ID 42 must be mapped to
+`right_elbow_pitch` and start within five units of its calibrated zero
+(503 on this robot, allowed readings 498–508). The same tolerance applies
+throughout the test. The worker retains real encoder, voltage, temperature
+and torque feedback for the elbow, and verifies its release. Cut power on
+unexpected motion, binding or heating.
+
+Check `delivery.json` for `held_home`, including the home target, maximum
+encoder error and reported temperature. Each bus should record 120 movement
+writes. This run can verify the right elbow's short hold only. Its earlier
+travel failure remains open. Review the results before any further powered
+trial and leave `timing.qualified` false.
 
 ### Dedicated elbow comparison
 

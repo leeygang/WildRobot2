@@ -154,7 +154,9 @@ def summarize(path, build, contract, steps=STEPS):
     )
 
 
-def run(host, bundle_path, dry_run=False, delivery=False, elbows=False):
+def run(host, bundle_path, dry_run=False, delivery=False, elbows=False, hold_42=False):
+    if hold_42 and not delivery:
+        raise ValueError("--hold-42 requires --delivery")
     if delivery and elbows:
         raise ValueError("Choose either full delivery or the elbow comparison")
     powered = delivery or elbows
@@ -204,6 +206,8 @@ def run(host, bundle_path, dry_run=False, delivery=False, elbows=False):
         ]
         if elbows:
             manifest["delivery_command"].append("--elbows")
+        if hold_42:
+            manifest["delivery_command"].append("--hold-42")
     if dry_run:
         HardwareBuild.load(root / "wr2/descriptions/wr2/motors.yml", bundle.contract)
         print(json.dumps(manifest, indent=2))
@@ -328,6 +332,11 @@ def main():
         help="After read-only timing, compare just the two supported elbows at ±10, ±20 and ±30 units",
     )
     parser.add_argument(
+        "--hold-42",
+        action="store_true",
+        help="With --delivery, hold right elbow ID 42 at home and exercise the other 18 servos",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Check the local bundle and mapping without SSH",
@@ -335,7 +344,14 @@ def main():
     args = parser.parse_args()
     try:
         raise SystemExit(
-            run(args.host, args.bundle, args.dry_run, args.delivery, args.elbows)
+            run(
+                args.host,
+                args.bundle,
+                args.dry_run,
+                args.delivery,
+                args.elbows,
+                args.hold_42,
+            )
         )
     except (
         LoopError,

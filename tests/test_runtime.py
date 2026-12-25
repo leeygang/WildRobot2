@@ -1014,27 +1014,35 @@ def test_startup_refuses_jump_beyond_existing_slew_limit(contract):
         )
 
 
-@pytest.mark.parametrize("elbows", [False, True])
 @pytest.mark.parametrize(
-    "fault",
+    "mode, fault",
     [
-        None,
-        "cancel",
-        "bad_limit",
-        "tilt",
-        "stuck",
-        "late",
-        "replaced",
-        "interrupt",
-        "unload",
+        (mode, fault)
+        for mode in ("delivery", "elbows", "hold_42")
+        for fault in (
+            None,
+            "cancel",
+            "bad_limit",
+            "tilt",
+            "stuck",
+            "late",
+            "replaced",
+            "interrupt",
+            "unload",
+        )
+    ]
+    + [
+        ("hold_42", fault)
+        for fault in ("wrong_id", "far_from_home", "home_drift", "moved_before_arm")
     ],
 )
 def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
-    contract, tmp_path, monkeypatch, fault, elbows
+    contract, tmp_path, monkeypatch, fault, mode
 ):
     import yaml
     from wr2.tools import elbow_comparison, qualify_delivery as delivery
 
+    elbows, hold_42 = mode == "elbows", mode == "hold_42"
     config = make_hardware(contract, -1).config
     config["timing"]["qualified"] = False
     offsets = {
@@ -1044,9 +1052,13 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
     }
     for name, (zero, _) in offsets.items():
         config["motors"][name]["zero_unit"] = zero
-    if elbows:
+    if elbows or hold_42:
         config["motors"]["left_elbow_pitch"].update(id=32, zero_unit=475)
         config["motors"]["right_elbow_pitch"].update(id=42, zero_unit=503)
+    if hold_42:
+        offsets["right_elbow_pitch"] = (503, -6 if fault == "far_from_home" else -4)
+        if fault == "wrong_id":
+            config["motors"]["right_elbow_pitch"]["id"] = 43
     path = tmp_path / "motors.yml"
     path.write_text(yaml.safe_dump(config))
     build = HardwareBuild.load(path, contract)
@@ -1106,6 +1118,10 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
                 raise KeyboardInterrupt()
             if fault != "stuck":
                 self.pos = np.asarray(units)
+            if fault == "home_drift" and len(self.delivery_trace) == 55:
+                for i, motor in enumerate(self.motors):
+                    if motor.servo_id == 42:
+                        self.pos[i] += 6
 
         def stop(self):
             self.armed = False
@@ -1135,12 +1151,21 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         else:
             limits["left_knee_pitch"] = (500, 1000)
     actor = Actor()
+
+    def confirm(_):
+        if fault == "moved_before_arm":
+            upper = workers["upper_body"]
+            index = next(i for i, m in enumerate(upper.motors) if m.servo_id == 42)
+            upper.pos[index] = 507
+        return "" if fault == "cancel" else "ARM"
+
     result = delivery.run_check(
         backend,
         WalkPolicy(contract, actor, action_delay_steps=0),
         limits,
         elbows=elbows,
-        confirm=lambda _: "" if fault == "cancel" else "ARM",
+        hold_42=hold_42,
+        confirm=confirm,
         clock=time.monotonic,
         sleep=lambda dt: setattr(clock, "now", clock.now + dt),
     )
@@ -1148,8 +1173,19 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
     assert result["shutdown_complete"] == (fault != "unload")
     assert all(w.closed and not w.armed for w in workers.values())
     assert not build.timing_qualified and not backend.armed
-    if fault in ("bad_limit", "tilt", "cancel"):
+    if fault in (
+        "bad_limit",
+        "tilt",
+        "cancel",
+        "wrong_id",
+        "far_from_home",
+        "moved_before_arm",
+    ):
         assert all(not w.arm_done.is_set() for w in workers.values())
+    if fault == "home_drift":
+        assert result["held_home"]["max_error_units"] == 6
+        assert "Servo 42" in result["errors"][0]
+        assert result["release_verified"]
     if fault is None and elbows:
         assert result["release_verified"] and actor.index == 0
         assert len(result["strokes"]) == 60
@@ -1177,7 +1213,13 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         for role, worker in workers.items():
             assert result["metrics"][role]["moving_batches"] == 20
             trajectory = np.array([b["units"] for b in worker.delivery_trace])
-            assert (np.ptp(trajectory, axis=0) == 10).all()
+            for i, motor in enumerate(worker.motors):
+                if hold_42 and motor.servo_id == 42:
+                    assert (trajectory[:, i] == 503).all()
+                    assert result["held_home"]["max_error_units"] == 0
+                    assert result["metrics"][role]["individual_writes"] == 120
+                else:
+                    assert np.ptp(trajectory[:, i]) == 10
             assert np.abs(np.diff(trajectory, axis=0)).max() == 1
             np.testing.assert_array_equal(trajectory[0], trajectory[-1])
         assert not yaml.safe_load(path.read_text())["timing"]["qualified"]
@@ -1189,6 +1231,8 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         (None, True, False),
         ("delivery", False, False),
         ("delivery", True, True),
+        ("hold_42", False, False),
+        ("hold_42", True, True),
         ("elbows", False, False),
         ("elbows", True, True),
     ],
@@ -1209,7 +1253,7 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
             return "1"
 
         def copy(self, local, remote, download=False):
-            if download and local.name == f"{request_motion}.json":
+            if download and local.name in ("delivery.json", "elbows.json"):
                 local.write_text(json.dumps({"passed": True, "release_verified": True}))
 
     def ssh(args):
@@ -1249,12 +1293,24 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
     monkeypatch.setattr(runtime.sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(runtime.subprocess, "run", ssh)
     mode = {request_motion: True} if request_motion else {}
+    if request_motion == "hold_42":
+        mode["delivery"] = True
     assert runtime.run("fixture", tmp_path, **mode) == int(not passed)
     assert "--read-only" in calls[0][-1]
     assert len(calls) == 1 + int(launch)
     if launch:
         assert "-t" in calls[1] and "wr2.tools.qualify_delivery" in calls[1][-1]
         assert ("--elbows" in calls[1][-1]) == (request_motion == "elbows")
+        assert ("--hold-42" in calls[1][-1]) == (request_motion == "hold_42")
+
+
+def test_hold_42_is_only_a_delivery_modifier():
+    from wr2.tools.qualify_runtime import run
+
+    with pytest.raises(ValueError, match="requires --delivery"):
+        run("fixture", None, hold_42=True)
+    with pytest.raises(ValueError, match="either"):
+        run("fixture", None, hold_42=True, delivery=True, elbows=True)
 
 
 def test_read_only_qualification_requires_real_feedback_and_complete_log(
