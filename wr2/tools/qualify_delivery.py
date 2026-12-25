@@ -12,6 +12,7 @@ import time
 
 import numpy as np
 
+from wr2.actuation.servo_io import RETRIES, ServoIO
 from wr2.policies.bundle import OnnxPolicy, PolicyBundle
 from wr2.policies.run_policy import json_value
 from wr2.policies.walk import WalkPolicy
@@ -28,6 +29,10 @@ TOLERANCE = servo_setup.POSITION_TOLERANCE
 RIGHT_ELBOW = "right_elbow_pitch"
 
 
+class HomeOffset(RuntimeError):
+    """Valid passive encoder feedback outside the initial home tolerance."""
+
+
 def check_buses(build):
     """Read the actual EEPROM stops before handing each bus to its worker."""
     limits = {}
@@ -35,7 +40,7 @@ def check_buses(build):
         port = build.config["boards"][role]["port"]
         if subprocess.run(["fuser", port], capture_output=True).returncode != 1:
             raise RuntimeError(f"Busy or inaccessible servo port {port}")
-        with closing(servo_setup.open_bus(port)) as bus:
+        with closing(ServoIO.wrap(servo_setup.open_bus(port))) as bus:
             for motor in motors:
                 sid = motor.servo_id
                 bounds = bus.read_angle_limits(sid)
@@ -79,8 +84,8 @@ def plan(backend, observation, limits, *, home_joint=None):
                     raise RuntimeError(
                         "Servo 42 calibrated zero must match a reachable policy home"
                     )
-                if abs(raw - origin) > TOLERANCE:
-                    raise RuntimeError(
+                if low <= raw <= high and abs(raw - origin) > TOLERANCE:
+                    raise HomeOffset(
                         f"Power off and reposition servo 42 within {TOLERANCE} units of home {origin}. "
                         f"Measured {raw:g}."
                     )
@@ -96,6 +101,35 @@ def plan(backend, observation, limits, *, home_joint=None):
             start[i] = motor.radians(origin, c.command_resolution_rad)
             direction[i] = motor.direction * sign * c.command_resolution_rad
     return start, direction
+
+
+def plan_home_hold(backend, initial, limits, held_index, held, sleep):
+    """Recheck passive alignment using new samples, without issuing a command."""
+    readings = []
+    held.setdefault("preflight_units", []).append(readings)
+    last = None
+    for attempt in range(RETRIES + 1):
+        state = backend.last_diagnostics["buses"]["upper_body"]
+        stamp = state["position_time_s"][held_index]
+        if last is not None and stamp <= last:
+            raise RuntimeError(
+                "Servo 42 alignment recheck received no fresh encoder sample"
+            )
+        last = stamp
+        readings.append(float(state["position_units"][held_index]))
+        try:
+            start, direction = plan(backend, initial, limits, home_joint=RIGHT_ELBOW)
+            return initial, start, direction
+        except HomeOffset:
+            if attempt == RETRIES:
+                raise
+            print(
+                f"Servo 42 at {readings[-1]:g}, home {held['target_units']}. "
+                f"Read-only alignment retry {attempt + 1}/{RETRIES}.",
+                flush=True,
+            )
+            sleep(servo_setup.SETTLE_INTERVAL_S)
+            initial = checked_feedback(backend)
 
 
 def settled_positions(backend, ticks):
@@ -181,9 +215,7 @@ def exercise(
                 "--hold-42 requires right_elbow_pitch mapped to upper-body ID 42"
             )
         home_units = round(upper[held_index].zero_unit)
-        report["held_home"] = dict(
-            joint=RIGHT_ELBOW, id=42, target_units=home_units, max_error_units=0
-        )
+        report["held_home"] = dict(joint=RIGHT_ELBOW, id=42, target_units=home_units)
         report["scope"] = (
             "18 moving servos and ID 42 holding home. Right elbow travel remains unqualified."
         )
@@ -193,12 +225,16 @@ def exercise(
         )
     backend.start()
     initial = backend.wait_ready()
-    preview, _ = plan(backend, initial, limits, home_joint=home_joint)
     if hold_42:
+        initial, preview, _ = plan_home_hold(
+            backend, initial, limits, held_index, report["held_home"], sleep
+        )
         # The commanded home is constant, so compare raw feedback across ARM.
         elbow_before = backend.last_diagnostics["buses"]["upper_body"][
             "position_units"
         ][held_index]
+    else:
+        preview, _ = plan(backend, initial, limits)
     # Initialize ONNX and its observation history before enabling torque.
     policy.step(initial, (0, 0, 0))
     policy.reset()
@@ -212,13 +248,17 @@ def exercise(
     if answer.strip() != "ARM":
         raise RuntimeError("Cancelled before torque enable")
     initial = backend.read()
-    start, direction = plan(backend, initial, limits, home_joint=home_joint)
     if hold_42:
+        initial, start, direction = plan_home_hold(
+            backend, initial, limits, held_index, report["held_home"], sleep
+        )
         elbow_now = backend.last_diagnostics["buses"]["upper_body"]["position_units"][
             held_index
         ]
         if abs(elbow_now - elbow_before) > TOLERANCE:
             raise RuntimeError("Servo 42 moved during confirmation. No torque enabled.")
+    else:
+        start, direction = plan(backend, initial, limits)
     if np.max(np.abs(start - preview)) > TOLERANCE * c.command_resolution_rad + 1e-7:
         raise RuntimeError(
             "Pose changed while waiting for confirmation. No torque enabled."
@@ -245,7 +285,7 @@ def exercise(
             held.setdefault("start_temperature_c", temp)
             held["max_temperature_c"] = max(temp, held.get("max_temperature_c", temp))
             held["max_error_units"] = max(
-                held["max_error_units"], abs(raw - home_units)
+                held.get("max_error_units", 0), abs(raw - home_units)
             )
             if held["max_error_units"] > TOLERANCE:
                 raise RuntimeError(
@@ -373,6 +413,11 @@ def run_check(backend, policy, limits, *, elbows=False, hold_42=False, **kwargs)
     )
     report["delivery_trace"] = {
         role: w.delivery_trace for role, w in backend.workers.items()
+    }
+    report["io_retries"] = {
+        role: dict(read=w.bus.read_retries, write=w.bus.write_retries)
+        for role, w in backend.workers.items()
+        if isinstance(getattr(w, "bus", None), ServoIO)
     }
     # A later stop should not erase earlier complete elbow strokes.
     if elbows and "samples" in report and report["shutdown_complete"]:

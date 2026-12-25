@@ -6,6 +6,8 @@ import time
 
 import numpy as np
 
+from wr2.actuation.servo_io import ServoIO
+
 
 @dataclass(frozen=True)
 class ServoCalibration:
@@ -51,7 +53,7 @@ class ServoWorker:
         move_time_ms,
         max_position_age_s=0.1,
     ):
-        self.name, self.bus, self.motors = name, bus, tuple(motors)
+        self.name, self.bus, self.motors = name, ServoIO.wrap(bus), tuple(motors)
         self.command_timeout_s, self.health_interval_s = (
             command_timeout_s,
             health_interval_s,
@@ -86,12 +88,33 @@ class ServoWorker:
         self.shutdown_errors = []
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
+        self.delivery_deadline_s = None
+        self.bus.retry_allowed = self._retry_allowed
         self.thread = threading.Thread(
             target=self.run, name=f"servo_{name}", daemon=True
         )
 
     def start(self):
         self.thread.start()
+
+    def _retry_allowed(self):
+        # A pending command or stop takes priority over another blocking read.
+        if (
+            self.stop_event.is_set()
+            or self.pending is not None
+            or self.arm_target is not None
+        ):
+            return False
+        if (
+            self.delivery_deadline_s is not None
+            and time.monotonic() >= self.delivery_deadline_s
+        ):
+            return False
+        return (
+            not self.armed
+            or self.last_submit_s is None
+            or time.monotonic() - self.last_submit_s < self.command_timeout_s
+        )
 
     def arm(self, units):
         with self.lock:
@@ -119,6 +142,8 @@ class ServoWorker:
                 "position_time_s": self.position_time.copy(),
                 "position_misses": self.position_misses.copy(),
                 "position_recoveries": self.position_recoveries.copy(),
+                "read_retries": self.bus.read_retries,
+                "write_retries": self.bus.write_retries,
                 "max_position_read_s": self.max_position_read_s,
                 "health": self.health.copy(),
                 "health_time_s": self.health_time.copy(),
@@ -132,15 +157,15 @@ class ServoWorker:
                 "sent_units": dict(self.last_sent),
             }
 
-    def record_position(self, index, position, now, *, elapsed_s=0.0, retry=False):
+    def record_position(self, index, position, now, *, elapsed_s=0.0, misses=0):
         if position is not None and not 0 <= position <= 1000:
             raise ValueError(f"Invalid encoder position on {self.name}")
         with self.lock:
             self.max_position_read_s = max(self.max_position_read_s, elapsed_s)
+            self.position_misses[index] += misses
             if position is None:
-                self.position_misses[index] += 1
                 return
-            if retry:
+            if misses:
                 self.position_recoveries[index] += 1
             if (
                 np.isfinite(self.position_time[index])
@@ -153,7 +178,6 @@ class ServoWorker:
 
     def run(self):
         cursor = health_cursor = health_skips = 0
-        retry = False
         next_health = 0.0
         try:
             while not self.stop_event.is_set():
@@ -176,10 +200,6 @@ class ServoWorker:
                         if self.stop_event.is_set():
                             return
                         self.bus.set_loaded(motor.servo_id, True)
-                        if self.bus.read_loaded(motor.servo_id) is not True:
-                            raise RuntimeError(
-                                f"Could not verify torque enable: {motor.name}"
-                            )
                         with self.lock:
                             self.health[index, 2] = 1
                             self.health_time[index, 2] = time.monotonic()
@@ -195,6 +215,9 @@ class ServoWorker:
                 if pending is not None:
                     units, submitted = pending
                     delivery_start = time.monotonic()
+                    self.delivery_deadline_s = submitted + min(
+                        self.command_timeout_s, self.move_time_ms / 1000
+                    )
                     writes_before = self.write_commands
                     if delivery_start - submitted > self.command_timeout_s:
                         raise RuntimeError("Queued command expired")
@@ -225,20 +248,23 @@ class ServoWorker:
                                     units=units,
                                 )
                             )
+                    self.delivery_deadline_s = None
                 motor = self.motors[cursor]
                 begin = time.monotonic()
                 position = self.bus.read_position(motor.servo_id)
                 now = time.monotonic()
                 self.record_position(
-                    cursor, position, now, elapsed_s=now - begin, retry=retry
+                    cursor,
+                    position,
+                    now,
+                    elapsed_s=now - begin,
+                    misses=self.bus.last_read_misses,
                 )
-                if position is None and not retry:
-                    # Retry the same ID once before another full bus sweep.
-                    # Recheck stop, watchdog and pending commands first.
-                    retry = True
-                    continue
-                retry = False
                 cursor = (cursor + 1) % len(self.motors)
+                if position is None and (
+                    self.pending is not None or self.arm_target is not None
+                ):
+                    continue
                 if now >= next_health and not self.stop_event.is_set():
                     # Give urgent encoders the bus, but keep the due health
                     # request in its slot and service it within one sweep.
@@ -270,16 +296,14 @@ class ServoWorker:
             # Read-only sessions never change torque state. After arming, unload
             # through the bus owner even if the policy or another worker failed.
             if self.armed:
+                # Stopping cancels motion retries, but must still allow release.
+                self.bus.retry_allowed = None
                 for motor in self.motors:
                     try:
                         self.bus.set_loaded(motor.servo_id, False)
-                        if self.bus.read_loaded(motor.servo_id) is not False:
-                            self.shutdown_errors.append(
-                                f"Unload unverified: {motor.name}"
-                            )
                     except Exception as exc:
                         self.shutdown_errors.append(
-                            f"Unload failed: {motor.name}: {exc}"
+                            f"Unload unverified: {motor.name}: {exc}"
                         )
             try:
                 self.bus.close()

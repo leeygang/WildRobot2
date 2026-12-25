@@ -9,6 +9,7 @@ import time
 
 import yaml
 
+from wr2.actuation.servo_io import SafetyTimeout, ServoIO
 from wr2.sim.robot import EXTERNAL_JOINTS as UNUSED_JOINTS
 from wr2.tools import servo_setup
 
@@ -18,7 +19,7 @@ class UnloadError(RuntimeError):
 
 
 def _hold_timeout(signum, frame):
-    raise TimeoutError("Zero hold expired after 90 seconds. Support WR2 and retry.")
+    raise SafetyTimeout("Zero hold expired after 90 seconds. Support WR2 and retry.")
 
 
 def servo_inventory(config):
@@ -101,7 +102,7 @@ def hold_zero(targets, *, bus_factory=None, sleep=time.sleep):
                         raise RuntimeError(
                             f"Servo port {port} is busy or cannot be checked"
                         )
-                buses[port] = bus_factory(port)
+                buses[port] = ServoIO.wrap(bus_factory(port))
                 stack.callback(buses[port].close)
             bus = buses[port]
             try:

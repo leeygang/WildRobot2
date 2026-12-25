@@ -20,6 +20,7 @@ from typing import Protocol, Sequence
 import numpy as np
 
 from wr2.actuation.htd45h import Htd45hBus, SerialTransport, SerialTransportConfig
+from wr2.actuation.servo_io import ServoIO
 from wr2.tools.servo_sysid.analysis.hysteresis import summarize_arrays as summarize_hysteresis
 from wr2.tools.servo_sysid.core import (
     DEFAULT_FIXTURE,
@@ -38,6 +39,8 @@ from wr2.tools.servo_sysid.core import (
 
 class ServoBus(Protocol):
     def move(self, servo_id: int, position: int, duration_ms: int) -> None: ...
+
+    def read_move_time(self, servo_id: int) -> tuple[int, int] | None: ...
 
     def move_stop(self, servo_id: int) -> None: ...
 
@@ -180,13 +183,12 @@ def _parse_float_list(value: str) -> tuple[float, ...]:
     return values
 
 
-def _read_required(read, label: str, attempts: int = 3):
-    for _ in range(attempts):
-        value = read()
-        if value is not None:
-            return value
-        time.sleep(0.002)
-    raise RuntimeError(f"servo {label} telemetry is unavailable")
+def _read_required(read, label: str):
+    # The bus owns communication retries. Do not multiply the retry budget.
+    value = read()
+    if value is None:
+        raise RuntimeError(f"servo {label} telemetry is unavailable")
+    return value
 
 
 def _health(bus: ServoBus, servo_id: int) -> dict[str, float | bool]:
@@ -237,6 +239,7 @@ def _wait_for_cooldown(
     hard_min_voltage_v: float = 5.0,
     voltage_warning_monitor: VoltageWarningMonitor | None = None,
 ) -> list[dict[str, float]]:
+    bus = ServoIO.wrap(bus)
     monitor = voltage_warning_monitor or VoltageWarningMonitor(min_voltage_v)
     started = time.monotonic()
     samples: list[dict[str, float]] = []
@@ -293,6 +296,7 @@ def _move_and_monitor(
     hard_min_voltage_v: float = 5.0,
     voltage_warning_monitor: VoltageWarningMonitor | None = None,
 ) -> list[dict[str, float | bool | str]]:
+    bus = ServoIO.wrap(bus)
     monitor = voltage_warning_monitor or VoltageWarningMonitor(min_voltage_v)
     start_units = int(_read_required(lambda: bus.read_position(servo_id), "position"))
     start_rad = units_to_radians(start_units)
@@ -300,8 +304,6 @@ def _move_and_monitor(
     duration_ms = max(20, round(1000.0 * duration_s))
     bus.move(servo_id, start_units, 0)
     bus.set_loaded(servo_id, True)
-    if not bool(_read_required(lambda: bus.read_loaded(servo_id), "load-state")):
-        raise RuntimeError("servo failed to enable torque")
     command_started = time.monotonic()
     bus.move(servo_id, radians_to_units(target_rad), duration_ms)
     command_completed = time.monotonic()
@@ -397,6 +399,7 @@ def capture_profile(
     hard_min_voltage_v: float = 5.0,
     voltage_warning_monitor: VoltageWarningMonitor | None = None,
 ) -> CaptureBuffer:
+    bus = ServoIO.wrap(bus)
     monitor = voltage_warning_monitor or VoltageWarningMonitor(min_voltage_v)
     buffer = buffer or CaptureBuffer()
     period_s = 1.0 / sample_hz
@@ -819,8 +822,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         if bus.read_id(args.servo_id) != args.servo_id:
             raise RuntimeError(f"servo {args.servo_id} did not respond")
         bus.set_loaded(args.servo_id, False)
-        if bool(_read_required(lambda: bus.read_loaded(args.servo_id), "load-state")):
-            raise RuntimeError("servo failed to disable torque before cooldown")
         angle_limits = _read_required(
             lambda: bus.read_angle_limits(args.servo_id), "EEPROM angle limits"
         )
@@ -999,10 +1000,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             try:
                 bus.set_loaded(args.servo_id, False)
-                if bool(
-                    _read_required(lambda: bus.read_loaded(args.servo_id), "load-state")
-                ):
-                    raise RuntimeError("torque-off could not be verified")
                 print("TORQUE OFF: servo load state verified disabled.", flush=True)
             except BaseException as unload_exc:
                 error = f"{error or ''}; torque-off failed: {unload_exc}".strip("; ")

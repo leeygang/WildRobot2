@@ -1,10 +1,12 @@
-"""Minimal Hiwonder/HTD-45H serial bus interface used by SysID tools."""
+"""Hiwonder/HTD-45H packet transport and shared retrying bus."""
 
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass
 from typing import Iterable, Protocol, Sequence
+
+from wr2.actuation.servo_io import IncompleteWrite, ServoIO
 
 
 HEADER = bytes((0x55, 0x55))
@@ -32,6 +34,15 @@ FEEDBACK_BYTES = {
     CMD_VIN_READ: 2,
     CMD_TEMP_READ: 1,
     CMD_LOAD_OR_UNLOAD_READ: 1,
+}
+REPLY_BYTES = {
+    **FEEDBACK_BYTES,
+    CMD_MOVE_TIME_READ: 4,
+    CMD_ID_READ: 1,
+    CMD_ANGLE_LIMIT_READ: 4,
+    CMD_VIN_LIMIT_READ: 4,
+    CMD_TEMP_MAX_LIMIT_READ: 1,
+    CMD_OR_MOTOR_MODE_READ: 4,
 }
 
 
@@ -84,7 +95,7 @@ def parse_packets(data: bytes) -> list[ServoPacket]:
 
 
 class PacketTransport(Protocol):
-    def write(self, packet: bytes) -> None: ...
+    def write(self, packet: bytes) -> int | None: ...
 
     def read_available(self, *, deadline_s: float, quiet_s: float) -> bytes: ...
 
@@ -129,10 +140,11 @@ class SerialTransport:
         self._serial.reset_input_buffer()
         self._serial.reset_output_buffer()
 
-    def write(self, packet: bytes) -> None:
+    def write(self, packet: bytes) -> int | None:
         self.open()
-        self._serial.write(packet)
+        written = self._serial.write(packet)
         self._serial.flush()
+        return written
 
     def read_feedback_packet(
         self, servo_id: int, command: int, deadline_s: float
@@ -188,8 +200,8 @@ class SerialTransport:
             self._serial = None
 
 
-class Htd45hBus:
-    """Typed commands required by the single-servo characterization fixture."""
+class _Htd45hProtocol:
+    """One wire transaction per method. Retries belong to ServoIO."""
 
     def __init__(
         self,
@@ -208,7 +220,10 @@ class Htd45hBus:
     def _write(self, servo_id: int, command: int, params: Sequence[int] = ()) -> None:
         if not 0 <= int(servo_id) <= 253:
             raise ValueError(f"servo id out of range: {servo_id}")
-        self.transport.write(build_packet(servo_id, command, params))
+        packet = build_packet(servo_id, command, params)
+        written = self.transport.write(packet)
+        if written is not None and written != len(packet):
+            raise IncompleteWrite(f"Short HTD write: {written}/{len(packet)} bytes")
 
     def _request(self, servo_id: int, command: int) -> ServoPacket | None:
         self.transport.reset_input_buffer()
@@ -224,7 +239,9 @@ class Htd45hBus:
             (
                 packet
                 for packet in parse_packets(raw)
-                if packet.servo_id == int(servo_id) and packet.command == command
+                if packet.servo_id == int(servo_id)
+                and packet.command == command
+                and len(packet.params) == REPLY_BYTES[command]
             ),
             None,
         )
@@ -261,7 +278,7 @@ class Htd45hBus:
 
     def read_loaded(self, servo_id: int) -> bool | None:
         packet = self._request(servo_id, CMD_LOAD_OR_UNLOAD_READ)
-        return bool(packet.params[0]) if packet and packet.params else None
+        return bool(packet.params[0]) if packet and packet.params[0] in (0, 1) else None
 
     def _read_u16(self, servo_id: int, command: int) -> int | None:
         packet = self._request(servo_id, command)
@@ -319,3 +336,20 @@ class Htd45hBus:
         raw_speed = int(packet.params[2]) | (int(packet.params[3]) << 8)
         speed = raw_speed - 0x10000 if raw_speed & 0x8000 else raw_speed
         return int(packet.params[0]), speed
+
+
+class Htd45hBus(ServoIO):
+    """The HTD bus used by runtime, setup, qualification and SysID."""
+
+    def __init__(
+        self,
+        transport: PacketTransport,
+        *,
+        response_timeout_s: float = 0.008,
+        quiet_s: float = 0.0005,
+    ):
+        super().__init__(
+            _Htd45hProtocol(
+                transport, response_timeout_s=response_timeout_s, quiet_s=quiet_s
+            )
+        )

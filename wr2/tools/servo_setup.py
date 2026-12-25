@@ -17,6 +17,7 @@ import time
 import yaml
 
 from wr2.actuation.htd45h import Htd45hBus, SerialTransport, SerialTransportConfig
+from wr2.actuation.servo_io import ServoIO
 from wr2.sim.robot import DESCRIPTION_ROOT
 
 
@@ -30,7 +31,6 @@ SETTLE_INTERVAL_S = 0.1
 SETTLE_SAMPLES = 5
 STABLE_READINGS = 3
 VERIFY_RETRIES = 3
-TORQUE_READ_RETRIES = 3
 
 
 def detect_usb_serial_ports():
@@ -145,8 +145,9 @@ def save_config(path, config):
 
 
 def scan_servo_ids(bus, *, verbose=True):
+    bus = ServoIO.wrap(bus)
     if verbose:
-        print("Scanning servo IDs 0–253 twice (about four seconds)...")
+        print("Scanning servo IDs 0–253 twice (up to about 17 seconds)...")
     found = set()
     inventories = []
     for _ in range(2):
@@ -234,12 +235,7 @@ def change_id(bus, current_id, new_id, sleep_fn):
         raise RuntimeError("Connected servo changed; restart setup")
     if new_id == current_id:
         return current_id
-    bus.write_id(current_id, new_id)
-    sleep_fn(0.2)
-    if bus.read_id(new_id) != new_id or bus.read_id(current_id) is not None:
-        raise RuntimeError(
-            "ID write was sent but verification failed; rescan before any motion"
-        )
+    ServoIO.wrap(bus).write_id(current_id, new_id, sleep_fn=sleep_fn)
     if detect_single_servo_id(bus) != new_id:
         raise RuntimeError("Post-write scan did not return only the new ID")
     print(f"Verified hardware ID: {current_id} -> {new_id}")
@@ -247,6 +243,7 @@ def change_id(bus, current_id, new_id, sleep_fn):
 
 
 def prepare_position_move(bus, servo_id, target, *, verbose=True):
+    bus = ServoIO.wrap(bus)
     if type(target) is not int or not 0 <= target <= MAX_UNIT:
         raise ValueError("Position must be an integer from 0 to 1000")
     if bus.read_id(servo_id) != servo_id:
@@ -292,33 +289,22 @@ def prepare_position_move(bus, servo_id, target, *, verbose=True):
 
 
 def read_torque_state(bus, servo_id):
-    """Retry a missing reply only. Both on and off are definitive readings."""
-    loaded = bus.read_loaded(servo_id)
-    for retry in range(1, TORQUE_READ_RETRIES + 1):
-        if loaded is not None:
-            break
-        print(
-            f"Servo {servo_id} missing torque feedback. "
-            f"Torque read retry {retry}/{TORQUE_READ_RETRIES}.",
-            flush=True,
-        )
-        loaded = bus.read_loaded(servo_id)
-    return loaded
+    return ServoIO.wrap(bus).read_loaded(servo_id, warn=True)
 
 
 def load_at_position(bus, servo_id, current):
+    bus = ServoIO.wrap(bus)
     loaded = read_torque_state(bus, servo_id)
     if loaded is None:
         raise RuntimeError(f"Cannot read torque state of servo {servo_id}")
     if not loaded:
         bus.move(servo_id, current, 500)
         bus.set_loaded(servo_id, True)
-    if read_torque_state(bus, servo_id) is not True:
-        raise RuntimeError("Could not verify torque enable")
 
 
 def read_position_feedback(bus, sid):
     """Check torque and health before counting a position toward settling."""
+    bus = ServoIO.wrap(bus)
     measured = bus.read_position(sid)
     loaded = read_torque_state(bus, sid)
     voltage = bus.read_voltage_v(sid)
@@ -329,7 +315,8 @@ def read_position_feedback(bus, sid):
         or not 9.6 <= voltage <= 12.6
         or temperature is None
         or not 0 <= temperature < 80
-        or (measured is not None and not 0 <= measured <= MAX_UNIT)
+        or measured is None
+        or not 0 <= measured <= MAX_UNIT
     ):
         raise RuntimeError(
             f"Unsafe or missing feedback for servo {sid}: torque_on={loaded}, "
@@ -350,7 +337,7 @@ def wait_for_settled_positions(targets, sleep_fn):
             for bus, sid, target in targets:
                 measured, voltage, temperature = read_position_feedback(bus, sid)
                 samples[sid].append(measured)
-                if measured is None or abs(measured - target) > POSITION_TOLERANCE:
+                if abs(measured - target) > POSITION_TOLERANCE:
                     all_in_range = False
                     last_miss = bus, sid, target, voltage, temperature
             # Carry a consecutive run across retry boundaries, but never across a miss.
@@ -367,7 +354,7 @@ def wait_for_settled_positions(targets, sleep_fn):
 
     bus, sid, target, voltage, temperature = last_miss
     try:
-        diagnostic = f"stored_move={bus.read_move_time(sid)}"
+        diagnostic = f"stored_move={ServoIO.wrap(bus).read_move_time(sid)}"
     except Exception as exc:
         diagnostic = f"diagnostic_error={exc}"
     raise RuntimeError(
@@ -379,6 +366,7 @@ def wait_for_settled_positions(targets, sleep_fn):
 
 
 def apply_position_move(bus, servo_id, target, current, duration_ms, sleep_fn):
+    bus = ServoIO.wrap(bus)
     load_at_position(bus, servo_id, current)
     bus.move(servo_id, target, duration_ms)
     sleep_fn(duration_ms / 1000 + 0.25)
@@ -389,12 +377,11 @@ def apply_position_move(bus, servo_id, target, current, duration_ms, sleep_fn):
 
 
 def unload_servo(bus, servo_id):
-    bus.set_loaded(servo_id, False)
-    if read_torque_state(bus, servo_id) is not False:
-        raise RuntimeError("Could not verify torque unload")
+    ServoIO.wrap(bus).set_loaded(servo_id, False)
 
 
 def move_servo(bus, servo_id, joint, input_fn, sleep_fn):
+    bus = ServoIO.wrap(bus)
     if bus.read_id(servo_id) != servo_id:
         raise RuntimeError("Connected servo changed; restart setup")
     position = bus.read_position(servo_id)
@@ -425,6 +412,7 @@ def move_servo(bus, servo_id, joint, input_fn, sleep_fn):
 
 
 def calibrate_unit(buses, config, config_path, input_fn, sleep_fn):
+    buses = {role: ServoIO.wrap(bus) for role, bus in buses.items()}
     available = scan_connected_servos(buses)
     if not available:
         print("No responding servos on the connected boards.")
@@ -558,7 +546,7 @@ def setup(
         def get_bus(port):
             resolved = Path(port).resolve()
             if resolved not in connections:
-                bus = bus_factory(port)
+                bus = ServoIO.wrap(bus_factory(port))
                 stack.callback(bus.close)
                 connections[resolved] = bus
             return connections[resolved]

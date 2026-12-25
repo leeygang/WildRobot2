@@ -105,8 +105,8 @@ measure them. The menu uses the existing HTD-45H setup speed, position mode,
 health and angle-limit checks. After the move, the 19 joints must be within
 five encoder units for three consecutive sweeps. The menu uses the same
 [settling window and three verification retries](servo_setup.md#calibrate-the-unit-for-joint-zero)
-as servo setup. A missing torque reply allows three additional torque reads
-without repeating the movement or torque command. Confirmed torque loss and
+as servo setup. The shared servo driver allows up to three retries per read
+or write. A missing torque reply triggers only torque reads. Confirmed torque loss and
 drift before or after level capture still fail immediately. If release cannot
 be verified, cut motor power.
 

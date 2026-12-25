@@ -85,10 +85,12 @@ def summarize(path, build, contract, steps=STEPS):
     ):
         errors.append("Observed control period does not match the walking policy")
     positions, health = {}, {}
-    misses, recoveries, max_reads = {}, {}, {}
+    misses, recoveries, max_reads, retries = {}, {}, {}, {}
     for role, motors in build.boards.items():
         bus = [r["hardware"]["buses"][role] for r in ticks]
         last = bus[-1]
+        if "read_retries" in last:
+            retries[role] = dict(read=last["read_retries"], write=last["write_retries"])
         if "position_misses" in last:
             max_reads[role] = last["max_position_read_s"]
             for index, motor in enumerate(motors):
@@ -146,6 +148,7 @@ def summarize(path, build, contract, steps=STEPS):
         max_position_age_s=positions,
         position_misses=misses,
         position_recoveries=recoveries,
+        **({"io_retries": retries} if retries else {}),
         max_position_read_s=max_reads,
         max_health_age_s=health,
         imu_hz=rate,

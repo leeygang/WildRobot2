@@ -1020,11 +1020,13 @@ def test_settling_requires_three_consecutive_good_reads_without_reissuing_move(
     sleeps = []
     servo_setup.apply_position_move(bus, 20, 491, 535, 528, sleeps.append)
     assert list(readings) == []
-    assert sleeps == pytest.approx([0.778] + [0.1] * (len(positions) - 1))
+    # Missing frames are retried inside a read, without consuming a settling sample.
+    count = len(positions) - positions.count(None)
+    assert sleeps == pytest.approx([0.778] + [0.1] * (count - 1))
     assert bus.writes == [("move", 20, 491, 528)]
     output = capsys.readouterr().out
     assert f"target=491, measured={positions[-1]}" in output
-    assert output.count("Verification retry") == (len(positions) - 1) // 5
+    assert output.count("Verification retry") == (count - 1) // 5
 
 
 @pytest.mark.parametrize(
@@ -1412,13 +1414,16 @@ def test_signed_position_and_id_write_protocol():
             pass
 
         def read_available(self, **kwargs):
+            request = parse_packets(self.writes[-1])[0]
+            if request.command == 14:
+                return build_packet(0, 14, [0]) if request.servo_id == 0 else b""
             return build_packet(7, 28, [255, 255])
 
     transport = Transport()
     bus = Htd45hBus(transport)
     assert bus.read_position(7) == -1
-    bus.write_id(7, 0)
-    packet = parse_packets(transport.writes[-1])[0]
+    bus.write_id(7, 0, sleep_fn=lambda _: None)
+    packet = parse_packets(transport.writes[1])[0]
     assert packet.servo_id == 7 and packet.command == 13 and packet.params == (0,)
     count = len(transport.writes)
     for old, new in [(7, -1), (7, 254), (254, 7)]:

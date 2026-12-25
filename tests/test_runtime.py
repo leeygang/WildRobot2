@@ -350,9 +350,9 @@ def test_continuous_encoder_pressure_does_not_starve_health_checks(monkeypatch):
     assert worker.snapshot()["health"][0, 0] == 25
 
 
-@pytest.mark.parametrize("reply", [494, None])
-def test_position_miss_retries_once_before_next_motor_without_refreshing_on_failure(
-    reply,
+@pytest.mark.parametrize("missing", [1, 2, 3, 4])
+def test_position_retries_before_next_motor_without_refreshing_on_failure(
+    missing,
 ):
     bus = Bus()
     calls = []
@@ -371,20 +371,21 @@ def test_position_miss_retries_once_before_next_motor_without_refreshing_on_fail
         if sid == 10:
             worker.stop()
             return 528
-        if len(calls) > 2:
+        if len(calls) > 4:
             pytest.fail("Retry starved the next servo")
-        return None if len(calls) == 1 else reply
+        return None if len(calls) <= missing else 494
 
     bus.read_position = read
     worker.run()
-    assert calls == [15, 15, 10]
+    assert calls == [15] * min(4, missing + 1) + [10]
     state = worker.snapshot()
-    assert state["position_misses"].tolist() == [1 if reply else 2, 0]
-    assert state["position_recoveries"].tolist() == [int(reply is not None), 0]
-    if reply is None:
+    assert state["position_misses"].tolist() == [missing, 0]
+    assert state["read_retries"] == min(3, missing)
+    assert state["position_recoveries"].tolist() == [int(missing < 4), 0]
+    if missing == 4:
         assert state["position_time_s"][0] == 1.0 and state["position_units"][0] == 495
     else:
-        assert state["position_time_s"][0] > 1.0 and state["position_units"][0] == reply
+        assert state["position_time_s"][0] > 1.0 and state["position_units"][0] == 494
     assert not any(call[0] in ("move", "load") for call in bus.calls)
 
 
@@ -434,13 +435,14 @@ def test_serial_feedback_returns_on_matching_packet_without_trailing_wait(
     assert not chunks
 
 
-def test_unmatched_position_traffic_does_not_extend_read_deadline(monkeypatch):
+def test_unmatched_position_traffic_does_not_extend_each_read_deadline(monkeypatch):
+    starts = []
     now = [0.0]
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
 
     def read(size):
         now[0] += 0.001
-        assert now[0] <= 0.009
+        assert now[0] - starts[-1] <= 0.00901
         return build_packet(10, CMD_POS_READ, [16, 2])
 
     transport = SerialTransport(SerialTransportConfig("/dev/test"))
@@ -449,11 +451,12 @@ def test_unmatched_position_traffic_does_not_extend_read_deadline(monkeypatch):
         in_waiting=8,
         read=read,
         flush=lambda: None,
-        write=lambda packet: None,
+        write=lambda packet: starts.append(now[0]),
         reset_input_buffer=lambda: None,
     )
     assert Htd45hBus(transport).read_position(15) is None
-    assert now[0] == pytest.approx(0.008)
+    assert len(starts) == 4
+    assert np.allclose(np.diff(starts + now), 0.008, atol=1e-3)
 
 
 def test_bus_replaces_pending_targets_and_reports_unverified_unload():
@@ -1033,7 +1036,10 @@ def test_startup_refuses_jump_beyond_existing_slew_limit(contract):
     ]
     + [
         ("hold_42", fault)
-        for fault in ("wrong_id", "far_from_home", "home_drift", "moved_before_arm")
+        for fault in (
+            "wrong_id", "far_from_home", "recover_home", "frozen_home",
+            "home_drift", "moved_before_arm",
+        )
     ],
 )
 def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
@@ -1056,7 +1062,8 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         config["motors"]["left_elbow_pitch"].update(id=32, zero_unit=475)
         config["motors"]["right_elbow_pitch"].update(id=42, zero_unit=503)
     if hold_42:
-        offsets["right_elbow_pitch"] = (503, -6 if fault == "far_from_home" else -4)
+        misaligned = fault in ("far_from_home", "recover_home", "frozen_home")
+        offsets["right_elbow_pitch"] = (503, 10 if misaligned else -4)
         if fault == "wrong_id":
             config["motors"]["right_elbow_pitch"]["id"] = 43
     path = tmp_path / "motors.yml"
@@ -1087,9 +1094,17 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
 
         def snapshot(self):
             n = len(self.pos)
+            timestamps = np.full(n, clock.now)
+            if not self.armed and fault in ("recover_home", "frozen_home"):
+                for i, motor in enumerate(self.motors):
+                    if motor.servo_id == 42:
+                        if fault == "frozen_home":
+                            timestamps[i] = 100.0
+                        else:
+                            self.pos[i] = [513, 512, 510, 505][round((clock.now - 100) * 10)]
             return dict(
                 position_units=self.pos.copy(),
-                position_time_s=np.full(n, clock.now),
+                position_time_s=timestamps,
                 velocity_units_s=np.zeros(n),
                 health_time_s=np.full((n, 3), clock.now),
                 health=np.tile([29, 12, int(self.armed)], (n, 1)),
@@ -1169,7 +1184,7 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         clock=time.monotonic,
         sleep=lambda dt: setattr(clock, "now", clock.now + dt),
     )
-    assert result["passed"] == (fault is None), result["errors"]
+    assert result["passed"] == (fault in (None, "recover_home")), result["errors"]
     assert result["shutdown_complete"] == (fault != "unload")
     assert all(w.closed and not w.armed for w in workers.values())
     assert not build.timing_qualified and not backend.armed
@@ -1179,12 +1194,23 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         "cancel",
         "wrong_id",
         "far_from_home",
+        "frozen_home",
         "moved_before_arm",
     ):
         assert all(not w.arm_done.is_set() for w in workers.values())
     if fault == "home_drift":
         assert result["held_home"]["max_error_units"] == 6
         assert "Servo 42" in result["errors"][0]
+        assert result["release_verified"]
+    if fault == "far_from_home":
+        assert result["held_home"]["preflight_units"] == [[513] * 4]
+        assert clock.now == pytest.approx(100.3)
+        assert not result["ticks"] and "Measured 513" in result["errors"][0]
+    if fault == "frozen_home":
+        assert result["held_home"]["preflight_units"] == [[513]]
+        assert "no fresh encoder" in result["errors"][0]
+    if fault == "recover_home":
+        assert result["held_home"]["preflight_units"] == [[513, 512, 510, 505], [505]]
         assert result["release_verified"]
     if fault is None and elbows:
         assert result["release_verified"] and actor.index == 0
@@ -1362,8 +1388,11 @@ def test_read_only_qualification_requires_real_feedback_and_complete_log(
     summary = check(rows)
     assert summary["passed"] and summary["imu_hz"] == pytest.approx(200)
     assert len(summary["max_position_age_s"]) == 19
+    assert "io_retries" not in summary  # Older logs did not record bus retries.
     bus = rows[3]["hardware"]["buses"]["left_leg"]
     bus.update(
+        read_retries=3,
+        write_retries=0,
         position_misses=[0] * 5 + [3],
         position_recoveries=[0] * 5 + [1],
         max_position_read_s=0.009,
@@ -1373,6 +1402,7 @@ def test_read_only_qualification_requires_real_feedback_and_complete_log(
     assert partial["shutdown_complete"] and "stale ankle" in partial["errors"]
     assert partial["position_misses"]["left_ankle_roll"] == 3
     assert partial["position_recoveries"]["left_ankle_roll"] == 1
+    assert partial["io_retries"]["left_leg"] == {"read": 3, "write": 0}
     assert partial["max_position_read_s"]["left_leg"] == 0.009
     assert partial["max_position_age_s"]["left_ankle_roll"] == 0.01
     assert not check(rows[:-1])["passed"]

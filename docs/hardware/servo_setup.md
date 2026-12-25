@@ -121,8 +121,8 @@ unchanged. These keys operate on raw units independently of the shared direction
 
 After a move, options 2 and 4 wait for the commanded duration plus 250 ms.
 Verification requires **three consecutive readings within ±5 units** (±1.2°).
-The initial window allows five readings, with 100 ms between checks. A missing
-position or a miss resets the consecutive count. For example, at target 491,
+The initial window allows five readings, with 100 ms between checks. A valid
+position outside tolerance resets the consecutive count. For example, at target 491,
 `497 → 494 → 494 → 494` passes on the fourth reading.
 
 If the first window ends without three good readings, verification retries
@@ -134,13 +134,20 @@ move immediately. On exhaustion the tool reports the position history, torque,
 voltage, temperature and stored command when available, then unloads without
 saving. Pressing `s` still requires an immediate in-tolerance readback.
 
-If a torque-state reply is missing, setup and IMU zeroing retry **only the
-torque read** up to three times. Four missing replies in a row stop the
-operation. A valid reply ends the retries immediately. A confirmed torque-off
-state during a hold still fails the check. These retries never repeat a move
-or a torque command and do not consume position verification retries.
-This follows the bounded read retries in ToddlerBot's
-`toddlerbot/actuation/src/dynamixel_control/dynamixel_client.cpp` (`bulk_read`).
+Setup, IMU zeroing, runtime and SysID share [ServoIO](../../wr2/actuation/servo_io.py).
+Each read or write gets one attempt and **up to three retries**. Four missing
+replies on a required reading stop alignment. Zero and torque-off are valid
+replies. Confirmed torque loss during a hold stops the operation immediately.
+Communication retries are separate from the settling windows. Scanning all
+addresses twice can take about 17 seconds per board.
+
+ToddlerBot's `toddlerbot/actuation/src/dynamixel_control/dynamixel_client.cpp`
+supports bounded retries for bulk reads and torque changes. WR2 checks each
+HTD servo individually. A short write can be resent. After an uncertain
+move write, the driver reads the stored target and duration before resending.
+It verifies torque changes by reading torque state and ID changes by probing
+both addresses. An unknown result stops the operation. A complete timed move
+write has no acknowledgement, so measured position still determines settling.
 
 The 100 ms interval follows WildRobot's `runtime/scripts/calibrate.py` read
 retry cadence. The settling requirement comes from the observed WR2 right

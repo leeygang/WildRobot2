@@ -266,18 +266,21 @@ The report checks the 19 encoder ages, health ages, IMU sample rate and
 freshness, inference and loop timing, zero servo target submissions and
 clean shutdown. With the current settings a tick interval over 25 ms fails.
 
-If an encoder reply is missing, the bus worker checks for stop requests,
-watchdog expiry and pending commands, then retries that servo's position
-read **once** before continuing to the next ID. Only a valid response updates
-the position timestamp. The leg and upper-body freshness limits remain
-100 ms and 250 ms. A stale reading stops the run and names the joint and ID.
+Runtime and alignment share [ServoIO](../../wr2/actuation/servo_io.py).
+Each read or write gets one attempt and **up to three retries**. Stop requests,
+pending commands and the watchdog take priority. A moving target also has
+a retry deadline of one control period (20 ms) from submission. Torque release
+has its own retry budget during shutdown. Only a valid response updates the
+position timestamp. The leg and upper-body freshness limits remain 100 ms
+and 250 ms. A stale reading stops the run and names the joint and ID.
 
 On a failed run, the summary retains metrics from completed ticks. The fault
 message gives the age at the rejected tick, which can be higher than the last
 logged age. `position_misses` counts requests with no valid position reply,
-including failed retries. `position_recoveries` counts successful retries.
-Both counters include startup. `max_position_read_s` reports the longest
-individual read per bus. `shutdown_complete` records cleanup separately.
+including failed retries. `position_recoveries` counts reads that succeeded
+after one or more misses. Both counters include startup. `max_position_read_s`
+includes retries within a single position read. `io_retries` reports extra
+reads and writes per worker bus. `shutdown_complete` records cleanup separately.
 
 WildRobot's `servo_io_worker.py` gives encoder reads priority when the oldest
 position reaches 70% of the configured age limit. WR2 follows that rule at
@@ -378,8 +381,12 @@ the first hold until release. The other 18 servos perform the standard
 This follows the [walking policy](../../wr2/policies/walk.py), which holds
 inactive joints at the recorded home pose. ID 42 must be mapped to
 `right_elbow_pitch` and start within five units of its calibrated zero
-(503 on this robot, allowed readings 498–508). The same tolerance applies
-throughout the test. The worker retains real encoder, voltage, temperature
+(503 on this robot, allowed readings 498–508). Before enabling torque, an
+offset triggers up to three fresh readings 100 ms apart. Both checks around
+the ARM prompt record their samples in `held_home.preflight_units`. If 42
+stays outside tolerance, power off and reposition the supported forearm.
+Once powered motion begins, a hold error above five units stops the test
+immediately. The worker retains real encoder, voltage, temperature
 and torque feedback for the elbow, and verifies its release. Cut power on
 unexpected motion, binding or heating.
 

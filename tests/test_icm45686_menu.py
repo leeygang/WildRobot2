@@ -746,6 +746,7 @@ def test_zero_pose_cleanup_on_fault(rig, failure):
         if enabled and failure == "partial_load":
             raise RuntimeError("load failed")
         if not enabled and failure == "unload":
+            last.read_loaded = lambda _: None  # Cannot confirm the attempted release.
             raise OSError("bus disconnected")
 
     last.set_loaded = load

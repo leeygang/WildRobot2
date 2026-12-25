@@ -34,13 +34,14 @@ def check_port(port):
 
 
 def check_board(port, expected, assignments):
+    from wr2.actuation.servo_io import ServoIO
     from wr2.tools import servo_setup
 
     result = dict(port=port, expected=expected, detected=[], readings=[], errors=[])
     errors = result["errors"]
     try:
         check_port(port)
-        with closing(servo_setup.open_bus(port)) as bus:
+        with closing(ServoIO.wrap(servo_setup.open_bus(port))) as bus:
             detected = servo_setup.scan_servo_ids(bus, verbose=False)
             result["detected"] = list(detected)
             for sid in sorted(set(detected) - expected.keys()):
@@ -51,8 +52,6 @@ def check_board(port, expected, assignments):
                     errors.append(f"Missing ID {sid} ({joint})")
                     continue
                 position = bus.read_position(sid)
-                if position is None:
-                    position = bus.read_position(sid)
                 voltage = bus.read_voltage_v(sid)
                 temperature = bus.read_temperature_c(sid)
                 torque = servo_setup.read_torque_state(bus, sid)
