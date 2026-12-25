@@ -12,7 +12,7 @@ import time
 
 import numpy as np
 
-from wr2.actuation.servo_io import RETRIES, ServoIO
+from wr2.actuation.servo_io import ServoIO
 from wr2.policies.bundle import OnnxPolicy, PolicyBundle
 from wr2.policies.run_policy import json_value
 from wr2.policies.walk import WalkPolicy
@@ -27,10 +27,6 @@ HOLD = 50
 STEPS = 3 * HOLD + 2 * TRAVEL
 TOLERANCE = servo_setup.POSITION_TOLERANCE
 RIGHT_ELBOW = "right_elbow_pitch"
-
-
-class HomeOffset(RuntimeError):
-    """Valid passive encoder feedback outside the initial home tolerance."""
 
 
 def check_buses(build):
@@ -60,10 +56,10 @@ def check_buses(build):
     return limits
 
 
-def plan(backend, observation, limits, *, home_joint=None):
-    """Reserve a safe excursion or the fixed home target for each powered joint."""
+def plan(backend, observation, limits, *, held=None):
+    """Arm at the nearest legal pose. Validate the subsequent path separately."""
     c = backend.contract
-    start = startup_target(c, observation.joint_position_rad, home_joint=home_joint)
+    start = startup_target(c, observation.joint_position_rad)
     hold = backend._target_units(start)
     direction = np.zeros(len(start))
     for role, motors in backend.build.boards.items():
@@ -78,16 +74,17 @@ def plan(backend, observation, limits, *, home_joint=None):
             low, high = limits[motor.name]
             lo, hi = max(lo, low), min(hi, high)
             sign = 1 if hi - origin >= origin - lo else -1
-            if motor.name == home_joint:
+            if held and motor.name == held["joint"]:
                 sign = 0
-                if origin != round(motor.zero_unit) or not lo <= origin <= hi:
+                held["preflight_units"].append([float(raw)])
+                home = motor.units(c.observation_home_rad[i], c.command_resolution_rad)
+                if (
+                    i in c.active_indices
+                    or home != held["target_units"]
+                    or not lo <= home <= hi
+                ):
                     raise RuntimeError(
-                        "Servo 42 calibrated zero must match a reachable policy home"
-                    )
-                if low <= raw <= high and abs(raw - origin) > TOLERANCE:
-                    raise HomeOffset(
-                        f"Power off and reposition servo 42 within {TOLERANCE} units of home {origin}. "
-                        f"Measured {raw:g}."
+                        "Servo 42 must be inactive with a reachable calibrated policy home"
                     )
             if (
                 not low <= raw <= high
@@ -103,36 +100,7 @@ def plan(backend, observation, limits, *, home_joint=None):
     return start, direction
 
 
-def plan_home_hold(backend, initial, limits, held_index, held, sleep):
-    """Recheck passive alignment using new samples, without issuing a command."""
-    readings = []
-    held.setdefault("preflight_units", []).append(readings)
-    last = None
-    for attempt in range(RETRIES + 1):
-        state = backend.last_diagnostics["buses"]["upper_body"]
-        stamp = state["position_time_s"][held_index]
-        if last is not None and stamp <= last:
-            raise RuntimeError(
-                "Servo 42 alignment recheck received no fresh encoder sample"
-            )
-        last = stamp
-        readings.append(float(state["position_units"][held_index]))
-        try:
-            start, direction = plan(backend, initial, limits, home_joint=RIGHT_ELBOW)
-            return initial, start, direction
-        except HomeOffset:
-            if attempt == RETRIES:
-                raise
-            print(
-                f"Servo 42 at {readings[-1]:g}, home {held['target_units']}. "
-                f"Read-only alignment retry {attempt + 1}/{RETRIES}.",
-                flush=True,
-            )
-            sleep(servo_setup.SETTLE_INTERVAL_S)
-            initial = checked_feedback(backend)
-
-
-def settled_positions(backend, ticks):
+def settled_positions(backend, ticks, *, held=None):
     """Check three distinct encoder samples per joint during the end of a hold."""
     result = {}
     for role, motors in backend.build.boards.items():
@@ -144,13 +112,16 @@ def settled_positions(backend, ticks):
                 if len(samples) == servo_setup.STABLE_READINGS:
                     break
             target = ticks[-1]["target_units"][role][j]
-            if len(samples) < servo_setup.STABLE_READINGS or any(
-                abs(v - target) > TOLERANCE for v in samples.values()
+            readings = [float(v) for v in reversed(samples.values())]
+            if held and motor.name == held["joint"]:
+                held["settling_units"] = readings
+            if len(readings) < servo_setup.STABLE_READINGS or any(
+                abs(v - target) > TOLERANCE for v in readings
             ):
                 raise RuntimeError(
-                    f"{motor.name} failed to settle at {target}. Readings {list(samples.values())}"
+                    f"{motor.name} failed to settle at {target}. Readings {readings}"
                 )
-            result[motor.name] = float(median(samples.values()))
+            result[motor.name] = median(readings)
     return result
 
 
@@ -198,7 +169,7 @@ def exercise(
     period = c.control_period_s
     deadline = period + timing["max_cycle_overrun_s"]
     ticks = report["ticks"]
-    home_joint = RIGHT_ELBOW if hold_42 else None
+    held = None
     motion = "All 19 servos will hold, move 2.4 degrees toward the interior of their ranges,\n"
     if hold_42:
         upper = backend.build.boards["upper_body"]
@@ -214,27 +185,27 @@ def exercise(
             raise ValueError(
                 "--hold-42 requires right_elbow_pitch mapped to upper-body ID 42"
             )
-        home_units = round(upper[held_index].zero_unit)
-        report["held_home"] = dict(joint=RIGHT_ELBOW, id=42, target_units=home_units)
-        report["scope"] = (
-            "18 moving servos and ID 42 holding home. Right elbow travel remains unqualified."
+        elbow = upper[held_index]
+        elbow_i = c.actuator_names.index(RIGHT_ELBOW)
+        home_units = round(elbow.zero_unit)
+        held = dict(
+            joint=RIGHT_ELBOW, id=42, target_units=home_units, preflight_units=[]
         )
-        motion = (
-            f"All 19 servos will enable torque. ID 42 will hold home at {home_units} units.\n"
-            "The other 18 servos will move 2.4 degrees,\n"
+        report["held_home"] = held
+        report["scope"] = (
+            "ID 42 aligns to home, then holds during 18 servo strokes. Right elbow travel remains unqualified."
         )
     backend.start()
     initial = backend.wait_ready()
+    preview, _ = plan(backend, initial, limits, held=held)
     if hold_42:
-        initial, preview, _ = plan_home_hold(
-            backend, initial, limits, held_index, report["held_home"], sleep
+        origin = elbow.units(preview[elbow_i], c.command_resolution_rad)
+        degrees = np.degrees(abs(origin - home_units) * c.command_resolution_rad)
+        motion = (
+            f"All 19 servos will enable torque. ID 42 will align from {origin} to home {home_units}\n"
+            f"(about {degrees:.1f} degrees at 12 degrees/s), then hold. Clear its entire path.\n"
+            "After the elbow settles, the other 18 servos will move 2.4 degrees,\n"
         )
-        # The commanded home is constant, so compare raw feedback across ARM.
-        elbow_before = backend.last_diagnostics["buses"]["upper_body"][
-            "position_units"
-        ][held_index]
-    else:
-        preview, _ = plan(backend, initial, limits)
     # Initialize ONNX and its observation history before enabling torque.
     policy.step(initial, (0, 0, 0))
     policy.reset()
@@ -243,56 +214,72 @@ def exercise(
         "Clear all limbs, stop other controllers and keep the power cutoff in reach.\n"
         f"{motion}"
         "return to the legal hold and release torque. Keep clear through release.\n"
-        "Initial alignment can add up to 1.2 degrees. Type ARM to start or Enter to cancel: "
+        "The initial hold can correct up to 1.2 degrees to reach legal limits.\n"
+        "Type ARM to start or Enter to cancel: "
     )
     if answer.strip() != "ARM":
         raise RuntimeError("Cancelled before torque enable")
-    initial = backend.read()
+    initial = checked_feedback(backend)
+    start, direction = plan(backend, initial, limits, held=held)
     if hold_42:
-        initial, start, direction = plan_home_hold(
-            backend, initial, limits, held_index, report["held_home"], sleep
-        )
-        elbow_now = backend.last_diagnostics["buses"]["upper_body"]["position_units"][
-            held_index
-        ]
-        if abs(elbow_now - elbow_before) > TOLERANCE:
+        (before,), (after,) = held["preflight_units"]
+        if abs(after - before) > TOLERANCE:
             raise RuntimeError("Servo 42 moved during confirmation. No torque enabled.")
-    else:
-        start, direction = plan(backend, initial, limits)
     if np.max(np.abs(start - preview)) > TOLERANCE * c.command_resolution_rad + 1e-7:
         raise RuntimeError(
             "Pose changed while waiting for confirmation. No torque enabled."
         )
+    alignment = ()
+    if hold_42:
+        # Match the supported stroke speed. Only ID 42 changes during this ramp.
+        origin = elbow.units(start[elbow_i], c.command_resolution_rad)
+        step = 1 if home_units > origin else -1
+        alignment = range(origin + step, home_units + step, step)
+        held.update(alignment_start_units=origin, alignment_ticks=len(alignment))
+        lo, hi = sorted((origin, home_units))
+        start[elbow_i] = elbow.radians(home_units, c.command_resolution_rad)
     for worker in backend.workers.values():
         worker.delivery_trace = []
     report["start_units"] = backend._target_units(start)
     report["out_units"] = backend._target_units(start + TRAVEL * direction)
-    backend._hold_start_pose(initial, home_joint=home_joint)
+    backend._hold_start_pose(initial)
     report["all_torque_enabled"] = True
     holds = []
     previous = None
-    for index in range(STEPS):
+    # Negative indices cover the ramp. Tick zero begins the standard one-second hold.
+    for index in range(-len(alignment), STEPS):
         begin = clock()
         if previous is not None and begin - previous > deadline:
             raise RuntimeError("Delivery tick deadline exceeded")
         previous = begin
         obs = checked_feedback(backend)
+        reference = start
         if hold_42:
             state = backend.last_diagnostics["buses"]["upper_body"]
             raw = float(state["position_units"][held_index])
             temp = float(state["health"][held_index, 0])
-            held = report["held_home"]
             held.setdefault("start_temperature_c", temp)
             held["max_temperature_c"] = max(temp, held.get("max_temperature_c", temp))
-            held["max_error_units"] = max(
-                held.get("max_error_units", 0), abs(raw - home_units)
-            )
-            if held["max_error_units"] > TOLERANCE:
-                raise RuntimeError(
-                    f"Servo 42 moved outside the home hold. Target {home_units}, measured {raw:g}"
+            if index < 0:
+                reference = start.copy()
+                reference[elbow_i] = elbow.radians(
+                    alignment[index], c.command_resolution_rad
                 )
+            if index < HOLD:
+                if not lo - TOLERANCE <= raw <= hi + TOLERANCE:
+                    raise RuntimeError(
+                        f"Servo 42 outside alignment path. Measured {raw:g}"
+                    )
+            else:
+                held["max_error_units"] = max(
+                    held.get("max_error_units", 0), abs(raw - home_units)
+                )
+                if held["max_error_units"] > TOLERANCE:
+                    raise RuntimeError(
+                        f"Servo 42 moved outside the home hold. Target {home_units}, measured {raw:g}"
+                    )
         if (
-            np.max(np.abs(obs.joint_position_rad - start))
+            np.max(np.abs(obs.joint_position_rad - reference))
             > (TRAVEL + TOLERANCE) * c.command_resolution_rad + 1e-7
         ):
             raise RuntimeError("Measured movement exceeds the supported test envelope")
@@ -300,12 +287,14 @@ def exercise(
         offset = max(0, min(TRAVEL, index - HOLD + 1, STEPS - HOLD - index - 1))
         if clock() - begin > deadline:
             raise RuntimeError("Delivery deadline exceeded before submission")
-        backend.write_joint_targets(start + direction * offset)
+        backend.write_joint_targets(reference + direction * offset)
         backend.last_diagnostics["tick_s"] = begin
         backend.last_diagnostics["observation_s"] = obs.time_s
         ticks.append(backend.last_diagnostics)
         if index + 1 in (HOLD, 2 * HOLD + TRAVEL, STEPS):
-            holds.append(settled_positions(backend, ticks))
+            holds.append(
+                settled_positions(backend, ticks, held=held if not holds else None)
+            )
         finish_tick(begin, period, deadline, clock, sleep)
     report["settled_units"] = holds
 
@@ -324,9 +313,24 @@ def assess(backend, report):
         report["imu_hz"] = float((samples[-1] - samples[0]) / (times[-1] - times[0]))
         if not 160 <= report["imu_hz"] <= 240:
             raise RuntimeError("IMU rate outside 160–240 Hz during delivery")
+    alignment_ticks = report.get("held_home", {}).get("alignment_ticks", 0)
     for role, worker in backend.workers.items():
-        batches = worker.delivery_trace
+        alignment = worker.delivery_trace[:alignment_ticks]
+        batches = worker.delivery_trace[alignment_ticks:]
         held = report.get("held_home") if role == "upper_body" else None
+        if held:
+            j = next(i for i, m in enumerate(worker.motors) if m.servo_id == 42)
+            delta = held["alignment_start_units"] - held["target_units"]
+        for tick, batch in enumerate(alignment):
+            expected = report["start_units"][role].copy()
+            if held:
+                expected[j] += np.sign(delta) * (alignment_ticks - tick - 1)
+            if (
+                batch["writes"] != int(held is not None)
+                or not np.array_equal(batch["units"], expected)
+                or batch["finish_s"] - batch["submit_s"] > backend.control_period_s
+            ):
+                raise RuntimeError(f"Unexpected or late alignment command on {role}")
         moving_count = len(worker.motors) - int(held is not None)
         moving = [b for b in batches if b["writes"]]
         if (
@@ -414,6 +418,12 @@ def run_check(backend, policy, limits, *, elbows=False, hold_42=False, **kwargs)
     report["delivery_trace"] = {
         role: w.delivery_trace for role, w in backend.workers.items()
     }
+    held = report.get("held_home")
+    if held and "alignment_ticks" in held:
+        trace = report["delivery_trace"]["upper_body"] or ()
+        held["alignment_writes"] = sum(
+            b["writes"] for b in trace[: held["alignment_ticks"]]
+        )
     report["io_retries"] = {
         role: dict(read=w.bus.read_retries, write=w.bus.write_retries)
         for role, w in backend.workers.items()

@@ -1037,8 +1037,9 @@ def test_startup_refuses_jump_beyond_existing_slew_limit(contract):
     + [
         ("hold_42", fault)
         for fault in (
-            "wrong_id", "far_from_home", "recover_home", "frozen_home",
-            "home_drift", "moved_before_arm",
+            "wrong_id", "offset_below", "at_home", "delayed_home",
+            "frozen_home", "stuck_home", "home_drift", "moved_before_arm",
+            "home_unreachable", "alignment_late", "alignment_drift",
         )
     ],
 )
@@ -1062,8 +1063,8 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         config["motors"]["left_elbow_pitch"].update(id=32, zero_unit=475)
         config["motors"]["right_elbow_pitch"].update(id=42, zero_unit=503)
     if hold_42:
-        misaligned = fault in ("far_from_home", "recover_home", "frozen_home")
-        offsets["right_elbow_pitch"] = (503, 10 if misaligned else -4)
+        displacement = {"offset_below": -32, "at_home": 0}.get(fault, 10)
+        offsets["right_elbow_pitch"] = (503, displacement)
         if fault == "wrong_id":
             config["motors"]["right_elbow_pitch"]["id"] = 43
     path = tmp_path / "motors.yml"
@@ -1095,13 +1096,10 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         def snapshot(self):
             n = len(self.pos)
             timestamps = np.full(n, clock.now)
-            if not self.armed and fault in ("recover_home", "frozen_home"):
+            if fault == "frozen_home":
                 for i, motor in enumerate(self.motors):
                     if motor.servo_id == 42:
-                        if fault == "frozen_home":
-                            timestamps[i] = 100.0
-                        else:
-                            self.pos[i] = [513, 512, 510, 505][round((clock.now - 100) * 10)]
+                        timestamps[i] = 100.0
             return dict(
                 position_units=self.pos.copy(),
                 position_time_s=timestamps,
@@ -1111,32 +1109,44 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
             )
 
         def arm(self, hold):
-            for motor, value in zip(self.motors, hold):
-                if motor.name in offsets:
+            for i, (motor, value) in enumerate(zip(self.motors, hold)):
+                if hold_42 and motor.servo_id == 42:
+                    assert value == self.pos[i]  # Stage the actual position before torque.
+                elif motor.name in offsets:
                     assert value == offsets[motor.name][0]
             self.pos = np.asarray(hold)
+            self.last_target = self.pos.copy()
             self.arm_done.set()
             self.armed = True
 
         def submit(self, units):
-            writes = int(np.count_nonzero(self.pos != units))
+            writes = int(np.count_nonzero(self.last_target != units))
+            self.last_target = np.asarray(units)
+            late = fault == "late" or (fault == "alignment_late" and not self.delivery_trace)
             self.delivery_trace.append(
                 dict(
                     units=units,
                     writes=writes,
                     submit_s=clock.now,
                     start_s=clock.now + 0.001,
-                    finish_s=clock.now + (0.030 if fault == "late" else 0.005),
+                    finish_s=clock.now + (0.030 if late else 0.005),
                 )
             )
             if fault == "interrupt":
                 raise KeyboardInterrupt()
             if fault != "stuck":
                 self.pos = np.asarray(units)
-            if fault == "home_drift" and len(self.delivery_trace) == 55:
-                for i, motor in enumerate(self.motors):
-                    if motor.servo_id == 42:
-                        self.pos[i] += 6
+            for i, motor in enumerate(self.motors):
+                if motor.servo_id != 42:
+                    continue
+                if fault == "home_drift" and len(self.delivery_trace) == 65:
+                    self.pos[i] += 6
+                if fault == "stuck_home":
+                    self.pos[i] = 513
+                if fault == "delayed_home" and len(self.delivery_trace) <= 20:
+                    self.pos[i] = 513
+                if fault == "alignment_drift":
+                    self.pos[i] = 520
 
         def stop(self):
             self.armed = False
@@ -1160,6 +1170,8 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
     )
     backend = RealWorld(contract, build, workers=workers, imu=imu)
     limits = {name: (0, 1000) for name in config["motors"]}
+    if fault == "home_unreachable":
+        limits["right_elbow_pitch"] = (510, 1000)
     if fault == "bad_limit":
         if elbows:
             limits["right_elbow_pitch"] = (0, 532)
@@ -1167,7 +1179,9 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
             limits["left_knee_pitch"] = (500, 1000)
     actor = Actor()
 
-    def confirm(_):
+    def confirm(prompt):
+        if hold_42:
+            assert f"{503 + displacement} to home 503" in prompt
         if fault == "moved_before_arm":
             upper = workers["upper_body"]
             index = next(i for i, m in enumerate(upper.motors) if m.servo_id == 42)
@@ -1184,7 +1198,8 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         clock=time.monotonic,
         sleep=lambda dt: setattr(clock, "now", clock.now + dt),
     )
-    assert result["passed"] == (fault in (None, "recover_home")), result["errors"]
+    success = fault in (None, "offset_below", "at_home", "delayed_home")
+    assert result["passed"] == success, result["errors"]
     assert result["shutdown_complete"] == (fault != "unload")
     assert all(w.closed and not w.armed for w in workers.values())
     assert not build.timing_qualified and not backend.armed
@@ -1193,8 +1208,7 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         "tilt",
         "cancel",
         "wrong_id",
-        "far_from_home",
-        "frozen_home",
+        "home_unreachable",
         "moved_before_arm",
     ):
         assert all(not w.arm_done.is_set() for w in workers.values())
@@ -1202,16 +1216,21 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         assert result["held_home"]["max_error_units"] == 6
         assert "Servo 42" in result["errors"][0]
         assert result["release_verified"]
-    if fault == "far_from_home":
-        assert result["held_home"]["preflight_units"] == [[513] * 4]
-        assert clock.now == pytest.approx(100.3)
-        assert not result["ticks"] and "Measured 513" in result["errors"][0]
-    if fault == "frozen_home":
-        assert result["held_home"]["preflight_units"] == [[513]]
-        assert "no fresh encoder" in result["errors"][0]
-    if fault == "recover_home":
-        assert result["held_home"]["preflight_units"] == [[513, 512, 510, 505], [505]]
+    if fault in ("stuck_home", "frozen_home", "alignment_late", "alignment_drift"):
         assert result["release_verified"]
+        assert all(not b["writes"] for b in result["delivery_trace"]["left_leg"])
+        assert all(not b["writes"] for b in result["delivery_trace"]["right_leg"])
+    if fault == "stuck_home":
+        assert "right_elbow_pitch failed to settle at 503" in result["errors"][0]
+        assert result["held_home"]["settling_units"] == [513] * 3
+        assert result["held_home"]["alignment_writes"] == 10
+        assert len(result["ticks"]) == 10 + delivery.HOLD
+    if fault == "frozen_home":
+        assert "Stale encoder feedback" in result["errors"][0]
+    if fault == "alignment_late":
+        assert "Delivery exceeded" in result["errors"][0]
+    if fault == "alignment_drift":
+        assert "alignment" in result["errors"][0]
     if fault is None and elbows:
         assert result["release_verified"] and actor.index == 0
         assert len(result["strokes"]) == 60
@@ -1233,21 +1252,31 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
                 assert metric["repeatability_std_units"] == 0
                 assert metric["median_response_ms"] == pytest.approx(35)
         assert not yaml.safe_load(path.read_text())["timing"]["qualified"]
-    elif fault is None:
-        assert actor.index == delivery.STEPS + 1
+    elif success:
+        n = abs(displacement) if hold_42 else 0
+        assert actor.index == delivery.STEPS + n + 1
+        if hold_42:
+            held = result["held_home"]
+            assert held["preflight_units"] == [[503 + displacement]] * 2
+            assert held["alignment_ticks"] == n
+            assert held["alignment_writes"] == n
+            assert held["settling_units"] == [503] * 3
         assert result["release_verified"]
         for role, worker in workers.items():
             assert result["metrics"][role]["moving_batches"] == 20
             trajectory = np.array([b["units"] for b in worker.delivery_trace])
             for i, motor in enumerate(worker.motors):
                 if hold_42 and motor.servo_id == 42:
-                    assert (trajectory[:, i] == 503).all()
+                    expected = 503 + np.sign(displacement) * np.arange(n - 1, -1, -1)
+                    np.testing.assert_array_equal(trajectory[:n, i], expected)
+                    assert (trajectory[n:, i] == 503).all()
                     assert result["held_home"]["max_error_units"] == 0
                     assert result["metrics"][role]["individual_writes"] == 120
                 else:
                     assert np.ptp(trajectory[:, i]) == 10
+                    assert np.ptp(trajectory[:n + delivery.HOLD, i]) == 0
             assert np.abs(np.diff(trajectory, axis=0)).max() == 1
-            np.testing.assert_array_equal(trajectory[0], trajectory[-1])
+            np.testing.assert_array_equal(trajectory[n], trajectory[-1])
         assert not yaml.safe_load(path.read_text())["timing"]["qualified"]
 
 

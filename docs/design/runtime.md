@@ -371,30 +371,33 @@ its alignment to home, and keep it clear through torque release.
 uv run --extra dev python -m wr2.tools.qualify_runtime --host wrdev.local --delivery --hold-42
 ```
 
-The launcher repeats the read-only check. Confirm that the powered prompt
-says **ID 42 will hold home**, then type **ARM** when clear. Press Enter
-to cancel. **All 19 servos enable torque.** The right elbow can move up to
-five units (1.2°) to reach its calibrated home. Its target stays fixed from
-the first hold until release. The other 18 servos perform the standard
-2.4° out-and-back stroke. Omitting `--hold-42` exercises all 19 joints.
+The launcher repeats the read-only check. The prompt shows the right elbow's
+starting position, calibrated home and expected travel. **Check clearance
+along that entire path** before typing **ARM**. Press Enter to cancel.
+The forearm can start away from home. A pose change of more than five units
+while waiting for confirmation cancels the test.
 
-This follows the [walking policy](../../wr2/policies/walk.py), which holds
-inactive joints at the recorded home pose. ID 42 must be mapped to
-`right_elbow_pitch` and start within five units of its calibrated zero
-(503 on this robot, allowed readings 498–508). Before enabling torque, an
-offset triggers up to three fresh readings 100 ms apart. Both checks around
-the ARM prompt record their samples in `held_home.preflight_units`. If 42
-stays outside tolerance, power off and reposition the supported forearm.
-Once powered motion begins, a hold error above five units stops the test
-immediately. The worker retains real encoder, voltage, temperature
-and torque feedback for the elbow, and verifies its release. Cut power on
-unexpected motion, binding or heating.
+1. All 19 servos enable torque at the nearest legal hold. ID 42 must map to
+   the inactive `right_elbow_pitch` joint. Its calibrated zero must match
+   the [walking policy](../../wr2/policies/walk.py) home within the model
+   and servo limits.
+2. Only ID 42 moves toward home, one encoder unit every 20 ms (12°/s).
+   For example, moving from 513 to 503 takes ten ticks (0.2 s). This follows
+   ToddlerBot's preparation trajectory from initial to reference positions
+   in `toddlerbot/policies/mjx_policy.py`, using WR2's supported test speed.
+3. WR2 holds for one second. The final three distinct elbow readings must
+   all be within five units of home (498–508 for a target of 503). A failure
+   stops the test before the other 18 servos begin their 2.4° stroke.
+   During the stroke, any elbow hold error above five units stops the test.
+   Cut power on unexpected motion, binding or heating.
 
-Check `delivery.json` for `held_home`, including the home target, maximum
-encoder error and reported temperature. Each bus should record 120 movement
-writes. This run can verify the right elbow's short hold only. Its earlier
-travel failure remains open. Review the results before any further powered
-trial and leave `timing.qualified` false.
+In `delivery.json`, check `held_home.preflight_units` for the two passive
+readings, `alignment_ticks` and `alignment_writes` for the planned and
+delivered ramp, and `settling_units` for the three readings. The 120 movement
+writes per bus for the stroke exclude alignment. A pass covers only this
+alignment and hold for ID 42. Its earlier travel failure remains open.
+Review the results before further powered trials and leave `timing.qualified`
+false. Omitting `--hold-42` exercises all 19 joints.
 
 ### Dedicated elbow comparison
 

@@ -337,7 +337,7 @@ def main():
     parser.add_argument(
         "--hold-42",
         action="store_true",
-        help="With --delivery, hold right elbow ID 42 at home and exercise the other 18 servos",
+        help="With --delivery, slowly align right elbow ID 42 to home, then hold it while the other 18 servos move",
     )
     parser.add_argument(
         "--dry-run",
