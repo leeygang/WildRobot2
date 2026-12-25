@@ -1463,6 +1463,8 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         ("hold_42", True, True),
         ("elbows", False, False),
         ("elbows", True, True),
+        ("stand", False, False),
+        ("stand", True, True),
     ],
 )
 def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
@@ -1481,7 +1483,11 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
             return "1"
 
         def copy(self, local, remote, download=False):
-            if download and local.name in ("delivery.json", "elbows.json"):
+            if download and local.name in (
+                "delivery.json",
+                "elbows.json",
+                "stand.json",
+            ):
                 local.write_text(json.dumps({"passed": True, "release_verified": True}))
 
     def ssh(args):
@@ -1520,18 +1526,26 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
     )
     monkeypatch.setattr(runtime.sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(runtime.subprocess, "run", ssh)
+    reviewed = []
+    monkeypatch.setattr(
+        "wr2.tools.qualify_stand.assess", lambda *args: reviewed.append(args)
+    )
     mode = {request_motion: True} if request_motion else {}
     if request_motion == "hold_42":
         mode["delivery"] = True
     trace = request_motion is None
-    assert runtime.run("fixture", tmp_path, diagnose_timing=trace, **mode) == int(not passed)
+    assert runtime.run("fixture", tmp_path, diagnose_timing=trace, **mode) == int(
+        not passed
+    )
     assert "--read-only" in calls[0][-1]
     assert ("--diagnose-timing" in calls[0][-1]) == trace
     assert len(calls) == 1 + int(launch)
+    assert len(reviewed) == int(launch and request_motion == "stand")
     if launch:
         assert "-t" in calls[1] and "wr2.tools.qualify_delivery" in calls[1][-1]
         assert ("--elbows" in calls[1][-1]) == (request_motion == "elbows")
         assert ("--hold-42" in calls[1][-1]) == (request_motion == "hold_42")
+        assert ("--stand" in calls[1][-1]) == (request_motion == "stand")
 
 
 def test_hold_42_is_only_a_delivery_modifier():
@@ -1541,6 +1555,8 @@ def test_hold_42_is_only_a_delivery_modifier():
         run("fixture", None, hold_42=True)
     with pytest.raises(ValueError, match="either"):
         run("fixture", None, hold_42=True, delivery=True, elbows=True)
+    with pytest.raises(ValueError, match="either"):
+        run("fixture", None, delivery=True, stand=True)
 
 
 def test_read_only_qualification_requires_real_feedback_and_complete_log(
@@ -1734,3 +1750,232 @@ def test_bundle_checksums_and_model_identity(contract, tmp_path):
         PolicyBundle.load(tmp_path)
     with pytest.raises(ValueError, match="model differs"):
         replace(contract, model_sha256="0" * 64).validate()
+
+
+def test_stand_requires_last_successful_matching_delivery(tmp_path):
+    import yaml
+    from wr2.tools.qualify_stand import delivery_evidence
+
+    build = SimpleNamespace(
+        config={"zero": 491}, boards={"left_leg": [], "right_leg": [], "upper_body": []}
+    )
+    bundle = SimpleNamespace(manifest={"sha256": {"contract.json": "A"}})
+    with pytest.raises(ValueError, match="delivery"):
+        delivery_evidence(tmp_path, build, bundle)
+    path = tmp_path / "20261225_190216_863635"
+    (path / "bundle").mkdir(parents=True)
+    (path / "bundle/manifest.json").write_text(json.dumps(bundle.manifest))
+    (path / "manifest.json").write_text(
+        json.dumps(dict(host="wrdev.local", bundle=bundle.manifest))
+    )
+    (path / "motors.yml").write_text(yaml.safe_dump(build.config))
+    report = dict(
+        passed=True,
+        all_torque_enabled=True,
+        shutdown_complete=True,
+        release_verified=True,
+        errors=[],
+        metrics={k: {} for k in build.boards},
+    )
+    (path / "delivery.json").write_text(json.dumps(report))
+    assert delivery_evidence(tmp_path, build, bundle) == path.name
+    assert delivery_evidence(tmp_path, build, bundle, host="wrdev.local") == path.name
+    with pytest.raises(ValueError, match="delivery"):
+        delivery_evidence(tmp_path, build, bundle, host="other")
+    build.config["zero"] += 1
+    with pytest.raises(ValueError, match="changed"):
+        delivery_evidence(tmp_path, build, bundle)
+    build.config["zero"] -= 1
+    bundle.manifest["sha256"]["contract.json"] = "B"
+    with pytest.raises(ValueError, match="changed"):
+        delivery_evidence(tmp_path, build, bundle)
+    newer = tmp_path / "20261226_001122_111111"
+    (newer / "bundle").mkdir(parents=True)
+    (newer / "bundle/manifest.json").write_text(json.dumps(bundle.manifest))
+    (newer / "delivery.json").write_text(
+        json.dumps(dict(report, release_verified=False))
+    )
+    with pytest.raises(ValueError, match="verified release"):
+        delivery_evidence(tmp_path, build, bundle)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "cancel",
+        "moved",
+        "eeprom",
+        "wrong_id",
+        "late",
+        "missing_command",
+        "stuck",
+        "drift",
+        "elbow_return_drift",
+        "tilt",
+        "stale",
+        "imu_repeat",
+        "unload",
+        "interrupt",
+    ],
+)
+def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
+    import yaml
+    from wr2.tools import qualify_delivery, qualify_stand
+    from wr2.policies.run_policy import json_value
+
+    # The deployed bundle uses a deeper knee bend than the generic test model.
+    home = list(contract.observation_home_rad)
+    home[contract.actuator_names.index("left_knee_pitch")] = -0.6917080283164978
+    contract = replace(contract, observation_home_rad=tuple(home))
+    config = make_hardware(contract, -1).config
+    config["timing"]["qualified"] = False
+    config["motors"]["right_elbow_pitch"].update(
+        id=43 if fault == "wrong_id" else 42, zero_unit=503
+    )
+    config["motors"]["left_knee_pitch"]["zero_unit"] = 495
+    path = tmp_path / "motors.yml"
+    path.write_text(yaml.safe_dump(config))
+    build = HardwareBuild.load(path, contract)
+    clock = SimpleNamespace(now=10.0)
+    monkeypatch.setattr(time, "monotonic", lambda: clock.now)
+
+    class Worker:
+        error = None
+        replaced_targets = 0
+        delivery_trace = None
+        armed = closed = False
+
+        def __init__(self, motors):
+            self.motors = motors
+            self.arm_done = threading.Event()
+            self.pos = np.array([round(m.zero_unit) for m in motors])
+            for i, m in enumerate(motors):
+                if m.name == "right_elbow_pitch":
+                    self.pos[i] = 513
+
+        def start(self):
+            pass
+
+        def snapshot(self):
+            n = len(self.pos)
+            now = clock.now
+            return dict(
+                position_units=self.pos.copy(),
+                velocity_units_s=np.zeros(n),
+                position_time_s=np.full(
+                    n, now - (1 if self.armed and fault == "stale" else 0)
+                ),
+                health=np.tile([28.0, 12.0, float(self.armed)], (n, 1)),
+                health_time_s=np.full((n, 3), now),
+            )
+
+        def arm(self, hold):
+            self.pos = np.array(hold)
+            self.armed = True
+            self.arm_done.set()
+
+        def submit(self, units):
+            i = len(self.delivery_trace)
+            if fault == "interrupt" and i == 20:
+                raise KeyboardInterrupt()
+            self.delivery_trace.append(
+                dict(
+                    units=units,
+                    writes=int(np.count_nonzero(self.pos != units)),
+                    submit_s=clock.now,
+                    start_s=clock.now + 0.001,
+                    finish_s=clock.now
+                    + (0.023 if fault == "late" and i == 5 else 0.004),
+                )
+            )
+            for j, m in enumerate(self.motors):
+                if fault == "stuck" and m.name == "left_knee_pitch":
+                    continue
+                self.pos[j] = units[j]
+                if fault == "drift" and m.name == "left_knee_pitch" and i > 230:
+                    self.pos[j] -= 6
+                if fault == "elbow_return_drift" and m.servo_id == 42 and i == 400:
+                    self.pos[j] += 6
+
+        def stop(self):
+            self.armed = False
+
+        def join(self):
+            self.closed = True
+            if fault == "unload":
+                raise RuntimeError("Unload unverified")
+            if fault == "missing_command":
+                self.delivery_trace.pop()
+
+    workers = {role: Worker(ms) for role, ms in build.boards.items()}
+    imu = SimpleNamespace(start=lambda: None, close=lambda: None, error=None)
+
+    def read():
+        now = clock.now
+        imu.diagnostics = dict(
+            sensor="icm45686",
+            sample_count=10 if fault == "imu_repeat" else round(200 * now),
+        )
+        tilted = fault == "tilt" and now > 10.2
+        return ImuReading(
+            np.array([0.0, 1.0, 0.0, 0.0] if tilted else [1.0, 0.0, 0.0, 0.0]),
+            np.zeros(3),
+            now,
+            now,
+        )
+
+    imu.read = read
+    backend = RealWorld(contract, build, workers=workers, imu=imu)
+    limits = {name: (0, 1000) for name in config["motors"]}
+    if fault == "eeprom":
+        limits["left_knee_pitch"] = (0, 550)
+
+    def confirm(prompt):
+        assert not any(w.arm_done.is_set() for w in workers.values())
+        assert all(m.name in prompt for ms in build.boards.values() for m in ms)
+        assert "neck_yaw" not in prompt and "ARM" in prompt
+        if fault == "moved":
+            workers["left_leg"].pos[0] += 7
+        return "" if fault == "cancel" else "ARM"
+
+    result = qualify_delivery.run_check(
+        backend,
+        None,
+        limits,
+        stand=True,
+        delivery_session="prior",
+        confirm=confirm,
+        clock=time.monotonic,
+        sleep=lambda dt: setattr(clock, "now", clock.now + dt),
+    )
+    assert result["passed"] == (fault is None), result["errors"]
+    assert all(w.closed and not w.armed for w in workers.values())
+    assert not backend.armed and not build.timing_qualified
+    assert yaml.safe_load(path.read_text()) == config
+    if fault in ("cancel", "moved", "eeprom", "wrong_id"):
+        assert not any(w.arm_done.is_set() for w in workers.values())
+        assert not result["release_verified"]
+        return
+    assert result["release_verified"] == (fault != "unload")
+    if fault:
+        if fault == "elbow_return_drift":
+            assert "Servo 42" in result["errors"][0]
+            assert result["ticks"][-1]["phase"] == "return"
+        elif fault not in ("unload", "missing_command"):
+            assert all(t["phase"] != "return" for t in result["ticks"])
+        return
+    assert len(result["joints"]) == 19
+    assert len(result["ticks"]) == 2 * result["ramp_ticks"] + 208 + 50
+    assert result["ramp_ticks"] >= 165
+    for name, row in result["joints"].items():
+        assert result["settled_units"]["stand"][name] == row["home"]
+        assert result["settled_units"]["settle"][name] == row["back"]
+        assert row["back"] == (503 if name == "right_elbow_pitch" else row["start"])
+    assert result["joints"]["left_knee_pitch"]["home"] == 660
+    assert result["joints"]["right_elbow_pitch"]["start"] == 513
+    saved = json.loads(json.dumps(result, default=json_value, allow_nan=False))
+    qualify_stand.assess(saved, build, contract)
+    saved["delivery_trace"]["right_leg"][12]["units"][1] += 1
+    with pytest.raises(RuntimeError, match="differ"):
+        qualify_stand.assess(saved, build, contract)

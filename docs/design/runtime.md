@@ -342,8 +342,8 @@ torque off. Keep the separately controlled head and neck at home.
 uv run --extra dev python -m wr2.tools.qualify_runtime --host wrdev.local --delivery
 ```
 
-Add `--dry-run` for a local preview with no SSH or hardware access. With
-neither `--delivery` nor `--elbows` the command stays read-only.
+Add `--dry-run` for a local preview with no SSH or hardware access. Without
+`--delivery`, `--elbows` or `--stand` the command stays read-only.
 
 1. The Mac collects a fresh 1,500-tick read-only run using the same pinned
    code, bundle and hardware snapshot as the delivery test. Failure stops
@@ -502,7 +502,66 @@ An unsafe reading, missed deadline or failed settling check stops motion.
 Keep `timing.qualified` false and review the comparison before repeating full
 delivery. This diagnostic never runs the walking policy during motion.
 
-### 4. Supported trials on the Pi, only after qualification
+### 4. Suspended standing from the Mac (Stage A)
+
+Use a rigid support that carries the full weight of WR2 by the torso, upright.
+**Both feet must stay clear of the floor**, including when the knees extend
+again. Leave room for the hips, knees, ankles and arms to move freely. Keep
+head and neck at home, stop other controllers and keep the physical motor
+power cutoff within reach. Support WR2 through torque release. A Wi-Fi
+disconnect may take time to reach the Pi.
+
+From the Mac repository root, preview the command and local delivery record
+without opening a connection.
+
+```bash
+uv run --extra dev python -m wr2.tools.qualify_runtime --host wrdev.local --stand --dry-run
+```
+
+With the fixture secure, servo power on and torque initially off, run the
+attended test.
+
+```bash
+uv run --extra dev python -m wr2.tools.qualify_runtime \
+  --host wrdev.local --stand --diagnose-timing
+```
+
+1. The Mac and Pi repeat the 1,500-tick read-only check. The Pi requires
+   the latest delivery on that Pi to have passed with verified release,
+   matching hardware configuration and the same policy bundle. It checks
+   actual servo IDs, torque, position modes, EEPROM limits and telemetry.
+2. Read the table in the Mac terminal. It shows the measured positions,
+   first legal hold, standing targets, return targets and travel for all
+   19 servos. Check the full movement against the fixture. Press Enter to
+   cancel or type **ARM** to authorize this single test. A change of more
+   than five encoder units during confirmation cancels the test.
+3. The Pi runs a 50 Hz interpolation to the bundle's observation home.
+   Like ToddlerBot's `StandPolicy` in `toddlerbot/policies/stand.py`,
+   this uses a fixed pose. Only the read-only workload runs walking inference.
+   The ramp takes at least the scaled preparation time (84 ticks), extended
+   to limit each servo to one encoder unit per tick (12°/s). A 165-unit
+   knee bend takes 3.30 s. The pose holds for 208 ticks (4.16 s).
+4. On success the Pi reverses the ramp to the legal starting pose, keeping
+   right elbow ID 42 at home. It checks the return for 1 s, releases torque
+   and verifies release. A fault interrupts motion and triggers cleanup
+   without commanding a return. Cut power on binding, unsafe motion or
+   unconfirmed torque release.
+
+The test monitors tilt, fresh IMU and encoder data, voltage, temperature,
+torque, command delivery and position error. The moving tracking limit is
+15 units (3.6°), matching the supported delivery envelope. After one second
+at home the limit tightens to five units (1.2°). At home and on return,
+each joint must finish with three distinct readings within five units.
+There is no automatic repeat of a failed standing motion.
+
+Review `stand.json` in `results/runtime/qualification/<session>/` on the Mac.
+The adjacent `summary.json` covers the read-only stage. Inspect `passed`,
+`release_verified`, per-bus `metrics`, `settled_units` and the joint table.
+The Mac rechecks a passing trace. A suspended pass covers only this pose
+under full external support. It leaves `timing.qualified` unchanged and
+does not demonstrate weight bearing, active balance or walking.
+
+### 5. General runtime trials on the Pi, only after qualification
 
 **A read-only pass leaves `timing.qualified` false.** It cannot establish
 loaded write latency or physical command delivery. Review those measurements
