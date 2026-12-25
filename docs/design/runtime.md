@@ -542,26 +542,41 @@ uv run --extra dev python -m wr2.tools.qualify_runtime \
 3. The Pi runs a 50 Hz interpolation to the bundle's observation home.
    Like ToddlerBot's `StandPolicy` in `toddlerbot/policies/stand.py`,
    this uses a fixed pose. Only the read-only workload runs walking inference.
-   The ramp takes at least the scaled preparation time (84 ticks), extended
-   to limit each servo to one encoder unit per tick (12°/s). A 165-unit
-   knee bend takes 3.30 s. The pose holds for 208 ticks (4.16 s).
-4. On success the Pi reverses the ramp to the legal starting pose, keeping
+   The ramp takes at least the scaled preparation time (84 ticks). WR2
+   advances by at most one encoder unit every two ticks (6°/s) in both
+   directions. A 161-unit knee bend takes at least 6.44 s. During session
+   `20261225_221450_649284` the left knee accumulated 16 units of error
+   at the previous 12°/s pace, so this test gives the servos time to catch up.
+4. At home, the controller waits one second and checks the last three
+   distinct encoder readings on each joint. All must be within five units
+   (1.2°) of the target. Only then does the five-second hold begin. Each
+   joint must stay within that tolerance for all 250 ticks.
+5. On success the Pi reverses the ramp to the legal starting pose, keeping
    right elbow ID 42 at home. It checks the return for 1 s, releases torque
    and verifies release. A fault interrupts motion and triggers cleanup
    without commanding a return. Cut power on binding, unsafe motion or
    unconfirmed torque release.
 
-The test monitors tilt, fresh IMU and encoder data, voltage, temperature,
-torque, command delivery and position error. The moving tracking limit is
-15 units (3.6°), matching the supported delivery envelope. After one second
-at home the limit tightens to five units (1.2°). At home and on return,
-each joint must finish with three distinct readings within five units.
-There is no automatic repeat of a failed standing motion.
+During either ramp, a difference of 10 units (2.4°) between any encoder
+and the last submitted servo target pauses the entire trajectory. Every
+joint keeps its current target. The Pi continues checking feedback and
+submitting the hold at 50 Hz. The servo workers skip duplicate writes.
+Once all joints are within five units, interpolation resumes from the
+paused step. Allow up to 50 paused ticks at once (about one second) and
+150 paused ticks total per direction (about three seconds). Persistent lag
+or an error above 15 units (3.6°) stops the test. The reviewed joint and
+right elbow retain their tighter limits. The tilt, encoder and IMU freshness,
+voltage, temperature, torque and delivery checks stay active throughout.
+No failed motion is automatically repeated.
 
 Review `stand.json` in `results/runtime/qualification/<session>/` on the Mac.
 The adjacent `summary.json` covers the read-only stage. Inspect `passed`,
 `release_verified`, per-bus `metrics`, `settled_units` and the joint table.
-The Mac rechecks a passing trace. A suspended pass covers only this pose
+The `pauses` list identifies the triggering joint, target, reading,
+duration in ticks and whether the ramp resumed. `tracking_fault` records
+the rejected measurement for excessive error or a catch-up timeout.
+The Mac rechecks the pauses, commanded steps and fresh readings in
+`verify`, `stand` and `settle` on a passing trace. A suspended pass covers only this pose
 under full external support. It leaves `timing.qualified` unchanged and
 does not demonstrate weight bearing, active balance or walking.
 
