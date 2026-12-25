@@ -10,7 +10,13 @@ import time
 
 import numpy as np
 
-from wr2.sensing.icm45686 import GRAVITY, GYRO_RANGE_DPS, ODR_HZ, Icm45686
+from wr2.sensing.icm45686 import (
+    GRAVITY,
+    GYRO_RANGE_DPS,
+    ODR_HZ,
+    Icm45686,
+    trace_acquisition,
+)
 from wr2.sensing.imu import ImuReading, normalize_quaternion_wxyz, rotate_vector_wxyz
 
 
@@ -141,6 +147,8 @@ class IcmEstimator:
 class Icm45686Worker:
     def __init__(self, sensor, mount, calibration):
         self.sensor, self.mount, self.calibration = sensor, mount, calibration
+        self.timing_events = None
+        self.last_poll = None
         self.latest = None
         self.error = None
         self.diagnostics = {}
@@ -155,21 +163,37 @@ class Icm45686Worker:
         try:
             estimator = IcmEstimator(self.mount, self.calibration)
             self.sensor.open()
-            while not self.stop_event.is_set():
-                raw = self.sensor.sample()
-                if raw is None:
-                    if (
-                        estimator.last_time is not None
-                        and time.monotonic() - estimator.last_time > MAX_SAMPLE_GAP_S
-                    ):
-                        raise RuntimeError("ICM data-ready stream stalled beyond 50ms")
-                else:
-                    reading = estimator.update(raw)
-                    with self.lock:
-                        if reading is not None or not estimator.ready:
-                            self.latest = reading
-                        self.diagnostics = dict(estimator.diagnostics)
-                self.stop_event.wait(0.0005)
+            tracing = self.timing_events is not None
+            polls_without_data = 0
+            with trace_acquisition(
+                self.sensor,
+                time.monotonic,
+                self.timing_events.append if tracing else None,
+                tracing,
+            ) as sample:
+                while not self.stop_event.is_set():
+                    raw = sample()
+                    if tracing:
+                        polls_without_data = (
+                            polls_without_data + 1 if raw is None else 0
+                        )
+                        self.last_poll = (time.monotonic(), polls_without_data)
+                    if raw is None:
+                        if (
+                            estimator.last_time is not None
+                            and time.monotonic() - estimator.last_time
+                            > MAX_SAMPLE_GAP_S
+                        ):
+                            raise RuntimeError(
+                                "ICM data-ready stream stalled beyond 50ms"
+                            )
+                    else:
+                        reading = estimator.update(raw)
+                        with self.lock:
+                            if reading is not None or not estimator.ready:
+                                self.latest = reading
+                            self.diagnostics = dict(estimator.diagnostics)
+                    self.stop_event.wait(0.0005)
         except Exception as error:
             self.error = str(error)
         finally:

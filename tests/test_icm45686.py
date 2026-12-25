@@ -1,3 +1,4 @@
+import gc
 import json
 import shutil
 import struct
@@ -213,7 +214,7 @@ def test_live_capture_python_object_graph_stays_bounded_and_all_reports_survive(
             self.next += 0.005
             self.count += 1
             if self.count in (100, 11000):
-                observations.append(len(tool.gc.get_objects()))
+                observations.append(len(gc.get_objects()))
             return driver.RawImuReading(
                 self.accel, self.gyro, 25.0, clock.now, self.raw, 4, True
             )
@@ -290,7 +291,7 @@ def test_timing_trace_locates_slow_read_without_relaxing_capture_gates(
         sensor.read = read
         return sensor
 
-    callbacks = list(tool.gc.callbacks)
+    callbacks = list(gc.callbacks)
     path = tmp_path / "slow-spi"
     result = tool.probe(
         driver.DEFAULT_SPI,
@@ -314,7 +315,7 @@ def test_timing_trace_locates_slow_read_without_relaxing_capture_gates(
         for e in events
     )
     assert any(e["kind"] == "sample_call" for e in events)
-    assert tool.gc.callbacks == callbacks
+    assert gc.callbacks == callbacks
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -329,7 +330,7 @@ def test_trace_gc_and_between_poll_pauses_restore_resources_on_failure(fail):
     def sample():
         nonlocal calls
         if not calls:
-            callback = tool.gc.callbacks[-1]
+            callback = gc.callbacks[-1]
             info = dict(generation=2, collected=42, uncollectable=0)
             callback("start", info)
             clock.now += 0.06
@@ -339,9 +340,9 @@ def test_trace_gc_and_between_poll_pauses_restore_resources_on_failure(fail):
             raise RuntimeError("sample failed")
 
     sensor = SimpleNamespace(read=read, sample=sample)
-    callbacks, events = list(tool.gc.callbacks), []
+    callbacks, events = list(gc.callbacks), []
     try:
-        with tool.trace_acquisition(
+        with driver.trace_acquisition(
             sensor, lambda: clock.now, events.append, True
         ) as poll:
             poll()
@@ -349,7 +350,7 @@ def test_trace_gc_and_between_poll_pauses_restore_resources_on_failure(fail):
             poll()
     except RuntimeError:
         assert fail
-    assert sensor.read is read and tool.gc.callbacks == callbacks
+    assert sensor.read is read and gc.callbacks == callbacks
     assert any(
         e["kind"] == "gc" and e["generation"] == 2 and e["collected"] == 42
         for e in events

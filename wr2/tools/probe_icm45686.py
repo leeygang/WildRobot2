@@ -5,9 +5,7 @@ the board stationary; no motors, sensor fusion or robot mounting calibration.
 """
 
 import argparse
-from contextlib import contextmanager
 from datetime import datetime, timezone
-import gc
 import json
 import os
 from pathlib import Path
@@ -39,6 +37,7 @@ from wr2.sensing.icm45686 import (
     Icm45686,
     ODR_HZ,
     RawImuReading,
+    trace_acquisition,
     validate_config,
 )
 
@@ -164,80 +163,6 @@ def record(reading):
         gyro_rad_s=reading.angular_velocity.tolist(),
         temperature_c=reading.temperature_c,
     )
-
-
-@contextmanager
-def trace_acquisition(sensor, clock, emit, enabled):
-    """Trace pauses >=10ms in the probe without changing sensor configuration.
-
-    Wall time includes scheduling and kernel waits; thread CPU time does not.
-    A slow register read alone cannot distinguish those two causes.
-    """
-    if not enabled:
-        yield sensor.sample
-        return
-    original_read = sensor.read
-    previous = None
-    collections = {}
-
-    def interval(kind, begin, end, **details):
-        wall = end[0] - begin[0]
-        if wall >= 0.01:
-            emit(
-                dict(
-                    event="timing",
-                    kind=kind,
-                    begin_s=begin[0],
-                    end_s=end[0],
-                    wall_s=wall,
-                    thread_cpu_s=end[1] - begin[1],
-                    **details,
-                )
-            )
-
-    def stamp():
-        return clock(), time.thread_time()
-
-    def read(register, count=1):
-        begin = stamp()
-        try:
-            return original_read(register, count)
-        finally:
-            interval("register_read", begin, stamp(), register=register, bytes=count)
-
-    def collection(phase, info):
-        generation = info["generation"]
-        if phase == "start":
-            collections[generation] = stamp()
-        elif generation in collections:
-            interval(
-                "gc",
-                collections.pop(generation),
-                stamp(),
-                generation=generation,
-                collected=info["collected"],
-                uncollectable=info["uncollectable"],
-            )
-
-    def sample():
-        nonlocal previous
-        begin = stamp()
-        if previous is not None:
-            interval("between_polls", previous, begin)
-        try:
-            return sensor.sample()
-        finally:
-            end = stamp()
-            interval("sample_call", begin, end)
-            previous = end
-
-    sensor.read = read
-    gc.callbacks.append(collection)
-    try:
-        yield sample
-    finally:
-        gc.callbacks.remove(collection)
-        sensor.read = original_read
 
 
 def probe(

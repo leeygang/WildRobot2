@@ -44,6 +44,16 @@ def summarize(path, build, contract, steps=STEPS):
         rows = [json.loads(line) for line in stream]
     events = [r["event"] for r in rows]
     ticks = [r for r in rows if r["event"] == "tick"]
+    diagnostics = {}
+    for row in rows:
+        if row["event"] == "fault":
+            for name in ("imu_fault", "imu_poll"):
+                if name in row:
+                    diagnostics[name] = row[name]
+            if diagnostics:
+                diagnostics["fault_time_s"] = row["time_s"]
+        if "imu_timing_events" in row:
+            diagnostics["imu_timing_events"] = row["imu_timing_events"]
     shutdown = events[-1:] == ["disabled"] and "shutdown_fault" not in events
     errors.extend(r["reason"] for r in rows if "reason" in r)
     if events != ["start"] + ["tick"] * steps + ["complete", "disabled"]:
@@ -57,11 +67,19 @@ def summarize(path, build, contract, steps=STEPS):
     ):
         errors.append("Expected read-only session header is missing")
         return dict(
-            passed=False, ticks=len(ticks), errors=errors, shutdown_complete=shutdown
+            passed=False,
+            ticks=len(ticks),
+            errors=errors,
+            shutdown_complete=shutdown,
+            **diagnostics,
         )
     if len(ticks) < 2:
         return dict(
-            passed=False, ticks=len(ticks), errors=errors, shutdown_complete=shutdown
+            passed=False,
+            ticks=len(ticks),
+            errors=errors,
+            shutdown_complete=shutdown,
+            **diagnostics,
         )
     if any(
         r["index"] != n
@@ -131,10 +149,13 @@ def summarize(path, build, contract, steps=STEPS):
         or not np.all(
             (ages >= 0) & (ages <= min(limits["max_imu_age_s"], MAX_SAMPLE_GAP_S))
         )
-        or np.any(np.diff(samples) <= 0)
-        or np.any(np.diff(stamps) <= 0)
     ):
         errors.append("IMU rate, sample gap or freshness failed")
+    stalled = np.flatnonzero((np.diff(samples) <= 0) | (np.diff(stamps) <= 0)) + 1
+    if stalled.size:
+        first = int(stalled[0])
+        errors.append(f"IMU sample count or timestamp did not advance at tick {first}")
+        diagnostics["imu_stalled_ticks"] = stalled.tolist()
     return dict(
         passed=not errors,
         errors=errors,
@@ -154,10 +175,19 @@ def summarize(path, build, contract, steps=STEPS):
         imu_hz=rate,
         max_imu_age_s=float(ages.max()),
         max_imu_gap_s=gap,
+        **diagnostics,
     )
 
 
-def run(host, bundle_path, dry_run=False, delivery=False, elbows=False, hold_42=False):
+def run(
+    host,
+    bundle_path,
+    dry_run=False,
+    delivery=False,
+    elbows=False,
+    hold_42=False,
+    diagnose_timing=False,
+):
     if hold_42 and not delivery:
         raise ValueError("--hold-42 requires --delivery")
     if delivery and elbows:
@@ -189,6 +219,8 @@ def run(host, bundle_path, dry_run=False, delivery=False, elbows=False, hold_42=
         "--log",
         str(output / "ticks.jsonl"),
     ]
+    if diagnose_timing:
+        command.append("--diagnose-timing")
     manifest = dict(
         git_sha=sha,
         source=str(source),
@@ -340,6 +372,11 @@ def main():
         help="With --delivery, slowly align right elbow ID 42 to home, then hold it while the other 18 servos move",
     )
     parser.add_argument(
+        "--diagnose-timing",
+        action="store_true",
+        help="Trace slow ICM polls, SPI reads and garbage collection in the read-only stage",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Check the local bundle and mapping without SSH",
@@ -354,6 +391,7 @@ def main():
                 args.delivery,
                 args.elbows,
                 args.hold_42,
+                args.diagnose_timing,
             )
         )
     except (

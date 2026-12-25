@@ -1,6 +1,7 @@
 """Bounded, manually launched WR2 policy trials on the Raspberry Pi."""
 
 import argparse
+from collections import deque
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -14,8 +15,9 @@ import numpy as np
 
 from wr2.policies.bundle import OnnxPolicy, PolicyBundle
 from wr2.policies.walk import WalkPolicy
+from wr2.sensing.icm45686_imu import Icm45686Worker
 from wr2.sim.interface import RobotObservation, _vector
-from wr2.sim.real_world import HardwareBuild, RealWorld, startup_target
+from wr2.sim.real_world import HardwareBuild, RealWorld, StaleImuError, startup_target
 
 
 def json_value(value):
@@ -118,6 +120,7 @@ def run_trial(
     max_steps,
     logger,
     read_only=False,
+    diagnose_timing=False,
     stand_only=False,
     realtime=True,
     preparation_s=None,
@@ -147,8 +150,17 @@ def run_trial(
         0 if stand_only else int(np.ceil(hold_s / c.control_period_s))
     )
     state = "disabled"
+    if diagnose_timing:
+        if not read_only or not isinstance(
+            getattr(backend, "imu", None), Icm45686Worker
+        ):
+            raise ValueError("Timing diagnostics require read-only ICM-45686 hardware")
+        # Buffer slow intervals in memory. The last one may end during shutdown.
+        backend.imu.timing_events = deque(maxlen=64)
 
     def event(record):
+        if diagnose_timing and record["event"] in ("disabled", "shutdown_fault"):
+            record["imu_timing_events"] = list(backend.imu.timing_events)
         # A full/failed logger must not obscure the original fault or prevent unload.
         try:
             logger.emit(record)
@@ -271,12 +283,19 @@ def run_trial(
         logger.emit({"event": "complete", "time_s": clock()})
     except BaseException as exc:
         state = "fault"
+        details = {}
+        if isinstance(exc, StaleImuError):
+            details["imu_fault"] = exc.details
+        if diagnose_timing and backend.imu.last_poll is not None:
+            stamp, empty = backend.imu.last_poll
+            details["imu_poll"] = dict(completed_s=stamp, consecutive_empty=empty)
         event(
             {
                 "event": "fault",
                 "time_s": clock(),
                 "reason": str(exc),
                 "type": type(exc).__name__,
+                **details,
             }
         )
         raise
@@ -329,6 +348,11 @@ def main():
         help="Explicit measured hardware delay choice; dry-run defaults to the trained delay",
     )
     parser.add_argument("--log", type=Path)
+    parser.add_argument(
+        "--diagnose-timing",
+        action="store_true",
+        help="Trace slow IMU polls, register reads and GC during read-only qualification",
+    )
     args = parser.parse_args()
     if args.stand_only and (args.read_only or any(args.command)):
         parser.error("--stand-only requires a zero command and cannot be read-only")
@@ -385,6 +409,7 @@ def main():
             max_steps=args.max_steps,
             logger=logger,
             read_only=args.read_only,
+            diagnose_timing=args.diagnose_timing,
             stand_only=args.stand_only,
             realtime=not args.dry_run,
             **options,

@@ -22,6 +22,16 @@ from wr2.sim.interface import RobotObservation, _vector
 from wr2.sim.robot import EXTERNAL_JOINTS
 
 
+class StaleImuError(RuntimeError):
+    """Keep the rejected observation separate from the last completed tick."""
+
+    def __init__(self, now, ages, limit, sample_count):
+        super().__init__(f"Stale IMU feedback: {ages.tolist()}")
+        self.details = dict(
+            checked_s=now, age_s=ages.tolist(), limit_s=limit, sample_count=sample_count
+        )
+
+
 def positive(value, name):
     if value is None or not np.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be a measured, positive value")
@@ -290,8 +300,12 @@ class RealWorld:
         max_imu_age = timing["max_imu_age_s"]
         if sensor_kind(self.build.config) == "icm45686":
             max_imu_age = min(max_imu_age, MAX_SAMPLE_GAP_S)
-        if not np.isfinite(imu_age).all() or np.any(imu_age < 0) or np.any(imu_age > max_imu_age):
-            raise RuntimeError(f"Stale IMU feedback: {imu_age.tolist()}")
+        if not np.isfinite(imu_age).all() or np.any(imu_age < 0):
+            raise RuntimeError(f"Invalid IMU timestamp: {imu_age.tolist()}")
+        if np.any(imu_age > max_imu_age):
+            raise StaleImuError(
+                now, imu_age, max_imu_age, imu_diagnostics.get("sample_count")
+            )
         quat = reading.quaternion
         if self.zero_yaw is None:
             from wr2.policies.walk import torso_euler

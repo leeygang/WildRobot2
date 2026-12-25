@@ -137,6 +137,36 @@ def test_fusion_startup_gravity_dynamic_rejection_and_invalid_samples(fusion):
         estimator.update(raw(1603 / 200, [np.nan, 0, GRAVITY]))
 
 
+def test_runtime_timing_trace_records_slow_empty_poll_and_restores_sensor(
+    fusion, monkeypatch
+):
+    import gc
+
+    now = [1.0]
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
+
+    def read(register, count=1):
+        now[0] += 0.06
+        return b"\0"
+
+    sensor = SimpleNamespace(open=lambda: None, close=lambda: None, read=read)
+    worker = Icm45686Worker(sensor, [1, 0, 0, 0], calibrated())
+    worker.timing_events = []
+
+    def sample():
+        sensor.read(25)
+        worker.stop_event.set()
+        return None
+
+    sensor.sample = sample
+    callbacks = list(gc.callbacks)
+    worker.run()
+    assert worker.error is None and worker.last_poll == (1.06, 1)
+    assert [e["kind"] for e in worker.timing_events] == ["register_read", "sample_call"]
+    assert worker.timing_events[0]["register"] == 25
+    assert sensor.read is read and gc.callbacks == callbacks
+
+
 @pytest.mark.parametrize("close_failure", [False, True])
 def test_worker_faults_on_acquisition_gap_and_releases_sensor(fusion, close_failure):
     rows = iter([raw(0), raw(0.368)])

@@ -637,6 +637,52 @@ def test_icm_runtime_rejects_old_feedback_even_with_permissive_build_limit(contr
         backend.read()
 
 
+def test_stale_imu_preserves_rejected_age_and_final_trace(contract, monkeypatch, tmp_path):
+    from wr2.sensing.icm45686 import DEFAULT_SPI
+    from wr2.sensing.icm45686_imu import Icm45686Worker
+    from wr2.sim.real_world import StaleImuError
+    from wr2.tools.qualify_runtime import summarize
+
+    build = make_hardware(contract)
+    build.config.update(spi=dict(DEFAULT_SPI), imu={"sensor": "icm45686"})
+    worker = Icm45686Worker(None, None, None)
+    backend = RealWorld(contract, build, workers={}, imu=worker)
+    monkeypatch.setattr(time, "monotonic", lambda: 10.052)
+    worker.latest = ImuReading(np.array([1, 0, 0, 0]), np.zeros(3), 10.0, 10.0)
+    worker.diagnostics = {"sample_count": 4611}
+    worker.last_poll = (10.002, 2)
+    worker.start = lambda: None
+    pause = dict(kind="register_read", begin_s=10.003, end_s=10.06)
+    worker.close = lambda: worker.timing_events.append(pause)
+    backend.wait_ready = MockBackend(contract).read
+    log = Log()
+    policy = WalkPolicy(contract, Actor(), action_delay_steps=1)
+    with pytest.raises(ValueError, match="read-only"):
+        run_trial(
+            policy, backend, [0, 0, 0], max_steps=1, logger=log, diagnose_timing=True
+        )
+    with pytest.raises(StaleImuError):
+        run_trial(
+            policy,
+            backend,
+            [0, 0, 0],
+            max_steps=1,
+            logger=log,
+            read_only=True,
+            diagnose_timing=True,
+            realtime=False,
+        )
+    path = tmp_path / "ticks.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in log.records))
+    result = summarize(path, build, contract, steps=1)
+    assert not result["passed"] and result["ticks"] == 0 and result["shutdown_complete"]
+    assert result["imu_fault"]["age_s"] == pytest.approx([0.052, 0.052])
+    assert result["imu_fault"]["limit_s"] == 0.05
+    assert result["imu_fault"]["sample_count"] == 4611
+    assert result["imu_poll"] == {"completed_s": 10.002, "consecutive_empty": 2}
+    assert result["imu_timing_events"] == [pause]
+
+
 def test_hardware_build_rejects_missing_and_duplicate_mapping(contract, tmp_path):
     import yaml
 
@@ -1350,8 +1396,10 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
     mode = {request_motion: True} if request_motion else {}
     if request_motion == "hold_42":
         mode["delivery"] = True
-    assert runtime.run("fixture", tmp_path, **mode) == int(not passed)
+    trace = request_motion is None
+    assert runtime.run("fixture", tmp_path, diagnose_timing=trace, **mode) == int(not passed)
     assert "--read-only" in calls[0][-1]
+    assert ("--diagnose-timing" in calls[0][-1]) == trace
     assert len(calls) == 1 + int(launch)
     if launch:
         assert "-t" in calls[1] and "wr2.tools.qualify_delivery" in calls[1][-1]
@@ -1418,6 +1466,14 @@ def test_read_only_qualification_requires_real_feedback_and_complete_log(
     assert summary["passed"] and summary["imu_hz"] == pytest.approx(200)
     assert len(summary["max_position_age_s"]) == 19
     assert "io_retries" not in summary  # Older logs did not record bus retries.
+    # Reusing a single IMU reading is a failure even below the 50 ms age limit.
+    rows[3]["hardware"]["imu"]["sample_count"] = 504
+    rows[3]["hardware"]["imu_age_s"] = [0.022, 0.022]
+    repeated = check(rows)
+    assert not repeated["passed"] and repeated["imu_stalled_ticks"] == [2]
+    assert repeated["imu_hz"] == pytest.approx(200)
+    rows[3]["hardware"]["imu"]["sample_count"] = 508
+    rows[3]["hardware"]["imu_age_s"] = [0.002, 0.002]
     bus = rows[3]["hardware"]["buses"]["left_leg"]
     bus.update(
         read_retries=3,

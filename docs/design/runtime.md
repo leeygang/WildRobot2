@@ -282,6 +282,28 @@ after one or more misses. Both counters include startup. `max_position_read_s`
 includes retries within a single position read. `io_retries` reports extra
 reads and writes per worker bus. `shutdown_complete` records cleanup separately.
 
+For a stale IMU failure, keep WR2 supported with servo power on, torque off
+and other controllers stopped. Run the read-only workload with tracing from
+the Mac.
+
+```bash
+uv run --extra dev python -m wr2.tools.qualify_runtime --host wrdev.local --diagnose-timing
+```
+
+The 50 ms IMU limit and the requirement for a new sample every tick still
+apply. `max_imu_age_s` covers completed ticks. `imu_fault.age_s` records the
+ages rejected by the runtime. `imu_stalled_ticks` lists zero-based indices
+where the sample counter or timestamp failed to advance. A sample gap
+measures two received reports, so it cannot include an unfinished wait.
+
+The diagnostic uses the same tracer as the standalone ICM probe. It keeps
+the last 64 intervals of at least 10 ms in `imu_timing_events`, including
+Python garbage collection, SPI reads, sample calls and time between polls.
+Compare their monotonic timestamps with `fault_time_s` and `imu_poll`, which
+records the last completed poll and consecutive polls without data. A long
+register read can include scheduling delays. Overlapping intervals must
+not be added together. The tracer only runs during the read-only stage.
+
 WildRobot's `servo_io_worker.py` gives encoder reads priority when the oldest
 position reaches 70% of the configured age limit. WR2 follows that rule at
 70 ms on either leg and 175 ms on the upper body. A pending command also takes
