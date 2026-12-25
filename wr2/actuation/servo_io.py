@@ -34,9 +34,11 @@ class ServoIO:
     def _can_retry(self):
         return self.retry_allowed is None or self.retry_allowed()
 
-    def _read(self, operation, sid, *, warn=False):
+    def _read(self, operation, sid, *, warn=False, prior_misses=0):
+        # A worker can yield the bus to a command between attempts. Count
+        # only new misses here, but resume the original retry budget.
         self.last_read_misses = 0
-        for attempt in range(RETRIES + 1):
+        for attempt in range(prior_misses, RETRIES + 1):
             if attempt:
                 if warn:
                     print(
@@ -59,8 +61,8 @@ class ServoIO:
                 break
         return None
 
-    def read_position(self, servo_id: int) -> int | None:
-        return self._read(self.raw.read_position, servo_id)
+    def read_position(self, servo_id: int, *, prior_misses=0) -> int | None:
+        return self._read(self.raw.read_position, servo_id, prior_misses=prior_misses)
 
     def read_loaded(self, servo_id: int, *, warn=False) -> bool | None:
         return self._read(self.raw.read_loaded, servo_id, warn=warn)

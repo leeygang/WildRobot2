@@ -415,6 +415,61 @@ def test_position_retries_before_next_motor_without_refreshing_on_failure(
     assert not any(call[0] in ("move", "load") for call in bus.calls)
 
 
+@pytest.mark.parametrize(
+    "missing, interrupts", [(1, {1}), (3, {1, 2, 3}), (3, {2}), (4, {1, 3, 4})]
+)
+def test_knee_read_resumes_after_commands_with_one_retry_budget(
+    monkeypatch, missing, interrupts
+):
+    # Recorded standing failure: a command arrived while waiting for ID 23.
+    bus = Bus()
+    now = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    ids = (23, 24, 25, 20, 21, 22)
+    worker = ServoWorker(
+        "right_leg",
+        bus,
+        [ServoCalibration(str(i), i, -1, 500) for i in ids],
+        command_timeout_s=0.1,
+        health_interval_s=1,
+        move_time_ms=20,
+    )
+    worker.armed = True
+    worker.last_sent = dict.fromkeys(ids, 516)
+    worker.record_position(0, 516, 0.955)
+    attempts = []
+
+    def read(sid):
+        bus.record("read", sid)
+        if sid != 23:
+            worker.stop()
+            return 457
+        attempts.append(sid)
+        n = len(attempts)
+        now[0] += 0.008
+        if n in interrupts:
+            worker.submit([516 - n, 516, 516, 516, 516, 516])
+        return None if n <= missing else 515
+
+    bus.read_position = read
+    worker.run()
+    expected = []
+    for attempt in range(1, min(missing + 1, 4) + 1):
+        expected.append(("read", (23,)))
+        if attempt in interrupts:
+            expected.append(("move", (23, 516 - attempt, 20)))
+    expected.append(("read", (24,)))
+    assert [
+        (op, args) for op, _, args in bus.calls if op in ("read", "move")
+    ] == expected
+    state = worker.snapshot()
+    assert state["read_retries"] == min(3, missing)
+    assert state["position_misses"][0] == missing
+    assert state["position_recoveries"][0] == int(missing < 4)
+    assert state["position_time_s"][0] == (now[0] if missing < 4 else 0.955)
+    assert not worker.shutdown_errors and not bus.loaded
+
+
 @pytest.mark.parametrize("fragmented", [False, True])
 @pytest.mark.parametrize(
     "command,params,method,expected",

@@ -279,7 +279,8 @@ message gives the age at the rejected tick, which can be higher than the last
 logged age. `position_misses` counts requests with no valid position reply,
 including failed retries. `position_recoveries` counts reads that succeeded
 after one or more misses. Both counters include startup. `max_position_read_s`
-includes retries within a single position read. `io_retries` reports extra
+includes consecutive retries within one read call. If a command interrupts
+the read, the resumed call is timed separately. `io_retries` reports extra
 reads and writes per worker bus. `shutdown_complete` records cleanup separately.
 
 For a stale IMU failure, keep WR2 supported with servo power on, torque off
@@ -306,8 +307,11 @@ not be added together. The tracer only runs during the read-only stage.
 
 WildRobot's `servo_io_worker.py` gives encoder reads priority when the oldest
 position reaches 70% of the configured age limit. WR2 follows that rule at
-70 ms on either leg and 175 ms on the upper body. A pending command also takes
-priority. The worker keeps the delayed health request at the front of the
+70 ms on either leg and 175 ms on the upper body. Like WildRobot's retry
+queue, WR2 preserves an interrupted encoder read. It sends the pending
+command first, then retries the same servo before advancing to the next ID.
+The original three-retry budget spans those interruptions. The worker keeps
+the delayed health request at the front of the
 queue and services it within one sweep so health checks continue under load.
 
 ToddlerBot's Dynamixel client supports bulk reads. WR2 polls individual

@@ -6,7 +6,7 @@ import time
 
 import numpy as np
 
-from wr2.actuation.servo_io import ServoIO
+from wr2.actuation.servo_io import RETRIES, ServoIO
 
 
 @dataclass(frozen=True)
@@ -167,7 +167,9 @@ class ServoWorker:
                 "sent_units": dict(self.last_sent),
             }
 
-    def record_position(self, index, position, now, *, elapsed_s=0.0, misses=0):
+    def record_position(
+        self, index, position, now, *, elapsed_s=0.0, misses=0, resumed=False
+    ):
         if position is not None and not 0 <= position <= 1000:
             raise ValueError(f"Invalid encoder position on {self.name}")
         with self.lock:
@@ -175,7 +177,7 @@ class ServoWorker:
             self.position_misses[index] += misses
             if position is None:
                 return
-            if misses:
+            if misses or resumed:
                 self.position_recoveries[index] += 1
             if (
                 np.isfinite(self.position_time[index])
@@ -188,6 +190,7 @@ class ServoWorker:
 
     def run(self):
         cursor = health_cursor = health_skips = 0
+        prior_misses = 0
         next_health = 0.0
         try:
             while not self.stop_event.is_set():
@@ -265,7 +268,9 @@ class ServoWorker:
                     self.delivery_deadline_s = None
                 motor = self.motors[cursor]
                 begin = time.monotonic()
-                position = self.bus.read_position(motor.servo_id)
+                position = self.bus.read_position(
+                    motor.servo_id, prior_misses=prior_misses
+                )
                 now = time.monotonic()
                 self.record_position(
                     cursor,
@@ -273,11 +278,20 @@ class ServoWorker:
                     now,
                     elapsed_s=now - begin,
                     misses=self.bus.last_read_misses,
+                    resumed=prior_misses > 0,
                 )
-                cursor = (cursor + 1) % len(self.motors)
-                if position is None and (
+                interrupted = position is None and (
                     self.pending is not None or self.arm_target is not None
-                ):
+                )
+                if interrupted:
+                    prior_misses += self.bus.last_read_misses
+                    if prior_misses <= RETRIES:
+                        # Deliver the pending target first, then resume this ID
+                        # before another full sweep can age out its feedback.
+                        continue
+                prior_misses = 0
+                cursor = (cursor + 1) % len(self.motors)
+                if interrupted:
                     continue
                 if now >= next_health and not self.stop_event.is_set():
                     # Give urgent encoders the bus, but keep the due health
