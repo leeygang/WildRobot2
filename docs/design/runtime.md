@@ -716,6 +716,19 @@ covers execution and feedback for this short supported trial. Confirm foot
 clearance, slipping and harness loading by observation or video. The test
 does not measure distance or authorize unsupported walking.
 
+If the runtime detects a servo voltage outside the operating range, keep
+the robot supported and switch motor power off. Before another motion
+trial, inspect the supply, power distribution and connectors. The runtime
+records the rejected readings separately in `voltage_fault`, including
+bus, joint, servo ID, measured voltage, allowed range, sample time and
+check time. The last completed tick can still show normal voltages.
+Each board polls health fields in turn, so the values in a single tick
+can have different ages. A servo voltage reading alone cannot establish
+the voltage at the power supply. Powered reports record
+`shutdown_requested_s` and, on successful cleanup, `shutdown_complete_s`
+on the Pi's monotonic clock. Those timestamps bracket the shutdown
+procedure. Each servo releases at its own point during that interval.
+
 ### 6. General runtime trials on the Pi, only after qualification
 
 **A read-only pass leaves `timing.qualified` false.** It cannot establish

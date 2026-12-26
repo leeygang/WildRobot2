@@ -50,7 +50,7 @@ def summarize(path, build, contract, steps=STEPS, *, stand=False, walk=False):
     diagnostics = {}
     for row in rows:
         if row["event"] == "fault":
-            for name in ("imu_fault", "imu_poll"):
+            for name in ("imu_fault", "imu_poll", "voltage_fault"):
                 if name in row:
                     diagnostics[name] = row[name]
             if diagnostics:

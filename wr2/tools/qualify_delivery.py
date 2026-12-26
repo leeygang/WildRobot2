@@ -16,7 +16,12 @@ from wr2.actuation.servo_io import ServoIO
 from wr2.policies.bundle import OnnxPolicy, PolicyBundle
 from wr2.policies.run_policy import json_value
 from wr2.policies.walk import WalkPolicy
-from wr2.sim.real_world import HardwareBuild, RealWorld, startup_target
+from wr2.sim.real_world import (
+    HardwareBuild,
+    RealWorld,
+    ServoVoltageError,
+    startup_target,
+)
 from wr2.tools import servo_setup
 from wr2.tools.qualify_runtime import summarize
 
@@ -526,9 +531,14 @@ def run_check(
                 elbow_comparison.exercise(backend, limits, report, **kwargs)
             else:
                 exercise(backend, policy, limits, report, hold_42=hold_42, **kwargs)
+        except ServoVoltageError as exc:
+            report["voltage_fault"] = exc.details
+            raise
         finally:
             try:
+                report["shutdown_requested_s"] = time.monotonic()
                 backend.close()
+                report["shutdown_complete_s"] = time.monotonic()
                 report["shutdown_complete"] = True
             finally:
                 report["delivery_trace"] = {

@@ -46,6 +46,36 @@ def check_stand_bus(role, state, limit):
         )
 
 
+class ServoVoltageError(RuntimeError):
+    """Preserve the rejected snapshot separately from completed observations."""
+
+    def __init__(self, role, motors, state, checked_s, bounds):
+        low, high = bounds
+        readings = []
+        for i, motor in enumerate(motors):
+            volts = float(state["health"][i, 1])
+            if volts < low or volts > high:
+                readings.append(
+                    dict(
+                        id=motor.servo_id,
+                        joint=motor.name,
+                        voltage_v=volts,
+                        sample_s=float(state["health_time_s"][i, 1]),
+                        direction="low" if volts < low else "high",
+                    )
+                )
+        self.details = dict(
+            bus=role, range_v=list(bounds), checked_s=checked_s, readings=readings
+        )
+        values = ", ".join(
+            f"{r['joint']} (ID {r['id']}) {r['voltage_v']:.3f} V ({r['direction']})"
+            for r in readings
+        )
+        super().__init__(
+            f"Servo voltage outside the operating range on {role} ({low:g}–{high:g} V): {values}"
+        )
+
+
 class StaleImuError(RuntimeError):
     """Keep the rejected observation separate from the last completed tick."""
 
@@ -301,8 +331,8 @@ class RealWorld:
             if np.any(health[:, 1] < c.voltage_range_v[0]) or np.any(
                 health[:, 1] > c.voltage_range_v[1]
             ):
-                raise RuntimeError(
-                    f"Servo voltage outside the operating range on {role}"
+                raise ServoVoltageError(
+                    role, worker.motors, state, now, c.voltage_range_v
                 )
             if self.armed and np.any(health[:, 2] != 1):
                 raise RuntimeError(f"Unexpected torque disable on {role}")
