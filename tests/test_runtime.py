@@ -1200,6 +1200,44 @@ def test_startup_accepts_real_encoder_offsets_without_modifying_feedback(contrac
         previous = target
 
 
+def test_walk_zeroing_never_jumps_reverses_or_skips_zero(contract):
+    calls = []
+    ready = threading.Event()
+    ready.set()
+    worker = SimpleNamespace(
+        motors=[ServoCalibration("left_hip_roll", 11, -1, 508)],
+        submit=calls.append,
+        arm=calls.append,
+        arm_done=ready,
+        error=None,
+    )
+    backend = RealWorld(
+        contract, make_hardware(contract), workers={"left_leg": worker}, imu=object()
+    )
+    backend.last_diagnostics = {
+        "buses": {"left_leg": {"position_units": np.array([523])}}
+    }
+    obs = MockBackend(contract).read()
+    obs.joint_position_rad[contract.actuator_names.index("left_hip_roll")] = (
+        -15 * contract.command_resolution_rad
+    )
+    backend._hold_start_pose(obs, zero_first=True)
+    for bad in (524, 521, 508):
+        with pytest.raises(RuntimeError, match="Unsafe zeroing step"):
+            backend.write_zero_step({"left_hip_roll": bad})
+    with pytest.raises(RuntimeError, match="zeroing is incomplete"):
+        backend.write_joint_targets(np.zeros(len(contract.actuator_names)))
+    assert calls == [[523]]
+    for value in range(522, 507, -1):
+        backend.write_zero_step({"left_hip_roll": value})
+    with pytest.raises(RuntimeError, match="Unsafe zeroing step"):
+        backend.write_zero_step({"left_hip_roll": 507})
+    backend.write_joint_targets(np.zeros(len(contract.actuator_names)))
+    assert calls[-2:] == [[508], [508]]
+    with pytest.raises(RuntimeError, match="not active"):
+        backend.write_zero_step({"left_hip_roll": 508})
+
+
 def test_startup_refuses_jump_beyond_existing_slew_limit(contract):
     backend = MockBackend(contract)
     backend.position[contract.actuator_names.index("left_knee_pitch")] = (
@@ -2125,6 +2163,11 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "review_moved",
         "review_drift",
         "walk",
+        "walk_displaced",
+        "walk_zero_stuck",
+        "walk_zero_retry",
+        "walk_zero_limit",
+        "walk_moved",
         "walk_cancel",
         "walk_unverified",
         "walk_tilt",
@@ -2169,6 +2212,8 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     )
     config["motors"]["left_knee_pitch"]["zero_unit"] = 495
     config["motors"]["right_knee_pitch"]["zero_unit"] = 525
+    if walk:
+        config["motors"]["left_hip_roll"]["zero_unit"] = 508
     for m in config["motors"].values():
         m["zero_unit"] = round(m["zero_unit"])
     path = tmp_path / "motors.yml"
@@ -2176,6 +2221,9 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     build = HardwareBuild.load(path, contract)
     clock = SimpleNamespace(now=10.0)
     monkeypatch.setattr(time, "monotonic", lambda: clock.now)
+    zero_ticks = 376 if fault == "walk_displaced" else 84
+    zero_duration = zero_ticks + 50
+    active_start = zero_duration + 330 + 50 + 250
 
     class Worker:
         error = None
@@ -2204,7 +2252,10 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             now = clock.now
             stale = self.armed and (
                 fault == "stale"
-                or (fault == "walk_stale" and len(self.delivery_trace) == 634)
+                or (
+                    fault == "walk_stale"
+                    and len(self.delivery_trace) == active_start + 4
+                )
                 or (fault == "ramp_stale" and len(self.delivery_trace) > 30)
             )
             stamps = np.full(n, now - int(stale))
@@ -2239,7 +2290,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             if self.armed and self.motors[0].name == "left_hip_pitch":
                 tick = len(self.delivery_trace)
                 # One fresh voltage sample, cached for several control ticks.
-                first = 45 if fault == "walk_voltage_prepare" else 654
+                first = 45 if fault == "walk_voltage_prepare" else active_start + 24
                 if first <= tick < first + 4:
                     value = {
                         "walk_low_voltage": 9.412,
@@ -2299,6 +2350,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             )
 
         def arm(self, hold):
+            self.arm_units = list(hold)
             self.pos = np.array(hold)
             self.last_sent = self.pos.copy()
             self.armed = True
@@ -2329,6 +2381,14 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             self.last_sent = np.array(units)
             for j, m in enumerate(self.motors):
                 self.pos[j] = units[j]
+                if m.name == "left_hip_roll" and fault in (
+                    "walk_zero_stuck",
+                    "walk_zero_retry",
+                ):
+                    if zero_ticks - 1 <= i and (
+                        fault == "walk_zero_stuck" or i < zero_ticks + 2
+                    ):
+                        self.pos[j] = 515
                 if m.name == "left_knee_pitch":
                     if fault in ("stuck", "ramp_stale"):
                         self.pos[j] = 495
@@ -2346,7 +2406,9 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                         self.pos[j] -= 6
                     if fault == "hold_retry" and 401 <= i < 407:
                         self.pos[j] -= 6
-                    if fault in ("unsettled_home", "walk_unverified") and i >= 330:
+                    if (fault == "unsettled_home" and i >= 330) or (
+                        fault == "walk_unverified" and i >= zero_duration + 330
+                    ):
                         self.pos[j] -= 6
                     if fault == "drift" and i >= 401:
                         self.pos[j] -= 6
@@ -2387,10 +2449,19 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
 
     workers = {role: Worker(ms) for role, ms in build.boards.items()}
     review = None
-    if fault and fault.startswith("review"):
+    if (fault and fault.startswith("review")) or fault in (
+        "walk_displaced",
+        "walk_zero_stuck",
+        "walk_zero_retry",
+    ):
         leg = workers["left_leg"]
         roll = next(i for i, m in enumerate(leg.motors) if m.name == "left_hip_roll")
-        leg.pos[roll] += 6 if fault == "review_far" else 4
+        leg.pos[roll] += 15 if walk else (6 if fault == "review_far" else 4)
+        if fault == "walk_displaced":
+            # Preflight recorded 523 at the hip and 683 at the knee in 20261226_202846_518284.
+            leg.pos[3] = 683
+            # A passive knee can be outside the policy range, still inside EEPROM travel.
+            workers["right_leg"].pos[3] = 565
         review = dict(
             session="latest",
             joint="left_hip_roll",
@@ -2412,7 +2483,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             - (4 if fault == "imu_repeat" and round(200 * now) == 2100 else 0),
         )
         tilted = (fault == "tilt" and now > 10.2) or (
-            fault == "walk_tilt" and now > 22.7
+            fault == "walk_tilt" and now > 10.0 + (active_start + 5) * 0.02
         )
         return ImuReading(
             np.array([0.0, 1.0, 0.0, 0.0] if tilted else [1.0, 0.0, 0.0, 0.0]),
@@ -2430,12 +2501,18 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         limits["left_knee_pitch"] = (0, 550)
     if fault == "walk_limit":
         limits["left_knee_pitch"] = (0, 660)
+    if fault == "walk_zero_limit":
+        workers["left_leg"].pos[3] = 615
+        limits["left_knee_pitch"] = (510, 800)
 
     def confirm(prompt):
         assert not any(w.arm_done.is_set() for w in workers.values())
         assert all(m.name in prompt for ms in build.boards.values() for m in ms)
         if walk:
             assert "Type WALK" in prompt and "harness" in prompt
+            assert "Zero" in prompt and "Standing" in prompt
+            if fault == "walk_moved":
+                workers["left_leg"].pos[0] += 10
             return "ARM" if fault == "walk_cancel" else "WALK"
         assert "neck_yaw" not in prompt and "ARM" in prompt and "Zero" in prompt
         if fault == "moved":
@@ -2478,9 +2555,25 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     assert not backend.armed and not build.timing_qualified
     assert yaml.safe_load(path.read_text()) == config
     if walk:
-        if fault in ("walk_cancel", "walk_no_evidence"):
+        if fault in (
+            "walk_cancel",
+            "walk_no_evidence",
+            "walk_zero_limit",
+            "walk_moved",
+        ):
             assert not any(w.arm_done.is_set() for w in workers.values())
             assert not result["passed"]
+            if fault == "walk_zero_limit":
+                assert "Calibrated zero" in result["errors"][0]
+            if fault == "walk_moved":
+                assert "moved during confirmation" in result["errors"][0]
+            return
+        if fault == "walk_zero_stuck":
+            assert result["release_verified"] and not result["passed"]
+            assert result["unverified_joints"] == {"verify_zero": ["left_hip_roll"]}
+            assert len(result["position_retries"]) == 3
+            assert len(result["ticks"]) == zero_duration
+            assert all(t["phase"] in ("zero", "verify_zero") for t in result["ticks"])
             return
         protection = {
             "walk_voltage_hard_low": "eeprom_voltage",
@@ -2499,7 +2592,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             assert event["message"] in messages
             assert event["bus"] == "left_leg" and event["joint"] == "left_hip_roll"
             assert event["id"] == config["motors"]["left_hip_roll"]["id"]
-            count = 655 if kind == "overtemperature" else 654
+            count = active_start + (25 if kind == "overtemperature" else 24)
             assert len(result["ticks"]) == count
             assert all(
                 len(trace) == count for trace in result["delivery_trace"].values()
@@ -2531,8 +2624,11 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         if fault in ("walk_voltage_hard_low", "walk_voltage_hard_high"):
             low = fault == "walk_voltage_hard_low"
             assert not result["passed"] and not result["completed"]
-            assert len(result["ticks"]) == 654
-            assert all(len(trace) == 654 for trace in result["delivery_trace"].values())
+            assert len(result["ticks"]) == active_start + 24
+            assert all(
+                len(trace) == active_start + 24
+                for trace in result["delivery_trace"].values()
+            )
             assert result["ticks"][-1]["buses"]["left_leg"]["health"][1, 1] == 12.0
             saved = json.loads(json.dumps(result, default=json_value, allow_nan=False))
             event = saved["voltage_fault"]
@@ -2583,7 +2679,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             if fault == "walk_voltage_and_heat":
                 assert not result["passed"] and "temperature" in result["errors"][0]
                 return
-        elif fault != "walk":
+        elif fault not in ("walk", "walk_displaced", "walk_zero_retry"):
             assert not result["passed"]
             expected = {
                 "walk_unverified": "Unverified standing",
@@ -2594,15 +2690,32 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 "walk_stale": "Stale encoder",
             }
             assert expected[fault] in result["errors"][0]
-            assert len(result["ticks"]) < 680
+            assert len(result["ticks"]) < active_start + 50
             return
         assert result["passed"], result["errors"]
         assert result["phase_ticks"] == {
+            "zero": zero_ticks,
+            "verify_zero": 50,
             "prepare": 330,
             "verify": 50,
             "stand": 250,
             "walk": 50,
         }
+        if fault == "walk_zero_retry":
+            assert [r["joint"] for r in result["position_retries"]] == ["left_hip_roll"]
+        if fault == "walk_displaced":
+            assert workers["left_leg"].arm_units[1] == 523
+            assert workers["right_leg"].arm_units[3] == 565
+        for role, worker in workers.items():
+            expected = [round(m.zero_unit) for m in worker.motors]
+            targets = np.array(
+                [t["target_units"][role] for t in result["ticks"][:zero_duration]]
+            )
+            assert targets[0].tolist() == worker.arm_units
+            assert np.all(targets[zero_ticks - 1 :] == expected)
+            assert np.all(np.diff(abs(targets - expected), axis=0) <= 0)
+            assert np.max(abs(np.diff(targets, axis=0))) <= 1
+            assert np.all(targets[2::2] == targets[1:-1:2])
         assert result["walk_metrics"]["action_delay_steps"] == 0
         assert result["walk_metrics"]["command"][0] == pytest.approx(0.083060336)
         active = result["ticks"][-50:]
@@ -2613,6 +2726,11 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         assert active[0]["target_units"]["left_leg"][3] > 660
         saved = json.loads(json.dumps(result, default=json_value, allow_nan=False))
         qualify_stand.assess(saved, build, contract, walk_policy=policy)
+        if fault == "walk_displaced":
+            saved["ticks"][zero_ticks - 1]["target_units"]["left_leg"][1] += 1
+            with pytest.raises(RuntimeError, match="Unexpected standing target"):
+                qualify_stand.assess(saved, build, contract, walk_policy=policy)
+            return
         if fault == "walk_low_voltage":
             assert saved["metrics"]["left_leg"]["min_voltage_v"] == 9.412
             saved["warnings"].clear()

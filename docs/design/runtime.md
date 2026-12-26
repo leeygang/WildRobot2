@@ -670,9 +670,12 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
 ```
 
 For the attended trial, use a clear, level, nonslip floor. Secure the head
-and neck at home. Start with the legs near their calibrated zeros as in
-the verified standing test. Support the torso, stop other controllers,
-power the servo buses and leave torque off.
+and neck at home. Support the torso upright, stop other controllers,
+power the servo buses and leave torque off. You do not need to position
+the 19 servos at zero by hand. Check clearance from the current pose
+through full knee extension, including the feet, arms, cables and harness.
+The controller checks joint travel. It cannot detect crossed limbs or
+obstructions along that path.
 
 ```bash
 uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
@@ -681,22 +684,32 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
 
 1. The Mac and Pi independently replay the latest passing stand for this
    robot. A newer failed stand blocks the test. They check the same
-   `stand.json` digest, policy artifacts, hardware configuration, near-zero
-   leg start, verified endpoints, command trace and torque release. The
+   `stand.json` digest, policy artifacts, hardware configuration,
+   verified endpoints, command trace and torque release. The
    launcher publishes the committed revision and repeats 1,500 read-only
    ticks at the forward command with the strict walking checks. All IMU
    samples must advance. Keep the installed `timing.qualified` unchanged.
-2. Check the measured positions, home targets and harness before typing
-   **WALK**. Press Enter to cancel. The Pi checks the pose again, then
-   approaches home at up to 6°/s. It checks home for one second and holds
-   for five. Walking starts automatically only after successful verification.
-3. The Pi resets the policy history and runs the twelve leg outputs,
+2. Check the measured positions, calibrated zeros, standing targets and
+   harness before typing **WALK**. Press Enter to cancel. The Pi reads
+   the pose again before enabling torque. If a joint moved more than five
+   encoder units during confirmation, it cancels the trial.
+3. The Pi holds each joint at its measured encoder position, then moves
+   all 19 servos to their individual `zero_unit` values from `motors.yml`.
+   This includes the reviewed hip roll and right elbow 42. A passive
+   position within installed travel but outside the policy range can move
+   only toward zero. Each command changes by at most one encoder unit
+   every two ticks (6°/s). The one-second zero check requires the last
+   three distinct readings per joint to be within five units. If any joint
+   fails, WR2 releases torque before the standing ramp. Otherwise WR2
+   moves from zero to standing at the same speed, checks home for one
+   second and holds for five. All phases proceed automatically.
+4. The Pi resets the policy history and runs the twelve leg outputs,
    including left hip roll, for 50 ticks at 50 Hz. The seven upper-body
    servos including ID 42 hold home. The command is 0.08306 m/s forward,
    zero lateral and zero yaw. Actual travel depends on contact and support.
    The actor can move a target by up to 27 encoder units
    (6.48°) per tick. Control, IMU and servo I/O all run locally on the Pi.
-4. Keep the harness in place through verified release. Ctrl-C requests a
+5. Keep the harness in place through verified release. Ctrl-C requests a
    shutdown. An SSH disconnect can be slow to propagate. Use the physical
    cutoff if motion is unsafe or torque release is uncertain.
 
@@ -706,11 +719,13 @@ path](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/policies/mjx_pol
 with zero added action delay. The trained observation history stays intact.
 The deployed actuator already receives a 20 ms move command. Its physical
 response delay remains to be measured during walking. The slower WR2
-approach uses the verified standing ramp before the handoff.
+approach follows [ToddlerBot's preparation from measured motor positions](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/policies/stand.py)
+with an additional calibrated-zero check before WR2's bent-knee stance.
 
 Review `results/runtime/qualification/<session>/walk.json` on the Mac.
 Both machines replay completed policy outputs and check the delivered
-targets. Review `walk_metrics`, `metrics`, `warnings`, `errors`,
+targets. Check `phase_ticks.zero`, `phase_ticks.verify_zero` and
+`settled_units.verify_zero` for startup. Review `walk_metrics`, `metrics`, `warnings`, `errors`,
 `release_verified` and the recorded motion before another trial. A pass
 covers execution and feedback for this short supported trial. Confirm foot
 clearance, slipping and harness loading by observation or video. The test

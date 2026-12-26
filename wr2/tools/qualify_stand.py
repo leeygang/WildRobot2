@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import yaml
 
-from wr2.sim.real_world import WalkVoltageMonitor, check_stand_bus, startup_target
+from wr2.sim.real_world import WalkVoltageMonitor, check_stand_bus
 from wr2.sensing.icm45686_imu import MAX_SAMPLE_GAP_S
 from wr2.tools.qualify_delivery import (
     HOLD,
@@ -232,12 +232,11 @@ def delivery_evidence(root, build, bundle, *, host=None, reviewed_delivery=None)
     raise ValueError("Complete and review supported delivery before suspended standing")
 
 
-def plan(backend, obs, limits, *, delivery_review=None):
-    """Check the full monotone path against the model and installed electrical stops."""
+def plan(backend, obs, limits, *, delivery_review=None, zero_first=False):
+    """Check both endpoints of every ramp against installed electrical stops."""
     c = backend.contract
-    initial = startup_target(c, obs.joint_position_rad)
+    initial, start_units = backend._start_pose(obs, zero_first=zero_first)
     home = np.array(c.observation_home_rad, dtype=float)
-    start_units = backend._target_units(initial)
     home_units = backend._target_units(home)
     # Match servo_setup and IMU zeroing: zero_unit is the measured encoder
     # position for zero joint angle. It differs from the bent-knee policy home.
@@ -263,12 +262,13 @@ def plan(backend, obs, limits, *, delivery_review=None):
                 raise RuntimeError(
                     f"{name} outside installed servo limits {low}..{high}"
                 )
-            if abs(raw - start) > TOLERANCE:
+            if abs(raw - start) > (0 if zero_first else TOLERANCE):
                 raise RuntimeError(
                     f"Reposition {name} closer to its legal range with power off"
                 )
             if (
-                delivery_review
+                not zero_first
+                and delivery_review
                 and name == delivery_review["joint"]
                 and max(abs(raw - goal), abs(start - goal), abs(zero - goal))
                 > TOLERANCE
@@ -300,20 +300,25 @@ def plan(backend, obs, limits, *, delivery_review=None):
                     math.degrees(abs(zero - goal) * c.command_resolution_rad), 2
                 ),
                 travel_deg=round(
-                    math.degrees(abs(goal - start) * c.command_resolution_rad), 2
+                    math.degrees(
+                        abs(goal - (zero if zero_first else start))
+                        * c.command_resolution_rad
+                    ),
+                    2,
                 ),
             )
+            if zero_first:
+                rows[name]["zeroing_deg"] = round(
+                    math.degrees(abs(zero - start) * c.command_resolution_rad), 2
+                )
     return initial, home, returning, rows
 
 
-def ramp_steps(c, rows, *, returning=False):
+def ramp_steps(c, rows, origin, destination):
     # Keep ToddlerBot's scaled preparation minimum, extending it for large moves.
     return TICKS_PER_STEP * max(
         math.ceil(2 * c.normalization_scale / (c.control_period_s * TICKS_PER_STEP)),
-        max(
-            abs(row["home"] - row["back" if returning else "start"])
-            for row in rows.values()
-        ),
+        max(abs(row[destination] - row[origin]) for row in rows.values()),
     )
 
 
@@ -339,19 +344,24 @@ class StandSequence:
         self.unverified = {}
         self.settled = {}
         self.outliers = {}
-        self.phases = {
-            "prepare": ramp_steps(c, self.rows),
-            "verify": HOLD,
-            "stand": math.ceil(STAND_SECONDS / c.control_period_s),
-        }
         self.prepare_only = prepare_only
+        # "back" is the recorded calibrated zero for both walking and standing.
+        self.phases = {}
+        if prepare_only:
+            self.phases["zero"] = ramp_steps(c, self.rows, "start", "back")
+            self.phases["verify_zero"] = HOLD
+        self.phases["prepare"] = ramp_steps(
+            c, self.rows, "back" if prepare_only else "start", "home"
+        )
+        self.phases["verify"] = HOLD
+        self.phases["stand"] = math.ceil(STAND_SECONDS / c.control_period_s)
         if not prepare_only:
-            self.phases["return"] = ramp_steps(c, self.rows, returning=True)
+            self.phases["return"] = ramp_steps(c, self.rows, "home", "back")
             self.phases["settle"] = HOLD
 
     def schedule(self):
         for phase, count in self.phases.items():
-            if phase in ("verify", "settle"):
+            if phase in ("verify_zero", "verify", "settle"):
                 self.windows.clear()
             for index in range(1, count + 1):
                 yield phase, index
@@ -369,9 +379,10 @@ class StandSequence:
         age = float(state["position_age_s"][j])
         target = self.targets[name]
         error = abs(raw - target)
-        protect_home = name == self.reviewed or (
-            name == RIGHT_ELBOW and phase in ("stand", "return", "settle")
-        )
+        protect_home = (
+            name == self.reviewed
+            and (not self.prepare_only or phase in ("verify", "stand"))
+        ) or (name == RIGHT_ELBOW and phase in ("stand", "return", "settle"))
         if age > limit:
             kind, detail = "encoder_age", f"encoder age {age * 1000:.2f} ms"
         elif max(state["health_age_s"][j]) > self.timing["max_health_age_s"]:
@@ -435,10 +446,10 @@ class StandSequence:
                     tick=tick,
                 )
         # Home verification and hold share one retry budget per joint.
-        key = (name, phase == "settle")
+        key = (name, phase in ("verify_zero", "settle"))
         if (
             not can_retry
-            or name in self.protected
+            or (phase != "verify_zero" and name in self.protected)
             or len(window) < STABLE_READINGS
             or any(abs(v - goal) <= TOLERANCE for v in window)
             or self.retry_counts[key] >= VERIFY_RETRIES
@@ -474,12 +485,12 @@ class StandSequence:
             median(readings) if complete else None
         )
         misses = sum(abs(v - goal) > TOLERANCE for v in readings)
-        allowed = int(phase != "settle" and name not in self.protected)
+        allowed = int(phase in ("verify", "stand") and name not in self.protected)
         if not complete or misses > allowed:
             self.unverified.setdefault(phase, []).append(name)
             self.warning(
                 "unverified",
-                f"{phase} unverified for {name}. Continuing the diagnostic.",
+                f"{phase} unverified for {name} at target {goal}.",
                 joint=name,
                 phase=phase,
                 tick=tick,
@@ -498,8 +509,8 @@ class StandSequence:
 
     def step(self, phase, index, tick, buses):
         count = self.phases[phase]
-        moving = phase in ("prepare", "return")
-        returning = phase in ("return", "settle")
+        moving = phase in ("zero", "prepare", "return")
+        to_zero = phase in ("zero", "verify_zero", "return", "settle")
         resend = []
         for role, motors in self.build.boards.items():
             state = buses[role]
@@ -529,12 +540,16 @@ class StandSequence:
                 fresh = stamp > self.last_stamp.get(name, -math.inf)
                 self.last_stamp[name] = stamp
                 previous = self.targets[name]
-                goal = row["back" if returning else "home"]
+                goal = row["back" if to_zero else "home"]
                 if self._hold_joint(motor, state, j, raw, pending, limit, phase, tick):
                     self.windows[name].clear()
                 elif moving:
                     if index % TICKS_PER_STEP == 0:
-                        origin = row["home" if returning else "start"]
+                        origin = row["start"]
+                        if phase == "return":
+                            origin = row["home"]
+                        elif phase == "prepare" and self.prepare_only:
+                            origin = row["back"]
                         nominal = round(origin + (goal - origin) * index / count)
                         # During return, never chase a missed home position.
                         if (nominal - previous) * (goal - previous) > 0:
@@ -634,39 +649,46 @@ def exercise(
     backend.start()
     backend.wait_ready()
     _, _, _, before = plan(
-        backend, checked_feedback(backend), limits, delivery_review=delivery_review
+        backend,
+        checked_feedback(backend),
+        limits,
+        delivery_review=delivery_review,
+        zero_first=walking,
     )
     report["preview"] = before
-    steps = ramp_steps(c, before)
-    return_steps = ramp_steps(c, before, returning=True)
+    zero_home_steps = ramp_steps(c, before, "back", "home")
     if walking:
-        prompt = qualify_walk.preview(c, report, before, steps)
+        prompt = qualify_walk.preview(
+            c, report, before, ramp_steps(c, before, "start", "back"), zero_home_steps
+        )
     else:
-        prompt = notice + preview(before, period, steps, hold, return_steps)
+        prompt = notice + preview(
+            before,
+            period,
+            ramp_steps(c, before, "start", "home"),
+            hold,
+            zero_home_steps,
+        )
     if confirm(prompt).strip() != ("WALK" if walking else "ARM"):
         raise RuntimeError("Cancelled before torque enable")
     obs = checked_feedback(backend)
-    start, _, _, rows = plan(backend, obs, limits, delivery_review=delivery_review)
+    start, _, _, rows = plan(
+        backend, obs, limits, delivery_review=delivery_review, zero_first=walking
+    )
     for name, row in rows.items():
-        if walking and c.actuator_names.index(name) in c.active_indices:
-            low, high = sorted((row["home"], row["back"]))
-            if not low - TOLERANCE <= row["start"] <= high + TOLERANCE:
-                raise RuntimeError(
-                    f"Start {name} between calibrated zero and standing home. No torque enabled"
-                )
         if abs(row["measured"] - before[name]["measured"]) > TOLERANCE:
             raise RuntimeError(f"{name} moved during confirmation. No torque enabled")
-    steps = ramp_steps(c, rows)
+    report["joints"] = rows
+    sequence = StandSequence(backend.build, c, report, warn, prepare_only=walking)
     report.update(
-        joints=rows,
-        ramp_ticks=steps,
-        return_ticks=0 if walking else return_steps,
+        ramp_ticks=sequence.phases["prepare"],
+        return_ticks=sequence.phases.get("return", 0),
         verify_ticks=HOLD,
         hold_ticks=hold,
         return_hold_ticks=0 if walking else HOLD,
     )
-    sequence = StandSequence(backend.build, c, report, warn, prepare_only=walking)
     if walking:
+        report.update(zero_ticks=sequence.phases["zero"], zero_verify_ticks=HOLD)
         walk_voltage = WalkVoltageMonitor(
             backend.build, c.voltage_range_v, voltage_limits, sequence.warning
         )
@@ -686,7 +708,7 @@ def exercise(
             worker.position_check = StandEncoderCheck(
                 limits, sequence.protected, report["encoder_events"], period
             )
-    backend._hold_start_pose(obs)
+    backend._hold_start_pose(obs, zero_first=walking)
     report["all_torque_enabled"] = True
     ticks = report["ticks"]
     checked = dict.fromkeys(backend.workers, 0)
@@ -727,13 +749,18 @@ def exercise(
             )
         last_sample = sample
         resend = sequence.step(phase, index, tick, diag["buses"])
-        for motor, j in joints:
-            target[j] = motor.radians(
-                sequence.targets[motor.name], c.command_resolution_rad
-            )
+        zeroing = phase in ("zero", "verify_zero")
+        if not zeroing:
+            for motor, j in joints:
+                target[j] = motor.radians(
+                    sequence.targets[motor.name], c.command_resolution_rad
+                )
         if clock() - begin > timing["command_timeout_s"]:
             raise RuntimeError("Standing command watchdog expired before submission")
-        backend.write_joint_targets(target, retry_joints=resend)
+        if zeroing:
+            backend.write_zero_step(sequence.targets, retry_joints=resend)
+        else:
+            backend.write_joint_targets(target, retry_joints=resend)
         diag.update(
             phase=phase,
             tick_s=begin,
@@ -741,6 +768,11 @@ def exercise(
             tilt_rad=float(np.arccos(np.clip(-obs.projected_gravity_torso[2], -1, 1))),
         )
         ticks.append(diag)
+        if "verify_zero" in sequence.unverified:
+            failed = ", ".join(sequence.unverified["verify_zero"])
+            raise RuntimeError(
+                f"Zero not verified for {failed}. Standing and walking withheld."
+            )
         finish_tick(begin, period, timing["command_timeout_s"], clock, sleep)
     if walking:
         qualify_walk.active(
@@ -791,7 +823,7 @@ def assess(report, build, c, *, walk_policy=None):
                 or not all(
                     low <= row[k] <= high for k in ("measured", "start", "home", "back")
                 )
-                or abs(row["measured"] - row["start"]) > TOLERANCE
+                or abs(row["measured"] - row["start"]) > (0 if walking else TOLERANCE)
             ):
                 raise RuntimeError(f"Incorrect standing plan for {name}")
     retry_writes = defaultdict(dict)

@@ -304,6 +304,7 @@ def run(
             manifest["delivery_command"].extend(["--walk", evidence["stand_sha256"]])
             manifest["supported_walk"] = dict(
                 **evidence,
+                startup="Measured pose → calibrated zero → verified standing → walking",
                 command=forward,
                 action_delay_steps=0,
                 ticks=qualify_walk.WALK_TICKS,
@@ -421,6 +422,7 @@ def run(
     if walk:
         print(
             f"Matched standing test {evidence['stand_session']}. Fit the overhead harness before confirming. "
+            "WR2 will straighten its legs to calibrated zero before moving to standing. "
             "WR2 will release torque after one second of walking or on a fault.",
             flush=True,
         )
@@ -557,7 +559,7 @@ def main():
     motion.add_argument(
         "--walk",
         action="store_true",
-        help="After verified standing and strict read-only timing, offer 50 supported forward policy ticks",
+        help="After preflight, zero all 19 servos, verify standing and run 50 supported forward policy ticks",
     )
     motion.add_argument(
         "--elbows",
