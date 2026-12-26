@@ -82,6 +82,37 @@ class ServoVoltageError(RuntimeError):
         )
 
 
+class ServoStateError(RuntimeError):
+    """Keep the sample that triggered thermal or torque protection."""
+
+    def __init__(self, role, motors, state, checked_s, *, temperature_limit=None):
+        hot = temperature_limit is not None
+        field = 0 if hot else 2
+        self.kind = "overtemperature" if hot else "torque_loss"
+        self.readings = []
+        values = state["health"][:, field]
+        affected = values >= temperature_limit if hot else values != 1
+        for i in np.flatnonzero(affected):
+            motor = motors[i]
+            reading = dict(
+                id=motor.servo_id,
+                joint=motor.name,
+                bus=role,
+                sample_s=float(state["health_time_s"][i, field]),
+                checked_s=checked_s,
+            )
+            if hot:
+                reading.update(
+                    temperature_c=float(values[i]), limit_c=temperature_limit
+                )
+            else:
+                reading["torque_on"] = bool(values[i])
+            self.readings.append(reading)
+        reason = "Servo temperature shutdown" if hot else "Unexpected torque disable"
+        joints = ", ".join(f"{r['joint']} (ID {r['id']})" for r in self.readings)
+        super().__init__(f"{reason} on {role}: {joints}")
+
+
 class WalkVoltageMonitor:
     """Use each installed servo's protection limits during the attended walk."""
 
@@ -381,7 +412,13 @@ class RealWorld:
             ):
                 raise RuntimeError(f"Missing or stale servo health on {role}")
             if np.any(health[:, 0] >= c.temperature_shutdown_c):
-                raise RuntimeError(f"Servo temperature shutdown on {role}")
+                raise ServoStateError(
+                    role,
+                    worker.motors,
+                    state,
+                    now,
+                    temperature_limit=c.temperature_shutdown_c,
+                )
             state["health_age_s"] = health_ages
             if self.armed and walk_voltage is not None:
                 walk_voltage.check(role, worker.motors, state)
@@ -392,7 +429,7 @@ class RealWorld:
                     role, worker.motors, state, now, c.voltage_range_v
                 )
             if self.armed and np.any(health[:, 2] != 1):
-                raise RuntimeError(f"Unexpected torque disable on {role}")
+                raise ServoStateError(role, worker.motors, state, now)
             for i, motor in enumerate(worker.motors):
                 index = self.actuator_names.index(motor.name)
                 position[index] = motor.radians(
@@ -536,7 +573,7 @@ class RealWorld:
                 worker.submit(values)
         self.last_diagnostics["target_units"] = commands
 
-    def close(self):
+    def close(self, *, after_release=None):
         errors = []
         for worker in self.workers.values():
             worker.stop()
@@ -545,10 +582,14 @@ class RealWorld:
                 worker.join()
             except Exception as exc:
                 errors.append(str(exc))
-        try:
-            self.imu.close()
-        except Exception as exc:
-            errors.append(str(exc))
         self.armed = False
+        try:
+            if not errors and after_release is not None:
+                after_release(self.imu)
+        finally:
+            try:
+                self.imu.close()
+            except Exception as exc:
+                errors.append(str(exc))
         if errors:
             raise RuntimeError("; ".join(errors))
