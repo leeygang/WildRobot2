@@ -1,4 +1,4 @@
-"""Attended, feet-clear WR2 standing qualification. No policy actions or walking enable."""
+"""Attended standing and the shared preparation for a supported walking trial."""
 
 from collections import defaultdict, deque
 import json
@@ -320,7 +320,7 @@ def ramp_steps(c, rows, *, returning=False):
 class StandSequence:
     """One fixed schedule for the live trial and the offline diagnostic replay."""
 
-    def __init__(self, build, c, report, warn=None):
+    def __init__(self, build, c, report, warn=None, *, prepare_only=False):
         self.build = build
         self.rows = report["joints"]
         self.limits = report["limits"]
@@ -343,9 +343,11 @@ class StandSequence:
             "prepare": ramp_steps(c, self.rows),
             "verify": HOLD,
             "stand": math.ceil(STAND_SECONDS / c.control_period_s),
-            "return": ramp_steps(c, self.rows, returning=True),
-            "settle": HOLD,
         }
+        self.prepare_only = prepare_only
+        if not prepare_only:
+            self.phases["return"] = ramp_steps(c, self.rows, returning=True)
+            self.phases["settle"] = HOLD
 
     def schedule(self):
         for phase, count in self.phases.items():
@@ -502,7 +504,12 @@ class StandSequence:
         for role, motors in self.build.boards.items():
             state = buses[role]
             limit = self.timing["max_position_age_s"][role]
-            check_stand_bus(role, state, limit)
+            if not self.prepare_only:
+                check_stand_bus(role, state, limit)
+            elif max(state["position_age_s"]) > limit:
+                raise RuntimeError(
+                    f"Stale feedback during walking preparation on {role}"
+                )
             # The worker only accepts retries when every target on this bus
             # is unchanged. JSON object keys become strings on the Mac.
             sent = {int(k): v for k, v in state.get("sent_units", {}).items()}
@@ -578,6 +585,9 @@ def exercise(
     *,
     delivery_session,
     delivery_review=None,
+    walk_policy=None,
+    stand_session=None,
+    stand_sha256=None,
     confirm=input,
     warn=None,
     clock=time.monotonic,
@@ -608,6 +618,16 @@ def exercise(
             f"on {delivery_review['joint']}. Prior pass {delivery_session}.\n"
             f"Deviation over {TOLERANCE} units will isolate this joint and generate a warning.\n"
         )
+    walking = walk_policy is not None
+    if walking:
+        from wr2.tools import qualify_walk
+
+        report.update(
+            scope="One harness-supported forward policy trial. No independent balance qualification.",
+            return_pose=None,
+            stand_session=stand_session,
+            stand_sha256=stand_sha256,
+        )
     backend.start()
     backend.wait_ready()
     _, _, _, before = plan(
@@ -616,26 +636,33 @@ def exercise(
     report["preview"] = before
     steps = ramp_steps(c, before)
     return_steps = ramp_steps(c, before, returning=True)
-    if (
-        confirm(notice + preview(before, period, steps, hold, return_steps)).strip()
-        != "ARM"
-    ):
+    if walking:
+        prompt = qualify_walk.preview(c, report, before, steps)
+    else:
+        prompt = notice + preview(before, period, steps, hold, return_steps)
+    if confirm(prompt).strip() != ("WALK" if walking else "ARM"):
         raise RuntimeError("Cancelled before torque enable")
     obs = checked_feedback(backend)
     start, _, _, rows = plan(backend, obs, limits, delivery_review=delivery_review)
     for name, row in rows.items():
+        if walking and c.actuator_names.index(name) in c.active_indices:
+            low, high = sorted((row["home"], row["back"]))
+            if not low - TOLERANCE <= row["start"] <= high + TOLERANCE:
+                raise RuntimeError(
+                    f"Start {name} between calibrated zero and standing home. No torque enabled"
+                )
         if abs(row["measured"] - before[name]["measured"]) > TOLERANCE:
             raise RuntimeError(f"{name} moved during confirmation. No torque enabled")
     steps = ramp_steps(c, rows)
     report.update(
         joints=rows,
         ramp_ticks=steps,
-        return_ticks=return_steps,
+        return_ticks=0 if walking else return_steps,
         verify_ticks=HOLD,
         hold_ticks=hold,
-        return_hold_ticks=HOLD,
+        return_hold_ticks=0 if walking else HOLD,
     )
-    sequence = StandSequence(backend.build, c, report, warn)
+    sequence = StandSequence(backend.build, c, report, warn, prepare_only=walking)
     report.update(
         settled_units=sequence.settled,
         warnings=sequence.warnings,
@@ -646,9 +673,10 @@ def exercise(
     )
     for worker in backend.workers.values():
         worker.delivery_trace = []
-        worker.position_check = StandEncoderCheck(
-            limits, sequence.protected, report["encoder_events"], period
-        )
+        if not walking:
+            worker.position_check = StandEncoderCheck(
+                limits, sequence.protected, report["encoder_events"], period
+            )
     backend._hold_start_pose(obs)
     report["all_torque_enabled"] = True
     ticks = report["ticks"]
@@ -665,7 +693,7 @@ def exercise(
         tick = len(ticks)
         if ticks and begin - ticks[-1]["tick_s"] > deadline:
             sequence.warning("late_tick", f"Late {phase} tick {tick}.", tick=tick)
-        obs = checked_feedback(backend, suspended_stand=True)
+        obs = checked_feedback(backend, suspended_stand=not walking)
         diag = backend.last_diagnostics
         for role, worker in backend.workers.items():
             end = len(worker.delivery_trace)
@@ -703,15 +731,22 @@ def exercise(
         )
         ticks.append(diag)
         finish_tick(begin, period, timing["command_timeout_s"], clock, sleep)
+    if walking:
+        qualify_walk.active(backend, walk_policy, report, clock=clock, sleep=sleep)
 
 
-def assess(report, build, c):
+def assess(report, build, c, *, walk_policy=None):
     """Replay the fixed, bounded schedule. Completion and verification are distinct."""
     ticks = report["ticks"]
     timing = build.config["timing"]
-    sequence = StandSequence(build, c, report)
-    if len(ticks) != sum(sequence.phases.values()):
-        raise RuntimeError("Incomplete suspended standing sequence")
+    walking = walk_policy is not None
+    sequence = StandSequence(build, c, report, prepare_only=walking)
+    prep_ticks = sum(sequence.phases.values())
+    if walking:
+        from wr2.tools import qualify_walk
+
+    if len(ticks) != prep_ticks + (qualify_walk.WALK_TICKS if walking else 0):
+        raise RuntimeError("Incomplete motion sequence")
     for event in report["encoder_events"]:
         if event["decision"] == "hold_joint":
             continue
@@ -778,7 +813,12 @@ def assess(report, build, c):
             w for w in report["warnings"] if w["kind"] == kind
         ]:
             raise RuntimeError(f"Inconsistent encoder warnings ({kind})")
-    report["phase_ticks"] = sequence.phases
+    report["phase_ticks"] = sequence.phases.copy()
+    if walking:
+        if sequence.unverified:
+            raise RuntimeError("Walking began without verified standing")
+        qualify_walk.verify(report, build, walk_policy)
+        report["phase_ticks"]["walk"] = qualify_walk.WALK_TICKS
     tick_times = [t["tick_s"] for t in ticks]
     intervals = np.diff(tick_times)
     report["max_tick_interval_s"] = float(intervals.max())
@@ -830,8 +870,14 @@ def assess(report, build, c):
         starts = [report["joints"][m.name]["start"] for m in motors]
         prior = np.vstack((starts, commands[:-1]))
         changes = commands - prior
-        if np.abs(changes).max() > 1:
+        if np.abs(changes[:prep_ticks]).max() > 1:
             raise RuntimeError(f"Standing command step exceeds one unit on {role}")
+        if (
+            walking
+            and np.abs(changes[prep_ticks:]).max() * c.command_resolution_rad
+            > c.max_target_step_rad + 1e-7
+        ):
+            raise RuntimeError(f"Walking command step exceeds policy limit on {role}")
         previous = np.array(starts)
         for i, batch in zip(submitted, batches):
             ids = retry_writes[role].get(i, ())
