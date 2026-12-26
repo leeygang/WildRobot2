@@ -48,12 +48,29 @@ def summarize(path, build, contract, steps=STEPS, *, stand=False, walk=False):
     events = [r["event"] for r in rows]
     ticks = [r for r in rows if r["event"] == "tick"]
     diagnostics = {}
+    if walk and ticks:
+        start = ticks[0]["time_s"]
+        end = next(
+            (
+                r["time_s"]
+                for r in rows
+                if r["event"] in ("complete", "fault") and "time_s" in r
+            ),
+            ticks[-1]["time_s"],
+        )
+        diagnostics["read_only_stage"] = dict(
+            start_s=start,
+            end_s=end,
+            elapsed_s=end - start,
+            planned_ticks=steps,
+            completed_ticks=len(ticks),
+        )
     for row in rows:
         if row["event"] == "fault":
             for name in ("imu_fault", "imu_poll", "voltage_fault"):
                 if name in row:
                     diagnostics[name] = row[name]
-            if diagnostics:
+            if diagnostics and "time_s" in row:
                 diagnostics["fault_time_s"] = row["time_s"]
         if "imu_timing_events" in row:
             diagnostics["imu_timing_events"] = row["imu_timing_events"]
@@ -340,6 +357,11 @@ def run(
         f"Read-only run on {remote.target}. Support WR2, power the servos and stop other controllers.",
         flush=True,
     )
+    if walk:
+        print(
+            f"[deploy] START  Prepare {sha[:8]} and match the Pi hardware to the standing record.",
+            flush=True,
+        )
     launcher.prepare_pi(remote, local, manifest)
     # Pin the actual Pi configuration without modifying the installed file.
     remote.python(
@@ -380,7 +402,14 @@ def run(
         "run_config.json",
     ):
         remote.copy(bundle.root / name, str(output / "bundle" / name))
-    print(f"Collecting {STEPS} ticks. Local results in {local}", flush=True)
+    if walk:
+        print(
+            f"[deploy] DONE  Policy and hardware snapshot ready. Local results in {local}\n"
+            f"[read_only] START  {STEPS} ticks at 50 Hz, about {STEPS / 50:g} s. Live sensors and inference, torque off.",
+            flush=True,
+        )
+    else:
+        print(f"Collecting {STEPS} ticks. Local results in {local}", flush=True)
     status = subprocess.run(
         [
             "ssh",
@@ -405,6 +434,15 @@ def run(
     if status:
         result["passed"] = False
         result["errors"].append(f"Pi command exited with status {status}")
+    if walk:
+        stage = result.get("read_only_stage")
+        detail = ""
+        if stage:
+            detail = f"  {stage['completed_ticks']}/{STEPS} ticks, {stage['elapsed_s']:.2f} s"
+        print(
+            f"[read_only] {'PASSED' if result['passed'] else 'FAILED'}{detail}",
+            flush=True,
+        )
     write_json(local / "summary.json", result)
     print(json.dumps(result, indent=2))
     for warning in result.get("warnings", []):
@@ -454,6 +492,8 @@ def run(
         if elbows
         else "delivery.json"
     )
+    if walk:
+        print("[collect] START  Download walk.json from the Pi.", flush=True)
     if (
         remote.python(
             "from pathlib import Path; import sys; p=Path(sys.argv[1]); print(int(p.is_file() and p.stat().st_size>0))",
@@ -466,6 +506,8 @@ def run(
         )
     remote.copy(path, str(output / path.name), download=True)
     report = json.loads(path.read_text())
+    if walk:
+        print(f"[collect] DONE  Saved {path}", flush=True)
     if "post_release_imu" in report:
         print(
             f"Recorded {len(report['post_release_imu'])} IMU samples after torque release."
@@ -499,6 +541,11 @@ def run(
         from wr2.tools.qualify_stand import assess
 
         try:
+            if walk:
+                print(
+                    "[Mac replay] START  Check the policy outputs and servo commands.",
+                    flush=True,
+                )
             if (walk or reviewed_delivery is not None) and any(
                 report.get(k, {}) != value for k, value in evidence.items()
             ):
@@ -514,6 +561,8 @@ def run(
             raise LoopError(
                 f"Motion trace verification failed for {path}. {exc}"
             ) from exc
+        if walk:
+            print("[Mac replay] DONE  Walking trace verified.", flush=True)
         if not report["passed"]:
             print(
                 "WARNING Diagnostic completed with incomplete verification. Review stand.json before further motion."
@@ -530,6 +579,7 @@ def run(
                     "samples",
                     "strokes",
                     "post_release_imu",
+                    "stages",
                 )
             },
             indent=2,

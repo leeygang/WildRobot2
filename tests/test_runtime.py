@@ -1640,7 +1640,7 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
     ],
 )
 def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
-    tmp_path, monkeypatch, request_motion, passed, launch
+    tmp_path, monkeypatch, capsys, request_motion, passed, launch
 ):
     from wr2.tools import qualify_runtime as runtime
 
@@ -1748,6 +1748,11 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
     )
     if request_motion == "walk":
         assert "--action-delay-steps 0 --command 0.08306 0 0" in calls[0][-1]
+        output = capsys.readouterr().out
+        assert "[deploy] START" in output and "[read_only] START" in output
+        assert ("[read_only] PASSED" if passed else "[read_only] FAILED") in output
+        assert ("[collect] DONE" in output) == launch
+        assert ("[Mac replay] DONE" in output) == launch
     if launch:
         assert "-t" in calls[1] and "wr2.tools.qualify_delivery" in calls[1][-1]
         assert ("--elbows" in calls[1][-1]) == (request_motion == "elbows")
@@ -1863,7 +1868,11 @@ def test_read_only_qualification_requires_real_feedback_and_complete_log(
     rows[0]["action_delay_steps"] = 0
     for t in rows[1:5]:
         t["command"] = [0.1 * contract.normalization_scale, 0.0, 0.0]
-    assert check(rows, walk=True)["passed"]
+    walking = check(rows, walk=True)
+    assert walking["passed"]
+    assert walking["read_only_stage"] == dict(
+        start_s=0, end_s=0.08, elapsed_s=0.08, planned_ticks=4, completed_ticks=4
+    )
     rows[0]["action_delay_steps"] = 1
     assert not check(rows, walk=True)["passed"]
     rows[0]["action_delay_steps"] = 0
@@ -2535,12 +2544,14 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     policy = WalkPolicy(
         contract, SimpleNamespace(predict=predict), action_delay_steps=0
     )
+    progress = []
     result = qualify_delivery.run_check(
         backend,
         policy if walk else None,
         limits,
         stand=not walk,
         walk=walk,
+        progress=progress.append,
         voltage_limits={name: (9.0, 13.0) for name in limits} if walk else None,
         stand_session="verified" if walk else None,
         stand_sha256="matching" if walk and fault != "walk_no_evidence" else None,
@@ -2554,7 +2565,19 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     assert all(w.closed and not w.armed for w in workers.values())
     assert not backend.armed and not build.timing_qualified
     assert yaml.safe_load(path.read_text()) == config
+    if not walk:
+        assert not progress and "stages" not in result
     if walk:
+        stages = {stage["stage"]: stage for stage in result["stages"]}
+        for name, stage in stages.items():
+            assert stage["elapsed_s"] == pytest.approx(
+                stage["end_s"] - stage["start_s"]
+            )
+            assert any(line.startswith(f"[{name}] START") for line in progress)
+            assert any(
+                line.startswith(f"[{name}] {stage['status'].upper()}")
+                for line in progress
+            )
         if fault in (
             "walk_cancel",
             "walk_no_evidence",
@@ -2563,6 +2586,10 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         ):
             assert not any(w.arm_done.is_set() for w in workers.values())
             assert not result["passed"]
+            assert "arm" not in stages and "walk" not in stages
+            assert stages["close"]["status"] == "done"
+            if fault == "walk_cancel":
+                assert stages["confirm"]["status"] == "cancelled"
             if fault == "walk_zero_limit":
                 assert "Calibrated zero" in result["errors"][0]
             if fault == "walk_moved":
@@ -2570,6 +2597,8 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             return
         if fault == "walk_zero_stuck":
             assert result["release_verified"] and not result["passed"]
+            assert stages["verify_zero"]["status"] == "failed"
+            assert "prepare" not in stages and "walk" not in stages
             assert result["unverified_joints"] == {"verify_zero": ["left_hip_roll"]}
             assert len(result["position_retries"]) == 3
             assert len(result["ticks"]) == zero_duration
@@ -2594,15 +2623,26 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             assert event["id"] == config["motors"]["left_hip_roll"]["id"]
             count = active_start + (25 if kind == "overtemperature" else 24)
             assert len(result["ticks"]) == count
+            assert stages["walk"]["status"] == "failed"
+            assert stages["walk"]["completed_ticks"] == count - active_start
+            assert stages["walk"]["planned_ticks"] == 50
+            assert "left_hip_roll" in stages["walk"]["reason"]
+            assert "replay" not in stages
             assert all(
                 len(trace) == count for trace in result["delivery_trace"].values()
             )
             if fault == "walk_torque_unverified_release":
                 assert not result["release_verified"]
+                assert stages["release"]["status"] == "failed"
+                assert "post_release_imu" not in stages
                 assert "post_release_imu" not in result
                 assert any("Unload unverified" in err for err in result["errors"])
                 return
             assert result["release_verified"]
+            assert stages["release"]["status"] == "done"
+            assert stages["post_release_imu"]["status"] == (
+                "failed" if fault == "walk_torque_imu_failure" else "done"
+            )
             tail = result["post_release_imu"]
             if fault == "walk_torque_imu_failure":
                 assert tail == []
@@ -2693,6 +2733,28 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             assert len(result["ticks"]) < active_start + 50
             return
         assert result["passed"], result["errors"]
+        assert list(stages) == [
+            "startup",
+            "confirm",
+            "arm",
+            "zero",
+            "verify_zero",
+            "prepare",
+            "verify",
+            "stand",
+            "walk",
+            "release",
+            "replay",
+        ]
+        assert all(s["status"] == "done" for s in stages.values())
+        for name, count in result["phase_ticks"].items():
+            stage = stages[name]
+            assert stage["completed_ticks"] == stage["planned_ticks"] == count
+            assert stage["elapsed_s"] == pytest.approx(
+                count * contract.control_period_s
+            )
+            assert result["ticks"][stage["start_tick"]]["phase"] == name
+        assert any("[walk] DONE  50/50 ticks, 1.00 s" in msg for msg in progress)
         assert result["phase_ticks"] == {
             "zero": zero_ticks,
             "verify_zero": 50,

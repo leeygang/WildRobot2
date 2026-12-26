@@ -505,6 +505,7 @@ def run_check(
     hold_42=False,
     stand=False,
     walk=False,
+    progress=None,
     **kwargs,
 ):
     report = dict(
@@ -516,6 +517,7 @@ def run_check(
         shutdown_complete=False,
     )
     after_release = None
+    stages = None
     try:
         try:
             if sum((stand, elbows, hold_42, walk)) > 1:
@@ -523,6 +525,15 @@ def run_check(
             if stand or walk:
                 from wr2.tools import qualify_stand
 
+                if walk:
+                    from wr2.tools import qualify_walk
+
+                    stages = qualify_walk.WalkStages(
+                        report,
+                        backend.control_period_s,
+                        kwargs.get("clock", time.monotonic),
+                        progress,
+                    )
                 if walk and (
                     policy is None
                     or policy.action_delay_steps != 0
@@ -536,6 +547,7 @@ def run_check(
                     limits,
                     report,
                     walk_policy=policy if walk else None,
+                    stages=stages,
                     **kwargs,
                 )
             elif elbows:
@@ -544,32 +556,48 @@ def run_check(
                 elbow_comparison.exercise(backend, limits, report, **kwargs)
             else:
                 exercise(backend, policy, limits, report, hold_42=hold_42, **kwargs)
-        except (ServoVoltageError, ServoStateError) as exc:
+        except (Exception, KeyboardInterrupt) as exc:
+            if stages:
+                stages.finish("failed", str(exc) or type(exc).__name__)
             if isinstance(exc, ServoVoltageError):
                 report["voltage_fault"] = exc.details
-            if walk and report["all_torque_enabled"]:
-                from wr2.tools import qualify_walk
-
+            if (
+                walk
+                and report["all_torque_enabled"]
+                and isinstance(exc, (ServoVoltageError, ServoStateError))
+            ):
                 qualify_walk.protection_warning(exc, report, kwargs.get("warn"))
 
                 def after_release(imu):
+                    stages.begin("post_release_imu", detail="Up to 1 s.")
                     qualify_walk.record_after_release(
                         imu,
                         report,
                         clock=kwargs.get("clock", time.monotonic),
                         sleep=kwargs.get("sleep", time.sleep),
                     )
+                    if "post_release_imu_error" in report:
+                        stages.finish("failed", report["post_release_imu_error"])
 
             raise
         finally:
             try:
-                report["shutdown_requested_s"] = time.monotonic()
-                if after_release is None:
-                    backend.close()
-                else:
-                    backend.close(after_release=after_release)
-                report["shutdown_complete_s"] = time.monotonic()
-                report["shutdown_complete"] = True
+                try:
+                    if stages:
+                        stages.begin(
+                            "release" if report["all_torque_enabled"] else "close"
+                        )
+                finally:
+                    # A logging error must never prevent torque release.
+                    report["shutdown_requested_s"] = time.monotonic()
+                    if after_release is None:
+                        backend.close()
+                    else:
+                        backend.close(after_release=after_release)
+                    report["shutdown_complete_s"] = time.monotonic()
+                    report["shutdown_complete"] = True
+                if stages:
+                    stages.finish()
             finally:
                 report["delivery_trace"] = {
                     role: w.delivery_trace for role, w in backend.workers.items()
@@ -578,6 +606,8 @@ def run_check(
             if worker.error:
                 raise RuntimeError(worker.error)
         if stand or walk:
+            if stages:
+                stages.begin("replay")
             qualify_stand.assess(
                 report,
                 backend.build,
@@ -588,6 +618,8 @@ def run_check(
             assess(backend, report)
     except (Exception, KeyboardInterrupt) as exc:
         report["errors"].append(str(exc) or type(exc).__name__)
+        if stages:
+            stages.finish("failed", report["errors"][-1])
     report["release_verified"] = (
         report["all_torque_enabled"] and report["shutdown_complete"]
     )
@@ -636,6 +668,8 @@ def run_check(
             and report["pose_verified"]
             and report["command_trace_verified"]
         )
+        if stages:
+            stages.finish("done" if report["passed"] else "unverified")
     return report
 
 
@@ -675,9 +709,13 @@ def main():
     output = nullcontext()
     if walk:
         from wr2.tools import qualify_walk
-        from wr2.tools.stand_feedback import warning_stream
+        from wr2.tools.stand_feedback import terminal_stream
 
-        output = warning_stream()
+        output = terminal_stream()
+        print(
+            "[Pi] Checking standing evidence and servo limits with torque off.",
+            flush=True,
+        )
         options = qualify_walk.evidence(session.parent, build, bundle)
         if options["stand_sha256"] != args.walk:
             parser.error(
@@ -727,9 +765,19 @@ def main():
         if args.elbows
         else "delivery.json"
     )
-    with path.open("x") as stream, output as warn:
-        if args.stand or walk:
-            options["warn"] = warn
+    with path.open("x") as stream, output as send:
+        if walk:
+
+            def confirm(prompt):
+                # Queue the prompt behind startup messages so it stays readable.
+                send(prompt.rstrip())
+                return input()
+
+            options["confirm"] = confirm
+            options["warn"] = lambda message: send(f"WARNING {message}")
+            options["progress"] = send
+        elif args.stand:
+            options["warn"] = send
         result = run_check(
             RealWorld(bundle.contract, build),
             policy,
