@@ -25,6 +25,16 @@ def test_standing_warnings_reach_terminal(capsys):
     assert "WARNING left_hip_pitch encoder age 103.39 ms" in capsys.readouterr().out
 
 
+def test_walk_output_preserves_stage_and_warning_order(capsys):
+    from wr2.tools.stand_feedback import terminal_stream
+
+    lines = ["[walk] START", "WARNING low voltage", "[walk] FAILED", "[release] START"]
+    with terminal_stream() as send:
+        for line in lines:
+            send(line)
+    assert capsys.readouterr().out.splitlines() == lines
+
+
 class Wire:
     def __init__(self, values):
         self.values = deque(values)

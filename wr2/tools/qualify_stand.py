@@ -604,6 +604,7 @@ def exercise(
     voltage_limits=None,
     stand_session=None,
     stand_sha256=None,
+    stages=None,
     confirm=input,
     warn=None,
     clock=time.monotonic,
@@ -639,6 +640,7 @@ def exercise(
     if walking:
         from wr2.tools import qualify_walk
 
+        stages.begin("startup")
         report.update(
             scope="One harness-supported forward policy trial. No independent balance qualification.",
             return_pose=None,
@@ -658,6 +660,7 @@ def exercise(
     report["preview"] = before
     zero_home_steps = ramp_steps(c, before, "back", "home")
     if walking:
+        stages.begin("confirm")
         prompt = qualify_walk.preview(
             c, report, before, ramp_steps(c, before, "start", "back"), zero_home_steps
         )
@@ -670,6 +673,8 @@ def exercise(
             zero_home_steps,
         )
     if confirm(prompt).strip() != ("WALK" if walking else "ARM"):
+        if walking:
+            stages.finish("cancelled", "No torque enabled.")
         raise RuntimeError("Cancelled before torque enable")
     obs = checked_feedback(backend)
     start, _, _, rows = plan(
@@ -708,6 +713,8 @@ def exercise(
             worker.position_check = StandEncoderCheck(
                 limits, sequence.protected, report["encoder_events"], period
             )
+    if walking:
+        stages.begin("arm")
     backend._hold_start_pose(obs, zero_first=walking)
     report["all_torque_enabled"] = True
     ticks = report["ticks"]
@@ -721,6 +728,8 @@ def exercise(
     ]
     for phase, index in sequence.schedule():
         begin = clock()
+        if walking and index == 1:
+            stages.begin(phase, sequence.phases[phase])
         tick = len(ticks)
         if ticks and begin - ticks[-1]["tick_s"] > deadline:
             sequence.warning("late_tick", f"Late {phase} tick {tick}.", tick=tick)
@@ -774,12 +783,15 @@ def exercise(
                 f"Zero not verified for {failed}. Standing and walking withheld."
             )
         finish_tick(begin, period, timing["command_timeout_s"], clock, sleep)
+        if walking and index == sequence.phases[phase] and phase in sequence.unverified:
+            stages.finish("unverified", ", ".join(sequence.unverified[phase]))
     if walking:
         qualify_walk.active(
             backend,
             walk_policy,
             report,
             walk_voltage=walk_voltage,
+            stages=stages,
             clock=clock,
             sleep=sleep,
         )

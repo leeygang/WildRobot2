@@ -1,4 +1,4 @@
-"""Raw encoder checks for the attended, suspended standing test only."""
+"""Suspended standing encoder checks and queued terminal output for trials."""
 
 from collections import defaultdict, deque
 from contextlib import contextmanager
@@ -16,25 +16,31 @@ MAX_RECHECK_UNITS = MAX_TRACKING_UNITS + TOLERANCE
 
 
 @contextmanager
-def warning_stream():
+def terminal_stream():
     """Keep SSH terminal I/O off the 50 Hz control thread."""
     messages = SimpleQueue()
 
     def display():
         try:
             for message in iter(messages.get, None):
-                print(f"WARNING {message}", flush=True)
+                print(message, flush=True)
         except OSError:
-            # The same events are retained in stand.json.
+            # The same events are retained in the trial report.
             return
 
-    thread = Thread(target=display, name="stand_warnings", daemon=True)
+    thread = Thread(target=display, name="trial_output", daemon=True)
     thread.start()
     try:
         yield messages.put
     finally:
         messages.put(None)
         thread.join(timeout=1)
+
+
+@contextmanager
+def warning_stream():
+    with terminal_stream() as send:
+        yield lambda message: send(f"WARNING {message}")
 
 
 def _sample(stamp, value, frame):

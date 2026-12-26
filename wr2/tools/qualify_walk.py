@@ -17,6 +17,65 @@ from wr2.tools.stand_feedback import MAX_TRACKING_UNITS
 WALK_TICKS = 50
 
 
+class WalkStages:
+    """Record Pi stage boundaries, including partial stages when a trial stops."""
+
+    labels = {
+        "startup": "Read the current pose with torque off",
+        "confirm": "Wait for WALK and recheck the pose",
+        "arm": "Enable torque at measured positions",
+        "zero": "Move all 19 servos to calibrated zero",
+        "verify_zero": "Verify calibrated zero",
+        "prepare": "Move into the bent-knee standing pose",
+        "verify": "Verify standing targets",
+        "stand": "Hold standing before policy control",
+        "walk": "Walking policy controls the 12 leg joints",
+        "release": "Release torque and verify all buses",
+        "close": "Close devices",
+        "post_release_imu": "Record IMU only after torque release",
+        "replay": "Verify recorded commands and policy outputs",
+    }
+
+    def __init__(self, report, period, clock, send):
+        self.report = report
+        self.period = period
+        self.clock = clock
+        self.send = send
+        self.current = None
+        report["stages"] = []
+
+    def begin(self, name, ticks=None, detail=""):
+        self.finish()
+        now = self.clock()
+        self.current = dict(
+            stage=name, start_s=now, start_tick=len(self.report["ticks"])
+        )
+        self.report["stages"].append(self.current)
+        if ticks is not None:
+            self.current.update(planned_ticks=ticks, planned_s=ticks * self.period)
+            detail = f"{ticks} ticks, {ticks * self.period:.2f} s. {detail}".strip()
+        if self.send:
+            self.send(f"[{name}] START  {self.labels[name]}. {detail}".rstrip())
+
+    def finish(self, status="done", reason=""):
+        stage = self.current
+        if stage is None:
+            return
+        self.current = None
+        end = self.clock()
+        stage.update(end_s=end, elapsed_s=end - stage["start_s"], status=status)
+        if reason:
+            stage["reason"] = reason
+        count = ""
+        if "planned_ticks" in stage:
+            stage["completed_ticks"] = len(self.report["ticks"]) - stage["start_tick"]
+            count = f"{stage['completed_ticks']}/{stage['planned_ticks']} ticks, "
+        if self.send:
+            self.send(
+                f"[{stage['stage']}] {status.upper()}  {count}{stage['elapsed_s']:.2f} s  {reason}".rstrip()
+            )
+
+
 def command(c):
     # 0.10 m/s on ToddlerBot, scaled to WR2. A fixed one-second workload.
     cmd = [0.1 * c.normalization_scale, 0.0, 0.0]
@@ -228,7 +287,14 @@ def _check_pose(build, buses, report, *, starting):
 
 
 def active(
-    backend, policy, report, *, walk_voltage, clock=time.monotonic, sleep=time.sleep
+    backend,
+    policy,
+    report,
+    *,
+    walk_voltage,
+    stages,
+    clock=time.monotonic,
+    sleep=time.sleep,
 ):
     """Only reached after an uninterrupted, verified standing preparation."""
     if report["unverified_joints"]:
@@ -243,6 +309,9 @@ def active(
     deadline = period + backend.build.config["timing"]["max_cycle_overrun_s"]
     policy.reset()
     ticks = report["ticks"]
+    stages.begin(
+        "walk", WALK_TICKS, f"Forward {cmd[0]:.5f} m/s. Torque releases at the end."
+    )
     for index in range(WALK_TICKS):
         start = clock()
         if start - ticks[-1]["tick_s"] > deadline:

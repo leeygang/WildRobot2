@@ -689,6 +689,10 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
    launcher publishes the committed revision and repeats 1,500 read-only
    ticks at the forward command with the strict walking checks. All IMU
    samples must advance. Keep the installed `timing.qualified` unchanged.
+   This takes about 30 seconds at 50 Hz. The Pi reads live encoders and
+   the IMU, runs the same ONNX policy and discards its targets. This checks
+   current timing and feedback before torque enable. Voltage under load,
+   foot contact and balance require separate evidence.
 2. Check the measured positions, calibrated zeros, standing targets and
    harness before typing **WALK**. Press Enter to cancel. The Pi reads
    the pose again before enabling torque. If a joint moved more than five
@@ -712,6 +716,34 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
 5. Keep the harness in place through verified release. Ctrl-C requests a
    shutdown. An SSH disconnect can be slow to propagate. Use the physical
    cutoff if motion is unsafe or torque release is uncertain.
+
+The one-second window is a commissioning choice. With a 0.60 s gait
+cycle, 50 control ticks cover about 1.67 cycles. This exposes the handoff
+from standing and the first weight transfers while limiting powered
+motion. The network can run for longer. This test ends at a fixed tick
+count and can release torque mid-step.
+
+#### Reading the walking stage log
+
+The Mac prints deployment, read-only, collection and replay progress.
+The Pi streams stage changes through a queue to keep SSH output off the
+50 Hz control thread. A typical transition looks like this.
+
+```text
+[stand] DONE  250/250 ticks, 5.04 s
+[walk] START  Walking policy controls the 12 leg joints. 50 ticks, 1.00 s. Forward 0.08306 m/s. Torque releases at the end.
+[walk] DONE  50/50 ticks, 1.01 s
+[release] START  Release torque and verify all buses.
+```
+
+The start line gives the planned duration. The ending line gives completed
+ticks and actual elapsed time. Check `summary.json` for `read_only_stage`
+and the preflight verdict. In `walk.json`, `stages` lists the Pi stages in
+order with monotonic timestamps, elapsed seconds and status. For motion
+stages, `start_tick` indexes the first tick in the full trace and
+`completed_ticks` counts only finished ticks. A failed stage includes its
+reason. A successful release or post-release recording does not erase a
+motion failure. Always check the overall `passed` and `release_verified`.
 
 This trial uses the restored 40M bundle by default. It scales the 0.10 m/s
 ToddlerBot command by 0.8306 and follows the [ToddlerBot hardware
