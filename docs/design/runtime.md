@@ -729,8 +729,21 @@ sample generate one warning. Both machines verify the warnings against the
 trace. A passing trial with warnings does not establish electrical safety.
 EEPROM settings do not extend the manufacturer's operating range.
 
-Crossing a programmed limit still triggers shutdown. The standalone
-standing test, delivery, calibration and general policy runner retain their
+During the powered trial the Pi sends a live warning for a voltage beyond
+the programmed limits, a servo at or above the thermal shutdown threshold
+(80°C on WR2), or unexpected torque loss. Look for `eeprom_voltage`,
+`overtemperature` or `torque_loss` in `walk.json` under `warnings`.
+The warning identifies the joint, ID, measured state and sample time.
+
+These faults end movement immediately. Keep the harness in place. Once
+every bus has verified torque release, the Pi records up to one second of
+IMU data without issuing any motor commands. The report includes
+`motors_released_s` and `post_release_imu` with timestamped roll, pitch and
+pitch rate. If release is unverified, the Pi skips this recording. Cut
+motor power immediately if release is uncertain. The test stays failed
+and never re-arms automatically.
+
+The standalone standing test, delivery, calibration and general policy runner retain their
 existing voltage checks. Rejected readings appear in `voltage_fault`.
 Warnings and faults include the bus, joint, servo ID, voltage, low/high
 direction, applicable range, sample time and check time. The last

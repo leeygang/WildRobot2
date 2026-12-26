@@ -2137,6 +2137,9 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "walk_voltage_hard_low",
         "walk_voltage_hard_high",
         "walk_voltage_and_heat",
+        "walk_torque_loss",
+        "walk_torque_imu_failure",
+        "walk_torque_unverified_release",
         "walk_invalid",
         "walk_no_evidence",
         "tilt",
@@ -2253,6 +2256,8 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                         )
                     if fault == "walk_voltage_and_heat" and tick == first + 1:
                         health[1, 0] = 81
+                    if fault and fault.startswith("walk_torque_"):
+                        health[1, 2] = 0
                 if tick >= 40:
                     if fault == "bus_silent":
                         stamps[:] = now - 1
@@ -2375,7 +2380,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
 
         def join(self):
             self.closed = True
-            if fault == "unload":
+            if fault in ("unload", "walk_torque_unverified_release"):
                 raise RuntimeError("Unload unverified")
             if fault == "missing_command":
                 self.delivery_trace.pop()
@@ -2397,6 +2402,10 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
 
     def read():
         now = clock.now
+        if fault == "walk_torque_imu_failure" and all(
+            w.closed for w in workers.values()
+        ):
+            raise RuntimeError("IMU offline after release")
         imu.diagnostics = dict(
             sensor="icm45686",
             sample_count=round(200 * now)
@@ -2473,6 +2482,51 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             assert not any(w.arm_done.is_set() for w in workers.values())
             assert not result["passed"]
             return
+        protection = {
+            "walk_voltage_hard_low": "eeprom_voltage",
+            "walk_voltage_hard_high": "eeprom_voltage",
+            "walk_voltage_and_heat": "overtemperature",
+            "walk_torque_loss": "torque_loss",
+            "walk_torque_imu_failure": "torque_loss",
+            "walk_torque_unverified_release": "torque_loss",
+        }
+        if fault in protection:
+            kind = protection[fault]
+            assert not result["passed"] and not result["completed"]
+            critical = [w for w in result["warnings"] if w["kind"] == kind]
+            assert len(critical) == 1
+            event = critical[0]
+            assert event["message"] in messages
+            assert event["bus"] == "left_leg" and event["joint"] == "left_hip_roll"
+            assert event["id"] == config["motors"]["left_hip_roll"]["id"]
+            count = 655 if kind == "overtemperature" else 654
+            assert len(result["ticks"]) == count
+            assert all(
+                len(trace) == count for trace in result["delivery_trace"].values()
+            )
+            if fault == "walk_torque_unverified_release":
+                assert not result["release_verified"]
+                assert "post_release_imu" not in result
+                assert any("Unload unverified" in err for err in result["errors"])
+                return
+            assert result["release_verified"]
+            tail = result["post_release_imu"]
+            if fault == "walk_torque_imu_failure":
+                assert tail == []
+                assert result["post_release_imu_error"] == "IMU offline after release"
+                assert "Unexpected torque disable" in result["errors"][0]
+                return
+            assert len(tail) == 50
+            assert result["shutdown_requested_s"] <= result["motors_released_s"]
+            assert result["motors_released_s"] <= tail[0]["sample_s"]
+            assert tail[-1]["sample_s"] <= result["shutdown_complete_s"]
+            assert tail[-1]["sample_s"] - tail[0]["sample_s"] == pytest.approx(0.98)
+            assert all("target_units" not in sample for sample in tail)
+            if kind == "torque_loss":
+                assert event["torque_on"] is False
+                return
+            if kind == "overtemperature":
+                assert event["temperature_c"] == 81 and event["limit_c"] == 80
         assert result["release_verified"], result["errors"]
         if fault in ("walk_voltage_hard_low", "walk_voltage_hard_high"):
             low = fault == "walk_voltage_hard_low"

@@ -19,6 +19,7 @@ from wr2.policies.walk import WalkPolicy
 from wr2.sim.real_world import (
     HardwareBuild,
     RealWorld,
+    ServoStateError,
     ServoVoltageError,
     startup_target,
 )
@@ -514,6 +515,7 @@ def run_check(
         all_torque_enabled=False,
         shutdown_complete=False,
     )
+    after_release = None
     try:
         try:
             if sum((stand, elbows, hold_42, walk)) > 1:
@@ -542,13 +544,30 @@ def run_check(
                 elbow_comparison.exercise(backend, limits, report, **kwargs)
             else:
                 exercise(backend, policy, limits, report, hold_42=hold_42, **kwargs)
-        except ServoVoltageError as exc:
-            report["voltage_fault"] = exc.details
+        except (ServoVoltageError, ServoStateError) as exc:
+            if isinstance(exc, ServoVoltageError):
+                report["voltage_fault"] = exc.details
+            if walk and report["all_torque_enabled"]:
+                from wr2.tools import qualify_walk
+
+                qualify_walk.protection_warning(exc, report, kwargs.get("warn"))
+
+                def after_release(imu):
+                    qualify_walk.record_after_release(
+                        imu,
+                        report,
+                        clock=kwargs.get("clock", time.monotonic),
+                        sleep=kwargs.get("sleep", time.sleep),
+                    )
+
             raise
         finally:
             try:
                 report["shutdown_requested_s"] = time.monotonic()
-                backend.close()
+                if after_release is None:
+                    backend.close()
+                else:
+                    backend.close(after_release=after_release)
                 report["shutdown_complete_s"] = time.monotonic()
                 report["shutdown_complete"] = True
             finally:

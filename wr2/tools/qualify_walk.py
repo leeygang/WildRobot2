@@ -8,8 +8,9 @@ import numpy as np
 import yaml
 
 from wr2.policies.bundle import OnnxPolicy, file_sha256
-from wr2.policies.walk import WalkPolicy
+from wr2.policies.walk import WalkPolicy, torso_euler
 from wr2.sim.interface import RobotObservation
+from wr2.sim.real_world import ServoVoltageError
 from wr2.tools.qualify_delivery import TOLERANCE, checked_feedback, finish_tick
 from wr2.tools.stand_feedback import MAX_TRACKING_UNITS
 
@@ -38,6 +39,67 @@ def load_policy(bundle):
             "Run --walk with uv run --extra runtime for ONNX inference and replay"
         ) from exc
     return WalkPolicy(bundle.contract, actor, action_delay_steps=0)
+
+
+def protection_warning(exc, report, warn):
+    if isinstance(exc, ServoVoltageError):
+        kind = "eeprom_voltage"
+        details = exc.details.copy()
+        rejected = details.pop("readings")
+        readings = [dict(r, **details) for r in rejected]
+    else:
+        kind, readings = exc.kind, exc.readings
+    for reading in readings:
+        if kind == "eeprom_voltage":
+            low, high = reading["range_v"]
+            cause = (
+                f"{reading['voltage_v']:.3f} V outside EEPROM limits {low:g}–{high:g} V"
+            )
+        elif kind == "overtemperature":
+            cause = (
+                f"{reading['temperature_c']:g}°C at or above {reading['limit_c']:g}°C"
+            )
+        else:
+            cause = "unexpected torque loss"
+        message = (
+            f"{reading['bus']} {reading['joint']} (ID {reading['id']}) "
+            f"{cause}. Releasing torque. Keep WR2 supported."
+        )
+        report["warnings"].append(dict(kind=kind, message=message, **reading))
+        if warn:
+            warn(message)
+
+
+def record_after_release(imu, report, *, clock, sleep):
+    """Collect one second of passive IMU data after the motor buses have closed."""
+    start = clock()
+    report["motors_released_s"] = start
+    samples = report["post_release_imu"] = []
+    try:
+        for _ in range(WALK_TICKS):
+            if clock() - start >= 1.0:
+                break
+            reading = imu.read()
+            if reading is not None:
+                stamp = reading.quaternion_time_s
+                if stamp >= start and (not samples or stamp > samples[-1]["sample_s"]):
+                    roll, pitch, _ = np.degrees(torso_euler(reading.quaternion))
+                    rate = np.degrees(reading.angular_velocity[1])
+                    if not np.isfinite([stamp, roll, pitch, rate]).all():
+                        raise ValueError("Invalid post-release IMU sample")
+                    samples.append(
+                        dict(
+                            sample_s=stamp,
+                            roll_deg=float(roll),
+                            pitch_deg=float(pitch),
+                            pitch_rate_deg_s=float(rate),
+                        )
+                    )
+            sleep(min(1 / WALK_TICKS, max(0, start + 1 - clock())))
+        if not samples:
+            report["post_release_imu_error"] = "No fresh IMU samples after release"
+    except (RuntimeError, ValueError, OSError) as exc:
+        report["post_release_imu_error"] = str(exc)
 
 
 def mock_preview(policy):
@@ -146,7 +208,9 @@ def preview(c, report, rows, steps):
             f"Move to standing over {steps * c.control_period_s:.2f}s, verify for 1s and hold for 5s.",
             f"Then {WALK_TICKS} policy ticks at 50 Hz, forward {command(c)[0]:.5f} m/s, no added delay.",
             "The policy controls 12 leg joints. Waist and arms including ID 42 hold home.",
-            f"While powered, readings outside {c.voltage_range_v[0]:g}–{c.voltage_range_v[1]:g} V warn. Servo EEPROM protection limits still stop motion.",
+            f"While powered, readings outside {c.voltage_range_v[0]:g}–{c.voltage_range_v[1]:g} V warn.",
+            f"EEPROM voltage faults, temperature at {c.temperature_shutdown_c:g}°C or torque loss warn and release torque.",
+            "After verified release on these faults, IMU recording continues for one second.",
             "Torque releases immediately at the end or on fault, possibly mid-step. No return to zero.",
             "Confirm the harness can catch WR2. Ctrl-C requests shutdown. Use the physical cutoff for an emergency.",
             "Type WALK to authorize this one trial, or press Enter to cancel: ",

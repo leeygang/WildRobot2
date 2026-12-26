@@ -464,6 +464,10 @@ def run(
         )
     remote.copy(path, str(output / path.name), download=True)
     report = json.loads(path.read_text())
+    if "post_release_imu" in report:
+        print(
+            f"Recorded {len(report['post_release_imu'])} IMU samples after torque release."
+        )
     for warning in report.get("warnings", []):
         if warning["kind"] == "encoder_age":
             recovered = warning.get("recovered_tick")
@@ -517,7 +521,14 @@ def run(
             {
                 k: v
                 for k, v in report.items()
-                if k not in ("ticks", "delivery_trace", "samples", "strokes")
+                if k
+                not in (
+                    "ticks",
+                    "delivery_trace",
+                    "samples",
+                    "strokes",
+                    "post_release_imu",
+                )
             },
             indent=2,
         )
