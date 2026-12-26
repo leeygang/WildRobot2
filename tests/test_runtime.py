@@ -1601,9 +1601,12 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
         "prepare_pi",
         lambda remote, local, manifest: local.mkdir(parents=True),
     )
-    monkeypatch.setattr(
-        runtime, "summarize", lambda *_: {"passed": passed, "errors": []}
-    )
+
+    def summarize(*args, stand=False):
+        assert stand == (request_motion in ("stand", "review", "diagnostic"))
+        return {"passed": passed, "errors": []}
+
+    monkeypatch.setattr(runtime, "summarize", summarize)
     monkeypatch.setattr(runtime.sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(runtime.subprocess, "run", ssh)
     reviewed = []
@@ -1729,22 +1732,62 @@ def test_read_only_qualification_requires_real_feedback_and_complete_log(
         )
     rows.extend([dict(event="complete", time_s=0.08), dict(event="disabled")])
 
-    def check(records):
+    def check(records, *, stand=False):
         log.write_text("".join(json.dumps(r) + "\n" for r in records))
-        return summarize(log, build, contract, steps=4)
+        return summarize(log, build, contract, steps=4, stand=stand)
 
     summary = check(rows)
     assert summary["passed"] and summary["imu_hz"] == pytest.approx(200)
     assert len(summary["max_position_age_s"]) == 19
     assert "io_retries" not in summary  # Older logs did not record bus retries.
-    # Reusing a single IMU reading is a failure even below the 50 ms age limit.
+    # General qualification still requires a new IMU reading at every tick.
     rows[3]["hardware"]["imu"]["sample_count"] = 504
     rows[3]["hardware"]["imu_age_s"] = [0.022, 0.022]
     repeated = check(rows)
     assert not repeated["passed"] and repeated["imu_stalled_ticks"] == [2]
     assert repeated["imu_hz"] == pytest.approx(200)
+    # Only the suspended diagnostic accepts an isolated, recovered cached sample.
+    recovered = check(rows, stand=True)
+    assert recovered["passed"] and recovered["imu_stalled_ticks"] == [2]
+    assert recovered["warnings"] == [
+        dict(kind="imu_repeat", tick=2, age_s=0.022, sample_count=504, recovered_tick=3)
+    ]
+    assert recovered["imu_hz"] == pytest.approx(200)
+    assert "suspended standing" in recovered["scope"]
+    imu = rows[3]["hardware"]["imu"]
+    imu["max_sample_gap_s"] = 0.051
+    assert not check(rows, stand=True)["passed"]
+    imu["max_sample_gap_s"] = 0.006
+    rows[2]["hardware"]["imu_age_s"] = [0.031, 0.031]
+    rows[3]["hardware"]["imu_age_s"] = [0.051, 0.051]
+    assert not check(rows, stand=True)["passed"]
+    rows[2]["hardware"]["imu_age_s"] = [0.002, 0.002]
+    # Two consecutive repeats, followed by recovery with a valid overall rate.
+    rows[2]["hardware"]["imu"]["sample_count"] = 500
+    rows[2]["hardware"]["imu_age_s"] = [0.022, 0.022]
+    imu["sample_count"] = 500
+    rows[3]["hardware"]["imu_age_s"] = [0.042, 0.042]
+    assert not check(rows, stand=True)["passed"]
+    rows[2]["hardware"]["imu"]["sample_count"] = 504
+    rows[2]["hardware"]["imu_age_s"] = [0.002, 0.002]
+    for count, ages in (
+        (503, [0.022, 0.022]),  # counter regressed
+        (504, [0.002, 0.002]),  # time advanced without a new sample
+        (508, [0.022, 0.022]),  # new count with an old timestamp
+        (504, [0.022, 0.002]),  # mismatched orientation and gyro
+        (504, [0.023, 0.023]),  # time went backwards
+    ):
+        imu["sample_count"] = count
+        rows[3]["hardware"]["imu_age_s"] = ages
+        assert not check(rows, stand=True)["passed"]
+    # A cached final tick has no subsequent recovery evidence.
     rows[3]["hardware"]["imu"]["sample_count"] = 508
     rows[3]["hardware"]["imu_age_s"] = [0.002, 0.002]
+    rows[4]["hardware"]["imu"]["sample_count"] = 508
+    rows[4]["hardware"]["imu_age_s"] = [0.022, 0.022]
+    assert not check(rows, stand=True)["passed"]
+    rows[4]["hardware"]["imu"]["sample_count"] = 512
+    rows[4]["hardware"]["imu_age_s"] = [0.002, 0.002]
     bus = rows[3]["hardware"]["buses"]["left_leg"]
     bus.update(
         read_retries=3,

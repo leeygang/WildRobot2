@@ -38,7 +38,7 @@ SOURCES = launcher.SOURCES + (
 )
 
 
-def summarize(path, build, contract, steps=STEPS):
+def summarize(path, build, contract, steps=STEPS, *, stand=False):
     """Review actual read-only ticks. No command delivery can be qualified here."""
     limits = build.config["timing"]
     errors = []
@@ -138,7 +138,8 @@ def summarize(path, build, contract, steps=STEPS):
     ages = np.asarray([r["hardware"]["imu_age_s"] for r in ticks])
     imu = [r["hardware"]["imu"] for r in ticks]
     samples = np.array([d["sample_count"] for d in imu])
-    stamps = np.asarray([r["observation_time_s"] for r in ticks]) - ages[:, 0]
+    sample_times = np.asarray([r["observation_time_s"] for r in ticks])[:, None] - ages
+    stamps = sample_times[:, 0]
     gap = max(d["max_sample_gap_s"] for d in imu)
     rate = (
         float((samples[-1] - samples[0]) / (stamps[-1] - stamps[0]))
@@ -153,17 +154,44 @@ def summarize(path, build, contract, steps=STEPS):
         )
     ):
         errors.append("IMU rate, sample gap or freshness failed")
-    stalled = np.flatnonzero((np.diff(samples) <= 0) | (np.diff(stamps) <= 0)) + 1
+    advanced = (np.diff(samples) > 0) & np.all(
+        np.diff(sample_times, axis=0) > 0, axis=1
+    )
+    stalled = np.flatnonzero(~advanced) + 1
     if stalled.size:
-        first = int(stalled[0])
-        errors.append(f"IMU sample count or timestamp did not advance at tick {first}")
         diagnostics["imu_stalled_ticks"] = stalled.tolist()
+        for i in diagnostics["imu_stalled_ticks"]:
+            # A 50 Hz reader can see the same 200 Hz worker snapshot twice.
+            # Both timestamps are reconstructed by subtracting logged ages.
+            if (
+                stand
+                and i < len(advanced)
+                and advanced[i]
+                and samples[i] == samples[i - 1]
+                and np.allclose(sample_times[i], sample_times[i - 1], rtol=0, atol=1e-9)
+            ):
+                diagnostics.setdefault("warnings", []).append(
+                    dict(
+                        kind="imu_repeat",
+                        tick=i,
+                        sample_count=int(samples[i]),
+                        age_s=float(max(ages[i])),
+                        recovered_tick=i + 1,
+                    )
+                )
+            else:
+                errors.append(
+                    f"IMU sample count or timestamp did not advance at tick {i}"
+                )
+                break
     return dict(
         passed=not errors,
         errors=errors,
         ticks=len(ticks),
         shutdown_complete=shutdown,
-        scope="Completed read-only ticks only. Command delivery and physical motion remain unqualified.",
+        scope="Read-only preflight for suspended standing only. No walking authorization."
+        if stand
+        else "Completed read-only ticks only. Command delivery and physical motion remain unqualified.",
         loop_hz=float(1 / periods.mean()) if periods.mean() > 0 else 0,
         max_tick_interval_s=float(periods.max()),
         max_inference_s=max(r["inference_s"] for r in ticks),
@@ -338,12 +366,18 @@ def run(
         )
     log = local / "ticks.jsonl"
     remote.copy(log, str(output / "ticks.jsonl"), download=True)
-    result = summarize(log, build, bundle.contract)
+    result = summarize(log, build, bundle.contract, stand=stand)
     if status:
         result["passed"] = False
         result["errors"].append(f"Pi command exited with status {status}")
     write_json(local / "summary.json", result)
     print(json.dumps(result, indent=2))
+    for warning in result.get("warnings", []):
+        if warning["kind"] == "imu_repeat":
+            print(
+                f"WARNING Tick {warning['tick']} reused IMU sample {warning['sample_count']} "
+                f"at {warning['age_s'] * 1000:.2f} ms old. Fresh data at tick {warning['recovered_tick']}."
+            )
     print(f"Pi checkout {source}\nPi bundle {output / 'bundle'}")
     if not result["passed"]:
         return 1

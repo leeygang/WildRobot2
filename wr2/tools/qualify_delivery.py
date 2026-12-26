@@ -588,7 +588,9 @@ def main():
         parser.error("Powered delivery requires an attended terminal")
     bundle = PolicyBundle.load(session / "bundle")
     build = HardwareBuild.load(session / "motors.yml", bundle.contract)
-    if not summarize(session / "ticks.jsonl", build, bundle.contract)["passed"]:
+    if not summarize(session / "ticks.jsonl", build, bundle.contract, stand=args.stand)[
+        "passed"
+    ]:
         parser.error("Read-only qualification failed")
 
     def stop(signum, frame):
