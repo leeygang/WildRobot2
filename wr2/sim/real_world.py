@@ -49,31 +49,85 @@ def check_stand_bus(role, state, limit):
 class ServoVoltageError(RuntimeError):
     """Preserve the rejected snapshot separately from completed observations."""
 
-    def __init__(self, role, motors, state, checked_s, bounds):
+    def __init__(self, role, motors, state, checked_s, bounds, *, eeprom_index=None):
         low, high = bounds
         readings = []
         for i, motor in enumerate(motors):
-            volts = float(state["health"][i, 1])
+            if eeprom_index is not None and i != eeprom_index:
+                continue
+            volts = float(state["health"][i][1])
             if volts < low or volts > high:
                 readings.append(
                     dict(
                         id=motor.servo_id,
                         joint=motor.name,
                         voltage_v=volts,
-                        sample_s=float(state["health_time_s"][i, 1]),
+                        sample_s=float(state["health_time_s"][i][1]),
                         direction="low" if volts < low else "high",
                     )
                 )
         self.details = dict(
             bus=role, range_v=list(bounds), checked_s=checked_s, readings=readings
         )
+        source = "operating range"
+        if eeprom_index is not None:
+            source = "EEPROM protection range"
+            self.details["source"] = "eeprom"
         values = ", ".join(
             f"{r['joint']} (ID {r['id']}) {r['voltage_v']:.3f} V ({r['direction']})"
             for r in readings
         )
         super().__init__(
-            f"Servo voltage outside the operating range on {role} ({low:g}–{high:g} V): {values}"
+            f"Servo voltage outside the {source} on {role} ({low:g}–{high:g} V): {values}"
         )
+
+
+class WalkVoltageMonitor:
+    """Use each installed servo's protection limits during the attended walk."""
+
+    def __init__(self, build, nominal, limits, warning):
+        self.nominal = nominal
+        self.limits = limits
+        self.warning = warning
+        self.last_warning = {}
+        for motors in build.boards.values():
+            for motor in motors:
+                bounds = limits.get(motor.name) if limits else None
+                if not bounds or not 0 < bounds[0] < bounds[1] < np.inf:
+                    raise ValueError(
+                        f"Missing or invalid EEPROM voltage limits for {motor.name}"
+                    )
+
+    def check(self, role, motors, state):
+        for i, motor in enumerate(motors):
+            voltage = float(state["health"][i][1])
+            low, high = self.limits[motor.name]
+            if low <= voltage <= high and self.nominal[0] <= voltage <= self.nominal[1]:
+                continue
+            stamp = float(state["health_time_s"][i][1])
+            now = stamp + float(state["health_age_s"][i][1])
+            if not low <= voltage <= high:
+                raise ServoVoltageError(
+                    role, motors, state, now, (low, high), eeprom_index=i
+                )
+            # One voltage sample can appear in many consecutive 50 Hz ticks.
+            if self.last_warning.get(motor.name) == stamp:
+                continue
+            self.last_warning[motor.name] = stamp
+            direction = "low" if voltage < self.nominal[0] else "high"
+            self.warning(
+                "servo_voltage",
+                f"{role} {motor.name} (ID {motor.servo_id}) {voltage:.3f} V "
+                f"({direction}, operating range {self.nominal[0]:g}–{self.nominal[1]:g} V).",
+                bus=role,
+                joint=motor.name,
+                id=motor.servo_id,
+                direction=direction,
+                voltage_v=voltage,
+                range_v=list(self.nominal),
+                sample_s=stamp,
+                checked_s=now,
+            )
 
 
 class StaleImuError(RuntimeError):
@@ -281,7 +335,7 @@ class RealWorld:
             worker.start()
         self.imu.start()
 
-    def read(self, *, suspended_stand=False):
+    def read(self, *, suspended_stand=False, walk_voltage=None):
         timing, c = self.build.config["timing"], self.contract
         diagnostic = suspended_stand and self.armed
         position, velocity = (
@@ -328,7 +382,10 @@ class RealWorld:
                 raise RuntimeError(f"Missing or stale servo health on {role}")
             if np.any(health[:, 0] >= c.temperature_shutdown_c):
                 raise RuntimeError(f"Servo temperature shutdown on {role}")
-            if np.any(health[:, 1] < c.voltage_range_v[0]) or np.any(
+            state["health_age_s"] = health_ages
+            if self.armed and walk_voltage is not None:
+                walk_voltage.check(role, worker.motors, state)
+            elif np.any(health[:, 1] < c.voltage_range_v[0]) or np.any(
                 health[:, 1] > c.voltage_range_v[1]
             ):
                 raise ServoVoltageError(
@@ -346,7 +403,6 @@ class RealWorld:
                     * state["velocity_units_s"][i]
                     * c.command_resolution_rad
                 )
-            state["health_age_s"] = health_ages
             diagnostics["buses"][role] = state
         if isinstance(self.imu, Icm45686Worker):
             # Pair the ICM sample counter with the timestamp from the same read.

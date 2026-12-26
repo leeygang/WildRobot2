@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import yaml
 
-from wr2.sim.real_world import check_stand_bus, startup_target
+from wr2.sim.real_world import WalkVoltageMonitor, check_stand_bus, startup_target
 from wr2.sensing.icm45686_imu import MAX_SAMPLE_GAP_S
 from wr2.tools.qualify_delivery import (
     HOLD,
@@ -586,6 +586,7 @@ def exercise(
     delivery_session,
     delivery_review=None,
     walk_policy=None,
+    voltage_limits=None,
     stand_session=None,
     stand_sha256=None,
     confirm=input,
@@ -619,6 +620,7 @@ def exercise(
             f"Deviation over {TOLERANCE} units will isolate this joint and generate a warning.\n"
         )
     walking = walk_policy is not None
+    walk_voltage = None
     if walking:
         from wr2.tools import qualify_walk
 
@@ -627,6 +629,7 @@ def exercise(
             return_pose=None,
             stand_session=stand_session,
             stand_sha256=stand_sha256,
+            voltage_limits_v=voltage_limits,
         )
     backend.start()
     backend.wait_ready()
@@ -663,6 +666,12 @@ def exercise(
         return_hold_ticks=0 if walking else HOLD,
     )
     sequence = StandSequence(backend.build, c, report, warn, prepare_only=walking)
+    if walking:
+        walk_voltage = WalkVoltageMonitor(
+            backend.build, c.voltage_range_v, voltage_limits, sequence.warning
+        )
+        for role, motors in backend.build.boards.items():
+            walk_voltage.check(role, motors, backend.last_diagnostics["buses"][role])
     report.update(
         settled_units=sequence.settled,
         warnings=sequence.warnings,
@@ -693,7 +702,9 @@ def exercise(
         tick = len(ticks)
         if ticks and begin - ticks[-1]["tick_s"] > deadline:
             sequence.warning("late_tick", f"Late {phase} tick {tick}.", tick=tick)
-        obs = checked_feedback(backend, suspended_stand=not walking)
+        obs = checked_feedback(
+            backend, suspended_stand=not walking, walk_voltage=walk_voltage
+        )
         diag = backend.last_diagnostics
         for role, worker in backend.workers.items():
             end = len(worker.delivery_trace)
@@ -732,7 +743,14 @@ def exercise(
         ticks.append(diag)
         finish_tick(begin, period, timing["command_timeout_s"], clock, sleep)
     if walking:
-        qualify_walk.active(backend, walk_policy, report, clock=clock, sleep=sleep)
+        qualify_walk.active(
+            backend,
+            walk_policy,
+            report,
+            walk_voltage=walk_voltage,
+            clock=clock,
+            sleep=sleep,
+        )
 
 
 def assess(report, build, c, *, walk_policy=None):
@@ -802,7 +820,16 @@ def assess(report, build, c, *, walk_policy=None):
         or sequence.outliers != report["endpoint_outliers"]
     ):
         raise RuntimeError("Standing diagnostics differ from feedback")
+    monitored_voltage = walking and "voltage_limits_v" in report
+    if monitored_voltage:
+        monitor = WalkVoltageMonitor(
+            build, c.voltage_range_v, report["voltage_limits_v"], sequence.warning
+        )
+        for tick in ticks:
+            for role, motors in build.boards.items():
+                monitor.check(role, motors, tick["buses"][role])
     for kind in (
+        "servo_voltage",
         "encoder_age",
         "health_age",
         "tracking_error",
@@ -812,6 +839,8 @@ def assess(report, build, c, *, walk_policy=None):
         if [w for w in sequence.warnings if w["kind"] == kind] != [
             w for w in report["warnings"] if w["kind"] == kind
         ]:
+            if kind == "servo_voltage":
+                raise RuntimeError("Inconsistent voltage warnings in walking trace")
             raise RuntimeError(f"Inconsistent encoder warnings ({kind})")
     report["phase_ticks"] = sequence.phases.copy()
     if walking:
@@ -889,10 +918,16 @@ def assess(report, build, c, *, walk_policy=None):
         states = [t["buses"][role] for t in ticks]
         health = np.array([s["health"] for s in states])
         if (
-            not np.all(health[:, :, 2] == 1)
+            not np.isfinite(health).all()
+            or not np.all(health[:, :, 2] == 1)
             or health[:, :, 0].max() >= c.temperature_shutdown_c
-            or health[:, :, 1].min() < c.voltage_range_v[0]
-            or health[:, :, 1].max() > c.voltage_range_v[1]
+            or (
+                not monitored_voltage
+                and (
+                    health[:, :, 1].min() < c.voltage_range_v[0]
+                    or health[:, :, 1].max() > c.voltage_range_v[1]
+                )
+            )
         ):
             raise RuntimeError(f"Unsafe standing health on {role}")
         ages = np.array([s["position_age_s"] for s in states])
@@ -914,6 +949,7 @@ def assess(report, build, c, *, walk_policy=None):
             if (holding[:, None] & fresh).any()
             else None,
             min_voltage_v=float(health[:, :, 1].min()),
+            max_voltage_v=float(health[:, :, 1].max()),
             max_temperature_c=float(health[:, :, 0].max()),
         )
     report["pose_verified"] = not sequence.unverified

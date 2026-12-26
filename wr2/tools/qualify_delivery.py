@@ -34,9 +34,10 @@ TOLERANCE = servo_setup.POSITION_TOLERANCE
 RIGHT_ELBOW = "right_elbow_pitch"
 
 
-def check_buses(build):
+def check_buses(build, *, walk=False):
     """Read the actual EEPROM stops before handing each bus to its worker."""
     limits = {}
+    voltage_limits = {}
     for role, motors in build.boards.items():
         port = build.config["boards"][role]["port"]
         if subprocess.run(["fuser", port], capture_output=True).returncode != 1:
@@ -58,7 +59,14 @@ def check_buses(build):
                         f"Check ID, mode, limits and torque-off for {motor.name} (ID {sid})"
                     )
                 limits[motor.name] = bounds
-    return limits
+                if walk:
+                    protection = bus.read_voltage_limits_v(sid)
+                    if not protection or not 0 < protection[0] < protection[1]:
+                        raise RuntimeError(
+                            f"Cannot verify EEPROM voltage limits for {motor.name} (ID {sid}). No torque enabled."
+                        )
+                    voltage_limits[motor.name] = protection
+    return limits, voltage_limits
 
 
 def plan(backend, observation, limits, *, held=None):
@@ -174,10 +182,13 @@ def check_hold(backend, report, holds, retry):
     return result, failed
 
 
-def checked_feedback(backend, *, suspended_stand=False):
+def checked_feedback(backend, *, suspended_stand=False, walk_voltage=None):
     period = backend.control_period_s
     timing = backend.build.config["timing"]
-    obs = backend.read(suspended_stand=True) if suspended_stand else backend.read()
+    if walk_voltage is not None:
+        obs = backend.read(walk_voltage=walk_voltage)
+    else:
+        obs = backend.read(suspended_stand=True) if suspended_stand else backend.read()
     for role, worker in backend.workers.items():
         if worker.replaced_targets and not suspended_stand:
             raise RuntimeError(f"Target replaced before delivery on {role}")
@@ -671,8 +682,9 @@ def main():
             TypeError,
         ) as exc:
             parser.error(f"Standing preflight failed. No torque enabled. {exc}")
-    limits = check_buses(build)
+    limits, voltage_limits = check_buses(build, walk=walk)
     if walk:
+        options["voltage_limits"] = voltage_limits
         policy = qualify_walk.load_policy(bundle)
     elif args.stand:
         policy = None
@@ -717,7 +729,15 @@ def main():
         label = "Suspended standing test"
     elif args.hold_42:
         label = "18-servo delivery with ID 42 holding home"
-    if args.stand and result["completed"] and not result["passed"]:
+    if (
+        walk
+        and result["passed"]
+        and any(w["kind"] == "servo_voltage" for w in result["warnings"])
+    ):
+        print(
+            "Supported walk completed with voltage warnings. Inspect the power system before further motion."
+        )
+    elif args.stand and result["completed"] and not result["passed"]:
         print(
             "WARNING Suspended test completed and released torque. Pose or command verification incomplete."
         )

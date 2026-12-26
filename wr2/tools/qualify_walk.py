@@ -146,6 +146,7 @@ def preview(c, report, rows, steps):
             f"Move to standing over {steps * c.control_period_s:.2f}s, verify for 1s and hold for 5s.",
             f"Then {WALK_TICKS} policy ticks at 50 Hz, forward {command(c)[0]:.5f} m/s, no added delay.",
             "The policy controls 12 leg joints. Waist and arms including ID 42 hold home.",
+            f"While powered, readings outside {c.voltage_range_v[0]:g}–{c.voltage_range_v[1]:g} V warn. Servo EEPROM protection limits still stop motion.",
             "Torque releases immediately at the end or on fault, possibly mid-step. No return to zero.",
             "Confirm the harness can catch WR2. Ctrl-C requests shutdown. Use the physical cutoff for an emergency.",
             "Type WALK to authorize this one trial, or press Enter to cancel: ",
@@ -168,7 +169,9 @@ def _check_pose(build, buses, report, *, starting):
                     raise RuntimeError(f"{m.name} outside standing hold tolerance")
 
 
-def active(backend, policy, report, *, clock=time.monotonic, sleep=time.sleep):
+def active(
+    backend, policy, report, *, walk_voltage, clock=time.monotonic, sleep=time.sleep
+):
     """Only reached after an uninterrupted, verified standing preparation."""
     if report["unverified_joints"]:
         raise RuntimeError(
@@ -186,7 +189,7 @@ def active(backend, policy, report, *, clock=time.monotonic, sleep=time.sleep):
         start = clock()
         if start - ticks[-1]["tick_s"] > deadline:
             raise RuntimeError("Walking control interval exceeded the deadline")
-        obs = checked_feedback(backend)
+        obs = checked_feedback(backend, walk_voltage=walk_voltage)
         diag = backend.last_diagnostics
         _check_pose(backend.build, diag["buses"], report, starting=index == 0)
         if diag["imu"]["sample_count"] <= ticks[-1]["imu"]["sample_count"]:

@@ -716,12 +716,27 @@ covers execution and feedback for this short supported trial. Confirm foot
 clearance, slipping and harness loading by observation or video. The test
 does not measure distance or authorize unsupported walking.
 
-If the runtime detects a servo voltage outside the operating range, keep
-the robot supported and switch motor power off. Before another motion
-trial, inspect the supply, power distribution and connectors. The runtime
-records the rejected readings separately in `voltage_fault`, including
-bus, joint, servo ID, measured voltage, allowed range, sample time and
-check time. The last completed tick can still show normal voltages.
+**Voltage reporting during a supported walk.** The read-only preflight and
+the checks before torque enable still require 9.6–12.6 V. Before arming,
+the Pi also reads each servo's EEPROM voltage protection limits and records
+them in `voltage_limits_v`. Missing or invalid settings block arming.
+
+After torque enable, during preparation, hold and the 50 walking ticks,
+a reading outside 9.6–12.6 V but inside that servo's programmed limits
+produces a live warning and a `servo_voltage` entry in `walk.json` under
+`warnings`. The trial continues on schedule. Cached copies of the same
+sample generate one warning. Both machines verify the warnings against the
+trace. A passing trial with warnings does not establish electrical safety.
+EEPROM settings do not extend the manufacturer's operating range.
+
+Crossing a programmed limit still triggers shutdown. The standalone
+standing test, delivery, calibration and general policy runner retain their
+existing voltage checks. Rejected readings appear in `voltage_fault`.
+Warnings and faults include the bus, joint, servo ID, voltage, low/high
+direction, applicable range, sample time and check time. The last
+completed tick can still show normal voltages. After any voltage excursion,
+keep WR2 supported and switch motor power off. Inspect the supply, power
+distribution and connectors before another trial.
 Each board polls health fields in turn, so the values in a single tick
 can have different ages. A servo voltage reading alone cannot establish
 the voltage at the power supply. Powered reports record
