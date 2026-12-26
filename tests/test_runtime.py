@@ -764,6 +764,34 @@ def test_stale_imu_preserves_rejected_age_and_final_trace(contract, monkeypatch,
     assert result["imu_timing_events"] == [pause]
 
 
+def test_support_walk_reads_installed_voltage_limits_before_arming(
+    contract, monkeypatch
+):
+    from wr2.tools import qualify_delivery
+
+    build = make_hardware(contract)
+    bus = Bus()
+    bus.read_id = lambda sid: sid
+    bus.read_angle_limits = lambda sid: (0, 1000)
+    bus.read_motor_mode = lambda sid: (0, 0)
+    bus.read_voltage_limits_v = lambda sid: (8.0 + sid / 100, 13.0)
+    monkeypatch.setattr(qualify_delivery.servo_setup, "open_bus", lambda _: bus)
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=1)
+    )
+    _, voltages = qualify_delivery.check_buses(build, walk=True)
+    assert voltages == {
+        motor.name: bus.read_voltage_limits_v(motor.servo_id)
+        for motors in build.boards.values()
+        for motor in motors
+    }
+    bus.read_voltage_limits_v = lambda sid: None
+    with pytest.raises(RuntimeError, match="EEPROM voltage limits"):
+        qualify_delivery.check_buses(build, walk=True)
+    assert qualify_delivery.check_buses(build)[1] == {}
+    assert all(call[0] == "close" for call in bus.calls)
+
+
 def test_read_only_voltage_fault_keeps_rejected_readings(contract, tmp_path):
     from wr2.sim.real_world import ServoVoltageError
     from wr2.tools.qualify_runtime import summarize
@@ -2105,6 +2133,10 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "walk_stale",
         "walk_low_voltage",
         "walk_high_voltage",
+        "walk_voltage_prepare",
+        "walk_voltage_hard_low",
+        "walk_voltage_hard_high",
+        "walk_voltage_and_heat",
         "walk_invalid",
         "walk_no_evidence",
         "tilt",
@@ -2203,10 +2235,24 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             extra = {}
             if self.armed and self.motors[0].name == "left_hip_pitch":
                 tick = len(self.delivery_trace)
-                # Reject the observation after 24 completed policy ticks.
-                if tick == 654 and fault in ("walk_low_voltage", "walk_high_voltage"):
-                    health[1, 1] = 9.412 if fault == "walk_low_voltage" else 12.811
-                    health_stamps[1, 1] = now - 0.004
+                # One fresh voltage sample, cached for several control ticks.
+                first = 45 if fault == "walk_voltage_prepare" else 654
+                if first <= tick < first + 4:
+                    value = {
+                        "walk_low_voltage": 9.412,
+                        "walk_high_voltage": 12.811,
+                        "walk_voltage_prepare": 9.412,
+                        "walk_voltage_hard_low": 8.9,
+                        "walk_voltage_hard_high": 13.1,
+                        "walk_voltage_and_heat": 9.412,
+                    }.get(fault)
+                    if value is not None:
+                        health[1, 1] = value
+                        health_stamps[1, 1] = round(
+                            now - (tick - first) * 0.02 - 0.004, 6
+                        )
+                    if fault == "walk_voltage_and_heat" and tick == first + 1:
+                        health[1, 0] = 81
                 if tick >= 40:
                     if fault == "bus_silent":
                         stamps[:] = now - 1
@@ -2409,6 +2455,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         limits,
         stand=not walk,
         walk=walk,
+        voltage_limits={name: (9.0, 13.0) for name in limits} if walk else None,
         stand_session="verified" if walk else None,
         stand_sha256="matching" if walk and fault != "walk_no_evidence" else None,
         delivery_session="prior",
@@ -2427,21 +2474,22 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             assert not result["passed"]
             return
         assert result["release_verified"], result["errors"]
-        if fault in ("walk_low_voltage", "walk_high_voltage"):
-            low = fault == "walk_low_voltage"
+        if fault in ("walk_voltage_hard_low", "walk_voltage_hard_high"):
+            low = fault == "walk_voltage_hard_low"
             assert not result["passed"] and not result["completed"]
             assert len(result["ticks"]) == 654
             assert all(len(trace) == 654 for trace in result["delivery_trace"].values())
             assert result["ticks"][-1]["buses"]["left_leg"]["health"][1, 1] == 12.0
             saved = json.loads(json.dumps(result, default=json_value, allow_nan=False))
             event = saved["voltage_fault"]
+            assert event["source"] == "eeprom"
             assert event["bus"] == "left_leg"
-            assert event["range_v"] == [9.6, 12.6]
+            assert event["range_v"] == [9.0, 13.0]
             assert len(event["readings"]) == 1
             reading = event["readings"][0]
             assert reading["id"] == config["motors"]["left_hip_roll"]["id"]
             assert reading["joint"] == "left_hip_roll"
-            assert reading["voltage_v"] == (9.412 if low else 12.811)
+            assert reading["voltage_v"] == (8.9 if low else 13.1)
             assert reading["direction"] == ("low" if low else "high")
             assert event["checked_s"] - reading["sample_s"] == pytest.approx(0.004)
             assert (
@@ -2451,7 +2499,37 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             )
             assert "left_hip_roll" in saved["errors"][0]
             return
-        if fault != "walk":
+        if fault in (
+            "walk_low_voltage",
+            "walk_high_voltage",
+            "walk_voltage_prepare",
+            "walk_voltage_and_heat",
+        ):
+            warnings = [w for w in result["warnings"] if w["kind"] == "servo_voltage"]
+            assert len(warnings) == 1, result["errors"]
+            warning = warnings[0]
+            assert warning["joint"] == "left_hip_roll" and warning["bus"] == "left_leg"
+            assert warning["id"] == config["motors"]["left_hip_roll"]["id"]
+            assert warning["range_v"] == [9.6, 12.6]
+            assert warning["checked_s"] - warning["sample_s"] == pytest.approx(0.004)
+            assert warning["voltage_v"] == (
+                12.811 if fault == "walk_high_voltage" else 9.412
+            )
+            assert warning["direction"] == (
+                "high" if fault == "walk_high_voltage" else "low"
+            )
+            assert (
+                sum(
+                    "left_hip_roll" in message and " V" in message
+                    for message in messages
+                )
+                == 1
+            )
+            assert "voltage_fault" not in result
+            if fault == "walk_voltage_and_heat":
+                assert not result["passed"] and "temperature" in result["errors"][0]
+                return
+        elif fault != "walk":
             assert not result["passed"]
             expected = {
                 "walk_unverified": "Unverified standing",
@@ -2481,6 +2559,18 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         assert active[0]["target_units"]["left_leg"][3] > 660
         saved = json.loads(json.dumps(result, default=json_value, allow_nan=False))
         qualify_stand.assess(saved, build, contract, walk_policy=policy)
+        if fault == "walk_low_voltage":
+            assert saved["metrics"]["left_leg"]["min_voltage_v"] == 9.412
+            saved["warnings"].clear()
+            with pytest.raises(RuntimeError, match="voltage warnings"):
+                qualify_stand.assess(saved, build, contract, walk_policy=policy)
+            return
+        if fault == "walk_high_voltage":
+            assert saved["metrics"]["left_leg"]["max_voltage_v"] == 12.811
+            saved["voltage_limits_v"]["left_hip_roll"][1] = 12.7
+            with pytest.raises(RuntimeError, match="EEPROM protection"):
+                qualify_stand.assess(saved, build, contract, walk_policy=policy)
+            return
         saved["ticks"][-2]["action"][2] += 0.1
         with pytest.raises(RuntimeError, match="Policy replay"):
             qualify_stand.assess(saved, build, contract, walk_policy=policy)
