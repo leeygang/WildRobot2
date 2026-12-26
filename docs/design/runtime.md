@@ -292,8 +292,9 @@ the Mac.
 uv run --extra dev python -m wr2.tools.qualify_runtime --host wrdev.local --diagnose-timing
 ```
 
-The 50 ms IMU limit and the requirement for a new sample every tick still
-apply. `max_imu_age_s` covers completed ticks. `imu_fault.age_s` records the
+The IMU age and sample gap limits remain 50 ms. General qualification,
+delivery and the elbow comparison require a new sample every tick.
+`max_imu_age_s` covers completed ticks. `imu_fault.age_s` records the
 ages rejected by the runtime. `imu_stalled_ticks` lists zero-based indices
 where the sample counter or timestamp failed to advance. A sample gap
 measures two received reports, so it cannot include an unfinished wait.
@@ -558,6 +559,14 @@ uv run --extra dev python -m wr2.tools.qualify_runtime \
 
 #### Suspended standing warnings and stops
 
+- **One repeated IMU sample in the read-only check.** For `--stand`, both
+  the Mac and Pi warn if the sample counter and both IMU timestamps repeat
+  together and advance on the next tick. The sample age, gap and rate must
+  still pass. Consecutive repeats, an unresolved final repeat, inconsistent
+  timestamps or a counter going backwards fail the check. See `warnings`
+  and `imu_stalled_ticks` in `summary.json`. This follows the latest-state
+  read in [ToddlerBot](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/sim/real_world.py)
+  with WR2's additional freshness and recovery checks.
 - **One or more joints silent.** Hold only their previous targets and
   keep polling. There is no individual encoder timeout that stops this
   sequence. The other joints follow the scheduled ramps. A joint with
@@ -612,8 +621,8 @@ outside the control thread. Check these fields before further motion.
   encoder to distinguish movement from a sensor error. `position_retries`
   lists resend requests. `endpoint_outliers` and `hold_misses` record misses.
 
-This behavior applies only to powered, suspended positioning. The read-only
-preflight, delivery test, walking checks and `timing.qualified` are unchanged.
+These exceptions apply only to the suspended standing test and its preflight.
+Delivery, general qualification, walking checks and `timing.qualified` are unchanged.
 
 #### Resume after reviewing a short return
 
