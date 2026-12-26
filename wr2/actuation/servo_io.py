@@ -64,6 +64,14 @@ class ServoIO:
     def read_position(self, servo_id: int, *, prior_misses=0) -> int | None:
         return self._read(self.raw.read_position, servo_id, prior_misses=prior_misses)
 
+    def confirm_position_once(self, servo_id: int) -> int | None:
+        """One new wire transaction inside a time-bounded anomaly check."""
+        return self.raw.read_position(servo_id)
+
+    @property
+    def position_frame(self):
+        return getattr(self.raw, "last_position_frame", None)
+
     def read_loaded(self, servo_id: int, *, warn=False) -> bool | None:
         return self._read(self.raw.read_loaded, servo_id, warn=warn)
 

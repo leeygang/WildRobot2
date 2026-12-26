@@ -59,6 +59,7 @@ class ServoWorker:
             health_interval_s,
         )
         self.move_time_ms = move_time_ms
+        self.max_position_age_s = max_position_age_s
         # WildRobot yields health traffic at 70% of the encoder age limit.
         self.encoder_priority_s = 0.7 * max_position_age_s
         n = len(motors)
@@ -77,6 +78,7 @@ class ServoWorker:
         self.last_write_latency_s = 0.0
         # Enabled only for the bounded supported command-delivery test.
         self.delivery_trace = None
+        self.position_check = None
         self.replaced_targets = 0
         self.write_commands = 0
         self.duplicate_writes_skipped = 0
@@ -272,6 +274,14 @@ class ServoWorker:
                     motor.servo_id, prior_misses=prior_misses
                 )
                 now = time.monotonic()
+                if (
+                    self.armed
+                    and self.position_check is not None
+                    and position is not None
+                ):
+                    # Only the owner can query this bus. Validate before updating
+                    # the cached position, velocity or freshness timestamp.
+                    position, now = self.position_check(self, cursor, position, now)
                 self.record_position(
                     cursor,
                     position,

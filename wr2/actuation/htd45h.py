@@ -211,6 +211,7 @@ class _Htd45hProtocol:
         quiet_s: float = 0.0005,
     ):
         self.transport = transport
+        self.last_position_frame = None
         self.response_timeout_s = float(response_timeout_s)
         self.quiet_s = float(quiet_s)
 
@@ -287,9 +288,14 @@ class _Htd45hProtocol:
         return int(packet.params[0]) | (int(packet.params[1]) << 8)
 
     def read_position(self, servo_id: int) -> int | None:
-        value = self._read_u16(servo_id, CMD_POS_READ)
+        packet = self._request(servo_id, CMD_POS_READ)
+        self.last_position_frame = packet.raw if packet else None
         # SERVO_POS_READ is signed, unlike position command parameters.
-        return value - 0x10000 if value is not None and value & 0x8000 else value
+        return (
+            int.from_bytes(bytes(packet.params), "little", signed=True)
+            if packet
+            else None
+        )
 
     def read_voltage_v(self, servo_id: int) -> float | None:
         value = self._read_u16(servo_id, CMD_VIN_READ)
