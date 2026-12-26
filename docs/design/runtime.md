@@ -534,50 +534,68 @@ uv run --extra dev python -m wr2.tools.qualify_runtime \
    the latest delivery on that Pi to have passed with verified release,
    matching hardware configuration and the same policy bundle. It checks
    actual servo IDs, torque, position modes, EEPROM limits and telemetry.
-2. Read the table in the Mac terminal. It shows the measured positions,
-   first legal hold, standing targets, return targets and travel for all
-   19 servos. Check the full movement against the fixture. Press Enter to
-   cancel or type **ARM** to authorize this single test. A change of more
-   than five encoder units during confirmation cancels the test.
-3. The Pi runs a 50 Hz interpolation to the bundle's observation home.
-   Like ToddlerBot's `StandPolicy` in `toddlerbot/policies/stand.py`,
-   this uses a fixed pose. Only the read-only workload runs walking inference.
-   Both ramps follow a fixed schedule. WR2 advances by at most one encoder
-   unit every two ticks (6°/s), with a minimum ramp duration of 84 ticks.
-   A 161-unit knee bend takes 6.44 s at the nominal loop rate. A lagging
-   joint does not pause the trajectory.
-4. After one second at home, the controller checks the final three distinct
-   readings from each joint. At least two must be within five units (1.2°)
-   of the target. For example, the ankle readings 608, 609 and 610 pass for
-   a target of 614. The five-second hold (250 ticks) then begins. Each
-   new reading updates that joint's three-sample window, including the
-   transition from verification. Two misses in any window stop the test.
-   Cached samples count only once. These are feedback checks, with no
-   additional movement commands or retries for a missed position.
-5. On success the Pi reverses the ramp to the legal starting pose, keeping
-   right elbow ID 42 at home. It checks the return for 1 s and requires
-   all three final readings per joint within five units, releases torque
-   and verifies release. A fault interrupts motion and triggers cleanup
-   without commanding a return. Cut power on binding, unsafe motion or
-   unconfirmed torque release.
+2. Review **both** movements in the Mac terminal. The table shows measured
+   position, first legal hold, standing home and calibrated zero for all
+   19 servos. Check clearance through full extension, including the floor,
+   wiring and fixture. Press Enter to cancel or type **ARM** to authorize
+   the test. A pose change over five units during confirmation cancels it.
+3. Like ToddlerBot's `StandPolicy` in `toddlerbot/policies/stand.py`, the
+   Pi interpolates to the policy bundle's observation home. Only the
+   read-only workload runs walking inference. Both ramps use independent
+   durations at 50 Hz, up to one unit every two ticks (6°/s), with a minimum
+   of 84 ticks per ramp. Brief tracking errors do not pause the ramps.
+4. After one second at home, each joint needs two of its last three distinct
+   readings within five units (1.2°) of the target. During the five-second
+   hold, two misses in any three fresh readings trigger recovery. An isolated
+   miss is logged. A cached sample never counts twice.
+5. After a successful hold, return to each servo's measured `zero_unit`
+   in the Pi's `motors.yml`. Zero means MJCF joint angle zero. On this robot,
+   the knees extend 165 units (39.6°) in 6.60 seconds, even if the trial
+   started close to standing. Left ankle roll remains targeted at 496 and
+   right elbow at 503. After one second at zero, all three final readings
+   per joint must be within five units. The workers release and verify torque.
+   Keep the torso supported until release is confirmed.
 
-An error above 15 units (3.6°) stops the test immediately in every phase.
-The reviewed joint must stay within five units of home throughout. The
-right elbow still requires all three readings in range for verification
-and stays within five units during the hold and return. The tilt, encoder and IMU freshness,
-voltage, temperature, torque and delivery checks stay active throughout.
-No failed motion is automatically repeated.
+#### Standing recovery and diagnostics
 
-Review `stand.json` in `results/runtime/qualification/<session>/` on the Mac.
-The adjacent `summary.json` covers the read-only stage. Inspect `passed`,
-`release_verified`, per-bus `metrics`, `settled_units` and the joint table.
-The `endpoint_outliers` field records accepted three-reading windows
-containing one miss. `hold_misses` counts distinct out-of-tolerance readings
-by joint during the hold. `tracking_fault` records an excessive tracking error.
-The Mac rechecks the schedule, commanded steps and fresh readings in
-`verify`, `stand` and `settle` on a passing trace. A suspended pass covers only this pose
-under full external support. It leaves `timing.qualified` unchanged and
-does not demonstrate weight bearing, active balance or walking.
+- At a stationary home or zero target, a failed check requests fresh encoder
+  feedback. If the joint remains 6–15 units away and all safety checks pass,
+  only that joint receives the same target again. If already in range, the
+  controller skips the extra write. It verifies the pose for another second.
+  Home verification and hold share three recovery attempts. Zero verification
+  has three attempts of its own. An interrupted hold must restart and complete
+  a full five seconds. The ramps never repeat.
+- The reviewed joint stays within five units of standing home throughout.
+  Right elbow 42 must pass all three verification samples and remain within
+  five units during hold, return and release preparation. Neither protected
+  joint is eligible for automatic correction.
+- A tracking error above 15 units (3.6°) is a stop condition. The suspended
+  test checks one possible encoder spike per trial before publishing it.
+  A jump over 15 units with 16–20 units of error is eligible only after
+  three good readings at an unchanged target, with a fresh preceding sample
+  and a reading inside the installed limits. The bus owner takes up to
+  three additional reads within one control period. Two fresh readings
+  must agree with each other, the previous reading and the target within
+  five units. Only the last confirmed reading updates the cache. No movement
+  command is used to diagnose a spike. Conflicting or insufficient feedback,
+  a second spike, a larger error or a developing tracking lag beyond 15
+  units causes shutdown.
+- Tilt, encoder and IMU freshness, voltage, temperature, torque and delivery
+  checks stay active. A safety fault interrupts motion and triggers cleanup
+  without commanding a return. Cut power if motion is unsafe or release
+  cannot be confirmed.
+
+Review `stand.json` under `results/runtime/qualification/<session>/` on the Mac.
+The adjacent `summary.json` covers the read-only stage. Check `passed`,
+`release_verified`, `phase_ticks`, `metrics`, `settled_units` and the joint table.
+`encoder_events` records previous readings, the suspect sample, raw HTD
+frames when available, timestamps, rereads and the decision. A recovered
+reading does not establish the physical cause. Use synchronized video with
+a fixed reference or an independent encoder to distinguish movement from a
+sensor error. `position_retries` records triggers, fresh confirmation,
+resends and their outcomes. `endpoint_outliers` and `hold_misses` record
+brief misses. The Mac rechecks passing traces. The test leaves
+`timing.qualified` unchanged. A pass covers suspended positioning only.
 
 #### Resume after reviewing a short return
 

@@ -23,6 +23,7 @@ SOURCES = launcher.SOURCES + (
     "wr2/tools/qualify_runtime.py",
     "wr2/tools/qualify_delivery.py",
     "wr2/tools/qualify_stand.py",
+    "wr2/tools/stand_feedback.py",
     "wr2/tools/elbow_comparison.py",
     "wr2/actuation/servo_worker.py",
     "wr2/policies/bundle.py",

@@ -1,0 +1,152 @@
+"""Raw encoder checks for the attended, suspended standing test only."""
+
+from collections import defaultdict, deque
+import time
+
+from wr2.actuation.servo_io import RETRIES, SafetyTimeout
+from wr2.tools.servo_setup import POSITION_TOLERANCE as TOLERANCE, STABLE_READINGS
+
+MAX_TRACKING_UNITS = 15
+# One settling tolerance of headroom for *checking*, never for accepting
+# an unconfirmed position or commanding a corrective motion.
+MAX_RECHECK_UNITS = MAX_TRACKING_UNITS + TOLERANCE
+
+
+def _sample(stamp, value, frame):
+    return dict(
+        time_s=stamp,
+        units=value,
+        frame_hex=frame.hex() if isinstance(frame, bytes) else None,
+    )
+
+
+def confirmed(event, period):
+    """A second abnormal reply or a timeout invalidates the entire check."""
+    rereads = event["rereads"]
+    first = event["suspect"]
+    target = event["target_units"]
+    previous = event["previous"]
+    valid = [sample["units"] for sample in rereads if sample["units"] is not None]
+    return (
+        len(previous) == STABLE_READINGS
+        and all(
+            p["target_units"] == target and abs(p["units"] - target) <= TOLERANCE
+            for p in previous
+        )
+        and MAX_TRACKING_UNITS < abs(first["units"] - target) <= MAX_RECHECK_UNITS
+        and abs(first["units"] - previous[-1]["units"]) > MAX_TRACKING_UNITS
+        and len(rereads) <= RETRIES
+        and len(valid) == 2
+        and 0 < rereads[-1]["time_s"] - first["time_s"] < period
+        and abs(valid[0] - valid[1]) <= TOLERANCE
+        and all(
+            abs(v - target) <= TOLERANCE and abs(v - previous[-1]["units"]) <= TOLERANCE
+            for v in valid
+        )
+    )
+
+
+class StandEncoderCheck:
+    """Run on the bus owner. Never send a move or publish a suspect reading."""
+
+    def __init__(self, limits, protected, events, period):
+        self.limits = limits
+        self.protected = protected
+        self.events = events
+        self.period = period
+        self.history = defaultdict(lambda: deque(maxlen=STABLE_READINGS))
+
+    def __call__(self, worker, index, value, stamp):
+        motor = worker.motors[index]
+        sid = motor.servo_id
+        target = worker.last_sent[sid]
+        low, high = self.limits[motor.name]
+        recent = self.history[sid]
+        error = abs(value - target)
+        frame = worker.bus.position_frame
+        if error > MAX_TRACKING_UNITS or not low <= value <= high:
+            event = dict(
+                joint=motor.name,
+                id=sid,
+                bus=worker.name,
+                target_units=target,
+                previous=[
+                    dict(_sample(t, v, f), target_units=u) for t, v, u, f in recent
+                ],
+                suspect=_sample(stamp, value, frame),
+                rereads=[],
+                temperature_c=float(worker.health[index, 0]),
+                voltage_v=float(worker.health[index, 1]),
+                decision="stop",
+            )
+            if recent and stamp > recent[-1][0]:
+                event["encoder_rate_units_s"] = (value - recent[-1][1]) / (
+                    stamp - recent[-1][0]
+                )
+            self.events.append(event)
+            # A steady goal and several good readings distinguish a sudden
+            # discontinuity from an actual lag accumulating during a ramp.
+            stable = (
+                len(recent) == STABLE_READINGS
+                and all(
+                    u == target and abs(v - target) <= TOLERANCE
+                    for _, v, u, _ in recent
+                )
+                and 0 < stamp - recent[-1][0] <= worker.max_position_age_s
+                and abs(value - recent[-1][1]) > MAX_TRACKING_UNITS
+            )
+            if (
+                not stable
+                or not low <= value <= high
+                or len(self.events) > 1
+                or motor.name in self.protected
+                or error > MAX_RECHECK_UNITS
+            ):
+                raise RuntimeError(
+                    f"{motor.name} unsafe encoder reading {value}, target {target}"
+                )
+            deadline = stamp + self.period
+            if worker.last_submit_s is not None:
+                deadline = min(
+                    deadline, worker.last_submit_s + worker.command_timeout_s
+                )
+            previous_time = stamp
+            good = None
+            for _ in range(RETRIES):
+                if worker.stop_event.is_set() or time.monotonic() >= deadline:
+                    break
+                try:
+                    check = worker.bus.confirm_position_once(sid)
+                except SafetyTimeout:
+                    raise
+                except OSError as exc:
+                    event["rereads"].append(
+                        dict(time_s=time.monotonic(), units=None, error=str(exc))
+                    )
+                    continue
+                now = time.monotonic()
+                event["rereads"].append(_sample(now, check, worker.bus.position_frame))
+                if not previous_time < now < deadline or worker.stop_event.is_set():
+                    break
+                previous_time = now
+                if check is None:
+                    continue
+                if (
+                    not low <= check <= high
+                    or abs(check - target) > TOLERANCE
+                    or abs(check - recent[-1][1]) > TOLERANCE
+                ):
+                    break
+                if good is not None:
+                    if not confirmed(event, self.period):
+                        break
+                    event["decision"] = "confirmed_in_range"
+                    value, stamp, frame = check, now, worker.bus.position_frame
+                    break
+                good = check
+            if event["decision"] == "stop":
+                raise RuntimeError(
+                    f"{motor.name} abnormal reading {value}, target {target}. Could not confirm recovery"
+                )
+        recent.append((stamp, value, target, frame))
+        return value, stamp

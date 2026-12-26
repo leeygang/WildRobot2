@@ -24,10 +24,9 @@ from wr2.tools.qualify_delivery import (
     stroke_offset,
 )
 from wr2.tools.servo_setup import STABLE_READINGS, VERIFY_RETRIES
+from wr2.tools.stand_feedback import MAX_TRACKING_UNITS, StandEncoderCheck, confirmed
 
 
-# Keep the existing 3.6-degree standing limit independent of future diagnostic strokes.
-MAX_TRACKING_UNITS = 15
 TICKS_PER_STEP = 2  # One 0.24 degree step per 40 ms at 50 Hz.
 STAND_SECONDS = 5.0
 
@@ -239,7 +238,10 @@ def plan(backend, obs, limits, *, delivery_review=None):
     home = np.array(c.observation_home_rad, dtype=float)
     start_units = backend._target_units(initial)
     home_units = backend._target_units(home)
-    returning = initial.copy()
+    # Match servo_setup and IMU zeroing: zero_unit is the measured encoder
+    # position for zero joint angle. It differs from the bent-knee policy home.
+    returning = np.zeros_like(home)
+    zero_units = backend._target_units(returning)
     rows = {}
     for role, motors in backend.build.boards.items():
         state = backend.last_diagnostics["buses"][role]
@@ -250,7 +252,10 @@ def plan(backend, obs, limits, *, delivery_review=None):
             i = c.actuator_names.index(name)
             raw = float(state["position_units"][j])
             start, goal = start_units[role][j], home_units[role][j]
+            zero = round(motor.zero_unit)
             low, high = limits[name]
+            if zero_units[role][j] != zero or not low <= zero <= high:
+                raise RuntimeError(f"Calibrated zero {zero} unreachable for {name}")
             if not (
                 low <= raw <= high and low <= start <= high and low <= goal <= high
             ):
@@ -264,7 +269,8 @@ def plan(backend, obs, limits, *, delivery_review=None):
             if (
                 delivery_review
                 and name == delivery_review["joint"]
-                and (abs(raw - goal) > TOLERANCE or abs(start - goal) > TOLERANCE)
+                and max(abs(raw - goal), abs(start - goal), abs(zero - goal))
+                > TOLERANCE
             ):
                 raise RuntimeError(
                     f"Reviewed {name} must already be within {TOLERANCE} units of standing "
@@ -282,15 +288,16 @@ def plan(backend, obs, limits, *, delivery_review=None):
                     raise RuntimeError(
                         "Expected inactive right elbow ID 42 at calibrated home"
                     )
-                returning[i] = home[i]
-            else:
-                returning[i] = initial[i]
+            returning[i] = motor.radians(zero, c.command_resolution_rad)
             rows[name] = dict(
                 id=motor.servo_id,
                 measured=raw,
                 start=start,
                 home=goal,
-                back=goal if name == RIGHT_ELBOW else start,
+                back=zero,
+                return_deg=round(
+                    math.degrees(abs(zero - goal) * c.command_resolution_rad), 2
+                ),
                 travel_deg=round(
                     math.degrees(abs(goal - start) * c.command_resolution_rad), 2
                 ),
@@ -298,11 +305,14 @@ def plan(backend, obs, limits, *, delivery_review=None):
     return initial, home, returning, rows
 
 
-def ramp_steps(c, rows):
+def ramp_steps(c, rows, *, returning=False):
     # Keep ToddlerBot's scaled preparation minimum, extending it for large moves.
     return TICKS_PER_STEP * max(
         math.ceil(2 * c.normalization_scale / (c.control_period_s * TICKS_PER_STEP)),
-        max(abs(row["home"] - row["start"]) for row in rows.values()),
+        max(
+            abs(row["home"] - row["back" if returning else "start"])
+            for row in rows.values()
+        ),
     )
 
 
@@ -335,30 +345,53 @@ def observe_home(windows, misses, phase, name, stamp, error):
     window.append((stamp, float(error)))
     if phase == "stand" and error > TOLERANCE:
         misses[name] = misses.get(name, 0) + 1
-        if name == RIGHT_ELBOW or sum(e > TOLERANCE for _, e in window) >= 2:
+        if name == RIGHT_ELBOW:
             raise RuntimeError(
                 f"{name} outside hold tolerance. Last three errors {[e for _, e in window]} units"
             )
+        return sum(e > TOLERANCE for _, e in window) >= 2
 
 
-def preview(rows, period, steps, hold):
+def request_recovery(report, phase, failed, protected):
+    """Restart stationary verification, never a ramp or a torque transition."""
+    destination = "settle" if phase == "settle" else "verify"
+    attempts = report["position_retries"]
+    used = sum(a["destination"] == destination for a in attempts)
+    if protected.intersection(failed) or used >= VERIFY_RETRIES:
+        raise RuntimeError(
+            f"Failed to settle in {phase} after {used} retries: {failed}"
+        )
+    attempt = dict(
+        phase=phase,
+        destination=destination,
+        tick=len(report["ticks"]),
+        attempt=used + 1,
+        joints=failed,
+    )
+    attempts.append(attempt)
+    return attempt
+
+
+def preview(rows, period, steps, hold, return_steps):
     lines = [
         "SUSPENDED STANDING ONLY. Secure the torso upright. Both feet must stay clear of the floor.",
         "Support the full weight through release. Keep the head and neck fixed at home.",
         "Clear the entire limb path, stop other controllers and keep the power cutoff in reach.",
         "All 19 servos will enable torque. Targets are in encoder units.",
-        " ID  Joint                   Measured  Start  Home  Return  Travel",
+        "Return to measured zeros straightens both knees. Check clearance through full extension.",
+        " ID  Joint                   Measured  Start  Home   Zero   To home  To zero",
     ]
     for name, row in rows.items():
         lines.append(
             f"{row['id']:3}  {name:23} {row['measured']:8.0f} {row['start']:6} {row['home']:5}"
-            f" {row['back']:7} {row['travel_deg']:6.2f} deg"
+            f" {row['back']:6} {row['travel_deg']:7.2f}° {row['return_deg']:7.2f}°"
         )
     lines.extend(
         (
-            f"Each ramp takes {steps * period:.2f}s on schedule (6 degrees/s maximum).",
+            f"Move to home in {steps * period:.2f}s, return to zero in {return_steps * period:.2f}s (6 degrees/s maximum).",
             f"Home requires two of three fresh readings within {TOLERANCE} units. "
-            f"Errors above {MAX_TRACKING_UNITS} units stop motion immediately.",
+            f"Confirmed errors above {MAX_TRACKING_UNITS} units stop motion.",
+            f"Stationary targets may be resent up to {VERIFY_RETRIES} times after fresh checks.",
             f"Check home for {HOLD * period:.2f}s, then hold for {hold * period:.2f}s before returning.",
             f"ID 42 stays at home during return. Verify for {HOLD * period:.2f}s, then release torque.",
             "A fault skips the return and triggers torque release. No active balance.",
@@ -385,11 +418,14 @@ def exercise(
     hold = math.ceil(STAND_SECONDS / period)
     report.update(
         scope="Stage A suspended pose only. No weight bearing, balance or walking.",
+        return_pose="calibrated_zero",
         delivery_session=delivery_session,
         settled_units={},
         limits=limits,
         hold_misses={},
         endpoint_outliers={},
+        encoder_events=[],
+        position_retries=[],
     )
     notice = ""
     if delivery_review:
@@ -406,7 +442,11 @@ def exercise(
     )
     report["preview"] = before
     steps = ramp_steps(c, before)
-    if confirm(notice + preview(before, period, steps, hold)).strip() != "ARM":
+    return_steps = ramp_steps(c, before, returning=True)
+    if (
+        confirm(notice + preview(before, period, steps, hold, return_steps)).strip()
+        != "ARM"
+    ):
         raise RuntimeError("Cancelled before torque enable")
     obs = checked_feedback(backend)
     start, home, back, rows = plan(
@@ -419,13 +459,20 @@ def exercise(
     report.update(
         joints=rows,
         ramp_ticks=steps,
+        return_ticks=return_steps,
         verify_ticks=HOLD,
         hold_ticks=hold,
         return_hold_ticks=HOLD,
     )
     starts = backend._target_units(start)
+    protected = {RIGHT_ELBOW}
+    if delivery_review:
+        protected.add(delivery_review["joint"])
     for worker in backend.workers.values():
         worker.delivery_trace = []
+        worker.position_check = StandEncoderCheck(
+            limits, protected, report["encoder_events"], period
+        )
     backend._hold_start_pose(obs)
     report["all_torque_enabled"] = True
     ticks = report["ticks"]
@@ -433,19 +480,26 @@ def exercise(
     checked = dict.fromkeys(backend.workers, 0)
     last_sample = None
     windows = defaultdict(lambda: deque(maxlen=STABLE_READINGS))
-    for phase, origin, goal, count in (
-        ("prepare", start, home, steps),
-        ("verify", home, home, HOLD),
-        ("stand", home, home, hold),
-        ("return", home, back, steps),
-        ("settle", back, back, HOLD),
-    ):
+    stages = {
+        "prepare": (start, home, steps, "verify"),
+        "verify": (home, home, HOLD, "stand"),
+        "stand": (home, home, hold, "return"),
+        "return": (home, back, return_steps, "settle"),
+        "settle": (back, back, HOLD, None),
+    }
+    phase, recovery = "prepare", None
+    while phase:
+        origin, goal, count, following = stages[phase]
+        if phase == "verify":
+            windows.clear()
         for index in range(1, count + 1):
             begin = clock()
             if ticks and begin - ticks[-1]["tick_s"] > deadline:
                 raise RuntimeError("Standing tick deadline exceeded")
             obs = checked_feedback(backend)
             diag = backend.last_diagnostics
+            failed = {}
+            resend = []
             # Compare encoder units to the last quantized targets actually submitted.
             prior = ticks[-1]["target_units"] if ticks else starts
             # Check every completed batch, even when two finished between observations.
@@ -492,15 +546,27 @@ def exercise(
                         raise RuntimeError(
                             f"{motor.name} tracking error {error:.1f} units in {phase}"
                         )
+                    if recovery and motor.name in recovery["joints"]:
+                        joint = recovery["joints"][motor.name]
+                        if "confirmed_s" not in joint and stamp > joint["trigger_s"]:
+                            joint.update(confirmed_s=stamp, confirmed_units=raw)
+                            if error > TOLERANCE:
+                                joint["write_tick"] = len(ticks)
+                                resend.append(motor.name)
                     if phase in ("verify", "stand"):
-                        observe_home(
+                        if observe_home(
                             windows,
                             report["hold_misses"],
                             phase,
                             motor.name,
                             stamp,
                             error,
-                        )
+                        ):
+                            failed[motor.name] = dict(
+                                id=motor.servo_id,
+                                target_units=desired,
+                                before_errors=[e for _, e in windows[motor.name]],
+                            )
                 trace = worker.delivery_trace
                 end = len(trace)
                 for batch in trace[checked[role] : end]:
@@ -527,7 +593,10 @@ def exercise(
                 target = goal
             if clock() - begin > deadline:
                 raise RuntimeError("Standing deadline exceeded before submission")
-            backend.write_joint_targets(target)
+            if resend:
+                backend.write_joint_targets(target, retry_joints=resend)
+            else:
+                backend.write_joint_targets(target)
             diag.update(
                 phase=phase,
                 tick_s=begin,
@@ -540,34 +609,131 @@ def exercise(
             previous = target
             if phase in ("verify", "stand", "settle") and index == count:
                 pose, failed, tolerated = check_stand_endpoint(backend, report, phase)
+                if recovery:
+                    for name, joint in recovery["joints"].items():
+                        if "confirmed_s" not in joint:
+                            raise RuntimeError(f"No fresh retry measurement for {name}")
+                        joint.update(after_units=pose[name], passed=name not in failed)
                 if tolerated:
                     report["endpoint_outliers"][phase] = tolerated
+                else:
+                    report["endpoint_outliers"].pop(phase, None)
                 report["settled_units"][phase] = pose
-                if failed:
-                    raise RuntimeError(f"Failed to settle in {phase}: {failed}")
+            if failed:
+                for role, worker in backend.workers.items():
+                    for j, motor in enumerate(worker.motors):
+                        if motor.name in failed:
+                            failed[motor.name]["trigger_s"] = diag["buses"][role][
+                                "position_time_s"
+                            ][j]
+                recovery = request_recovery(report, phase, failed, protected)
+                phase = recovery["destination"]
+                finish_tick(begin, period, deadline, clock, sleep)
+                break
             finish_tick(begin, period, deadline, clock, sleep)
+        else:
+            phase, recovery = following, None
 
 
 def assess(report, build, c):
     """Verify the recorded command trace and encoder results on the Pi and Mac."""
     ticks = report["ticks"]
     n = ramp_steps(c, report["joints"])
+    return_steps = ramp_steps(c, report["joints"], returning=True)
     hold = math.ceil(STAND_SECONDS / c.control_period_s)
     timing = build.config["timing"]
-    phases = (
-        ["prepare"] * n
-        + ["verify"] * HOLD
-        + ["stand"] * hold
-        + ["return"] * n
-        + ["settle"] * HOLD
-    )
+    # A retry repeats only a stationary window. Reconstruct all attempts,
+    # including any partial stand that preceded a fresh five-second hold.
+    if len(report["encoder_events"]) > 1 or any(
+        e["decision"] != "confirmed_in_range"
+        or not confirmed(e, c.control_period_s)
+        or e["joint"] in (RIGHT_ELBOW, report.get("delivery_review", {}).get("joint"))
+        for e in report["encoder_events"]
+    ):
+        raise RuntimeError("Unresolved encoder anomaly in standing trace")
+    phases = ["prepare"] * n
+    retries = {r["tick"]: r for r in report["position_retries"]}
+    if len(retries) != len(report["position_retries"]) or any(
+        r["destination"] not in ("verify", "settle") for r in retries.values()
+    ):
+        raise RuntimeError("Invalid recovery tick or destination")
+    retry_writes = defaultdict(list)
+    for destination in ("verify", "settle"):
+        attempts = [r for r in retries.values() if r["destination"] == destination]
+        if len(attempts) > VERIFY_RETRIES:
+            raise RuntimeError("Too many stationary retries")
+        for number, attempt in enumerate(attempts, 1):
+            phases.extend([destination] * HOLD)
+            pos = attempt["tick"]
+            if destination == "verify" and attempt["phase"] == "stand":
+                if not 1 <= pos - len(phases) <= hold:
+                    raise RuntimeError("Invalid interrupted hold")
+                phases.extend(["stand"] * (pos - len(phases)))
+            if (
+                pos != len(phases)
+                or attempt["phase"] != phases[-1]
+                or attempt["attempt"] != number
+                or not attempt["joints"]
+            ):
+                raise RuntimeError("Inconsistent standing recovery")
+            for name, joint in attempt["joints"].items():
+                if name == RIGHT_ELBOW or name == report.get("delivery_review", {}).get(
+                    "joint"
+                ):
+                    raise RuntimeError(f"Retry on protected {name}")
+                role, j = next(
+                    (key, j)
+                    for key, group in build.boards.items()
+                    for j, m in enumerate(group)
+                    if m.name == name
+                )
+                raw = ticks[pos - 1]["buses"][role]
+                if (
+                    joint["id"] != build.boards[role][j].servo_id
+                    or joint["target_units"] != ticks[pos - 1]["target_units"][role][j]
+                    or joint["trigger_s"] != raw["position_time_s"][j]
+                    or joint["confirmed_s"] <= joint["trigger_s"]
+                ):
+                    raise RuntimeError(f"No fresh retry feedback for {name}")
+                fresh = next(
+                    (
+                        i
+                        for i in range(pos, min(pos + HOLD, len(ticks)))
+                        if ticks[i]["buses"][role]["position_time_s"][j]
+                        > joint["trigger_s"]
+                    ),
+                    None,
+                )
+                if fresh is None:
+                    raise RuntimeError(f"Missing retry read on {name}")
+                sample = ticks[fresh]["buses"][role]
+                if (
+                    sample["position_time_s"][j] != joint["confirmed_s"]
+                    or sample["position_units"][j] != joint["confirmed_units"]
+                ):
+                    raise RuntimeError(f"Retry feedback differs on {name}")
+                error = abs(joint["confirmed_units"] - joint["target_units"])
+                if error > MAX_TRACKING_UNITS or (error > TOLERANCE) != (
+                    "write_tick" in joint
+                ):
+                    raise RuntimeError(f"Invalid position recovery on {name}")
+                if "write_tick" in joint:
+                    tick = joint["write_tick"]
+                    if tick != fresh:
+                        raise RuntimeError("Position retry outside stationary window")
+                    retry_writes[tick].append(joint["id"])
+        phases.extend([destination] * HOLD)
+        if destination == "verify":
+            phases.extend(["stand"] * hold)
+            home_end = len(phases)
+            phases.extend(["return"] * return_steps)
     if [t["phase"] for t in ticks] != phases:
         raise RuntimeError("Incomplete suspended standing sequence")
     # Recompute the three fresh readings at each endpoint, including before
     # the five-second hold. A saved median alone cannot establish freshness.
     endpoints = (
-        ("verify", n + HOLD, "home", HOLD),
-        ("stand", n + HOLD + hold, "home", hold),
+        ("verify", home_end - hold, "home", HOLD),
+        ("stand", home_end, "home", hold),
         ("settle", len(phases), "back", HOLD),
     )
     for phase, end, _, _ in endpoints:
@@ -626,13 +792,20 @@ def assess(report, build, c):
         if np.abs(changes).max() > 1:
             raise RuntimeError(f"Standing command step exceeds one unit on {role}")
         if np.any(changes[:n:TICKS_PER_STEP]) or np.any(
-            changes[n + HOLD + hold : -HOLD : TICKS_PER_STEP]
+            changes[home_end : home_end + return_steps : TICKS_PER_STEP]
         ):
             raise RuntimeError(f"Unexpected standing command during a dwell on {role}")
-        if not np.array_equal(
-            np.count_nonzero(changes, axis=1), [b["writes"] for b in batches]
-        ):
-            raise RuntimeError(f"Partial standing write on {role}")
+        counts_by_tick = np.count_nonzero(changes, axis=1)
+        retry_count = 0
+        for i, batch in enumerate(batches):
+            expected = tuple(
+                m.servo_id for m in motors if m.servo_id in retry_writes.get(i, ())
+            )
+            if tuple(batch.get("retry_ids", ())) != expected or batch[
+                "writes"
+            ] != counts_by_tick[i] + len(expected):
+                raise RuntimeError(f"Partial or unexpected standing write on {role}")
+            retry_count += len(expected)
         states = [t["buses"][role] for t in ticks]
         ages = np.array([s["position_age_s"] for s in states])
         if not np.all((ages >= 0) & (ages <= timing["max_position_age_s"][role])):
@@ -654,19 +827,29 @@ def assess(report, build, c):
                         f"Reviewed {motor.name} left standing home tolerance"
                     )
         tracking = np.abs(feedback - np.vstack((starts, commands[:-1])))
-        hold_tracking = tracking[n + HOLD : n + HOLD + hold]
+        hold_tracking = tracking[home_end - hold : home_end]
         if tracking.max() > MAX_TRACKING_UNITS:
             raise RuntimeError(f"Standing tracking failed on {role}")
-        for i in range(n, n + HOLD + hold):
+        for i in range(n, home_end):
+            if i in retries:
+                windows.clear()
             for j, motor in enumerate(motors):
-                observe_home(
+                if observe_home(
                     windows,
                     misses,
                     phases[i],
                     motor.name,
                     states[i]["position_time_s"][j],
                     tracking[i, j],
-                )
+                ) and motor.name not in retries.get(i + 1, {}).get("joints", {}):
+                    raise RuntimeError(
+                        f"{motor.name} outside tolerance twice in three readings"
+                    )
+        zeros = [round(m.zero_unit) for m in motors]
+        if not np.all(commands[home_end + return_steps :] == zeros):
+            raise RuntimeError(f"Incorrect calibrated zero return on {role}")
+        if not np.all(commands[n:home_end] == [r["home"] for r in rows]):
+            raise RuntimeError(f"Standing target changed during a hold on {role}")
         for phase, end, key, duration in endpoints:
             goal = [r[key] for r in rows]
             if not np.all(commands[end - duration : end] == goal):
@@ -681,6 +864,7 @@ def assess(report, build, c):
             raise RuntimeError(f"Unsafe standing health on {role}")
         report["metrics"][role] = dict(
             writes=sum(b["writes"] for b in batches),
+            position_retry_writes=retry_count,
             max_submit_to_finish_s=latency,
             max_encoder_age_s=float(ages.max()),
             max_tracking_error_units=float(tracking.max()),
