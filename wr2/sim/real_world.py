@@ -332,6 +332,7 @@ class RealWorld:
         self.actuator_names = contract.actuator_names
         self.control_period_s = contract.control_period_s
         self.armed = False
+        self._zeroing_units = None
         self.zero_yaw = None
         self.last_diagnostics = {}
         self.workers = workers if workers is not None else {}
@@ -503,7 +504,21 @@ class RealWorld:
             )
         return self._hold_start_pose()
 
-    def _hold_start_pose(self, observation=None):
+    def _start_pose(self, observation, *, zero_first):
+        """Use the same torque-enable targets for preview, confirmation and arming."""
+        if not zero_first:
+            start = startup_target(self.contract, observation.joint_position_rad)
+            return start, self._target_units(start)
+        # A passive joint can be outside the policy range. Hold its encoder
+        # exactly and restrict subsequent commands to the path toward zero.
+        return observation.joint_position_rad.copy(), {
+            role: [
+                round(v) for v in self.last_diagnostics["buses"][role]["position_units"]
+            ]
+            for role in self.workers
+        }
+
+    def _hold_start_pose(self, observation=None, *, zero_first=False):
         """Stage a safe hold on every bus before enabling any of them."""
         if sensor_kind(self.build.config) == "icm45686":
             imu = self.build.config.get("imu", {})
@@ -519,8 +534,7 @@ class RealWorld:
         ):
             raise RuntimeError("Initial torso tilt exceeds the configured limit")
         c = self.contract
-        start = startup_target(c, observation.joint_position_rad)
-        commands = self._target_units(start)
+        start, commands = self._start_pose(observation, zero_first=zero_first)
         for role, units in commands.items():
             measured = self.last_diagnostics["buses"][role]["position_units"]
             if not np.all((measured >= 0) & (measured <= 1000)):
@@ -537,6 +551,7 @@ class RealWorld:
         for worker in self.workers.values():
             if not worker.arm_done.wait(2) or worker.error:
                 raise RuntimeError(f"Arming failed on {worker.name}: {worker.error}")
+        self._zeroing_units = commands if zero_first else None
         self.armed = True
         return start
 
@@ -560,10 +575,39 @@ class RealWorld:
                 )
         return commands
 
+    def write_zero_step(self, targets, *, retry_joints=()):
+        """A passive pose may only move inward, one encoder count at a time."""
+        if not self.armed or self._zeroing_units is None:
+            raise RuntimeError("Initial zeroing is not active")
+        commands = {}
+        for role, worker in self.workers.items():
+            commands[role] = []
+            for motor, previous in zip(worker.motors, self._zeroing_units[role]):
+                value = targets[motor.name]
+                zero = round(motor.zero_unit)
+                if (
+                    type(value) is not int
+                    or abs(value - previous) > 1
+                    or not min(previous, zero) <= value <= max(previous, zero)
+                ):
+                    raise RuntimeError(f"Unsafe zeroing step for {motor.name}")
+                commands[role].append(value)
+        self._submit_units(commands, retry_joints)
+        self._zeroing_units = commands
+
     def write_joint_targets(self, target_position_rad, *, retry_joints=()):
         if not self.armed:
             raise RuntimeError("Robot is not armed")
         commands = self._target_units(target_position_rad)
+        if self._zeroing_units is not None:
+            if self._zeroing_units != self._target_units(
+                np.zeros(len(self.actuator_names))
+            ):
+                raise RuntimeError("Initial zeroing is incomplete")
+            self._zeroing_units = None
+        self._submit_units(commands, retry_joints)
+
+    def _submit_units(self, commands, retry_joints):
         for role, values in commands.items():
             worker = self.workers[role]
             if retry_joints:

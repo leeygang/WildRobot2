@@ -165,14 +165,6 @@ def evidence(root, build, bundle, *, host=None):
         assess(stand, build, bundle.contract)
         if not stand["pose_verified"] or not stand["command_trace_verified"]:
             raise ValueError("Standing trace did not verify")
-        legs = (
-            stand["joints"][bundle.contract.actuator_names[i]]
-            for i in bundle.contract.active_indices
-        )
-        if any(abs(row["start"] - row["back"]) > TOLERANCE for row in legs):
-            raise ValueError(
-                "Use a passing standing trial starting near calibrated zero"
-            )
         result = dict(
             stand_session=session.name,
             stand_sha256=file_sha256(path),
@@ -186,16 +178,17 @@ def evidence(root, build, bundle, *, host=None):
     )
 
 
-def preview(c, report, rows, steps):
+def preview(c, report, rows, zero_steps, steps):
     lines = [
         "SUPPORTED WALK. Use an overhead harness that can take the full weight at any moment.",
-        "Feet on a level, clear, nonslip surface. Allow forward travel and full leg motion.",
+        "Support the torso upright over a level, nonslip surface. Allow full knee extension and forward travel.",
+        "Check that every limb can move freely to zero from its present pose. Clear any obstruction before proceeding.",
         "Keep hands clear, secure head and neck, stop other controllers and keep a physical power cutoff in reach.",
         f"Standing evidence {report['stand_session']}. Check the starting pose below.",
-        "ID   Joint                    Measured   Home",
+        "ID   Joint                    Measured    Zero   Standing",
     ]
     lines.extend(
-        f"{r['id']:2}   {name:23}  {r['measured']:6g}   {r['home']:4}"
+        f"{r['id']:2}   {name:23}  {r['measured']:6g}    {r['back']:4}       {r['home']:4}"
         for name, r in rows.items()
     )
     if "delivery_review" in report:
@@ -205,7 +198,8 @@ def preview(c, report, rows, steps):
         )
     lines.extend(
         [
-            f"Move to standing over {steps * c.control_period_s:.2f}s, verify for 1s and hold for 5s.",
+            f"Move all 19 servos to calibrated zero over {zero_steps * c.control_period_s:.2f}s, then verify for 1s.",
+            f"After zero is verified, move to standing over {steps * c.control_period_s:.2f}s, verify for 1s and hold for 5s.",
             f"Then {WALK_TICKS} policy ticks at 50 Hz, forward {command(c)[0]:.5f} m/s, no added delay.",
             "The policy controls 12 leg joints. Waist and arms including ID 42 hold home.",
             f"While powered, readings outside {c.voltage_range_v[0]:g}–{c.voltage_range_v[1]:g} V warn.",
