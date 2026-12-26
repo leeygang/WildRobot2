@@ -273,7 +273,7 @@ a retry deadline of one control period (20 ms) from submission. Torque release
 has its own retry budget during shutdown. Only a valid response updates the
 position timestamp. The leg and upper-body freshness limits remain 100 ms
 and 250 ms for preflight, delivery and general policy runs. The powered
-suspended standing test uses the bounded recovery interval described below.
+suspended standing test checks each board separately as described below.
 
 On a failed run, the summary retains metrics from completed ticks. The fault
 message gives the age at the rejected tick, which can be higher than the last
@@ -545,80 +545,75 @@ uv run --extra dev python -m wr2.tools.qualify_runtime \
    read-only workload runs walking inference. Both ramps use independent
    durations at 50 Hz, up to one unit every two ticks (6°/s), with a minimum
    of 84 ticks per ramp. Brief tracking errors do not pause the ramps.
-4. After one second at home, each joint needs two of its last three distinct
-   readings within five units (1.2°) of the target. During the five-second
-   hold, two misses in any three fresh readings trigger recovery. An isolated
-   miss is logged. A cached sample never counts twice.
-5. After a successful hold, return to each servo's measured `zero_unit`
-   in the Pi's `motors.yml`. Zero means MJCF joint angle zero. On this robot,
-   the knees extend 165 units (39.6°) in 6.60 seconds, even if the trial
-   started close to standing. Left ankle roll remains targeted at 496 and
-   right elbow at 503. After one second at zero, all three final readings
-   per joint must be within five units. The workers release and verify torque.
-   Keep the torso supported until release is confirmed.
+4. Check home for one second, then hold for five seconds. Check the last
+   three distinct readings at each endpoint. At least two must be within
+   five units (1.2°) of home. The reviewed joint and right elbow require
+   all three. A missed check produces a warning. The schedule continues.
+5. Return toward each servo's measured `zero_unit` in the Pi's `motors.yml`.
+   Zero means MJCF joint angle zero. The knees normally extend 165 units
+   (39.6°) over 6.60 seconds. Left ankle roll stays at 496 and the right
+   elbow at 503. After one second at zero, all three final readings per
+   joint must be within five units for verification. The workers release
+   and verify torque. Keep supporting WR2 until release is confirmed.
 
-#### Standing recovery and diagnostics
+#### Suspended standing warnings and stops
 
-- The configured encoder ages are warning thresholds during powered
-  suspended standing. The 100 ms leg setting was a provisional five-tick
-  budget for measuring the USB buses. It is independent of the command
-  watchdog. A late sample keeps its original timestamp while polling
-  continues. Allow up to three more 20 ms ticks for fresh feedback.
-  With the installed settings, feedback older than 160 ms on a leg or
-  310 ms on the upper body stops the test. Invalid timestamps still stop
-  immediately. Preflight and walking remain strict.
-- A delayed reading cannot count as a fresh vote or justify resending
-  a movement command. The ramps stay on schedule. At the end of a
-  stationary phase WR2 holds the same targets for up to three extra
-  ticks to obtain fresh feedback before moving on or declaring success.
-- A completed movement batch taking more than 20 ms but no more than
-  the configured cycle deadline (25 ms here) produces a warning. A
-  fourth consecutive late movement batch on the same bus, a batch over
-  the cycle deadline, or a lost or replaced command fails the trial.
-  The separate delivery qualification retains its 20 ms limit.
-- At a stationary home or zero target, a failed check requests fresh encoder
-  feedback. If the joint remains 6–15 units away and all safety checks pass,
-  only that joint receives the same target again. If already in range, the
-  controller skips the extra write. It verifies the pose for another second.
-  Home verification and hold share three recovery attempts. Zero verification
-  has three attempts of its own. An interrupted hold must restart and complete
-  a full five seconds. The ramps never repeat.
-- The reviewed joint stays within five units of standing home throughout.
-  Right elbow 42 must pass all three verification samples and remain within
-  five units during hold, return and release preparation. Neither protected
-  joint is eligible for automatic correction.
-- A tracking error above 15 units (3.6°) is a stop condition. The suspended
-  test checks one possible encoder spike per trial before publishing it.
-  A jump over 15 units with 16–20 units of error is eligible only after
-  three good readings at an unchanged target, with a fresh preceding sample
-  and a reading inside the installed limits. The bus owner takes up to
-  three additional reads within one control period. Two fresh readings
-  must agree with each other, the previous reading and the target within
-  five units. Only the last confirmed reading updates the cache. No movement
-  command is used to diagnose a spike. Conflicting or insufficient feedback,
-  a second spike, a larger error or a developing tracking lag beyond 15
-  units causes shutdown.
-- Tilt, encoder and IMU freshness, voltage, temperature, torque and delivery
-  checks stay active. A safety fault interrupts motion and triggers cleanup
-  without commanding a return. Cut power if motion is unsafe or release
-  cannot be confirmed.
+- **One or more joints silent.** Hold only their previous targets and
+  keep polling. There is no individual encoder timeout that stops this
+  sequence. The other joints follow the scheduled ramps. A joint with
+  fresh feedback can rejoin a ramp at the usual speed. During the return
+  it moves only toward zero. No joint jumps to catch up.
+- **Whole board silent.** Stop when the board's freshness window has expired
+  and every servo on that board has been polled without a position reply
+  since the last response. Also stop if polling itself stalls for that
+  window. The installed windows are 100 ms per leg board and 250 ms for
+  the upper body. A slow sweep with retries gets time to reach the last
+  responding ID. A valid reply with an implausible position proves that
+  the board is communicating. It cannot refresh the trusted position.
+  The distinction follows the separate transaction and per-ID checks
+  in ToddlerBot's [Dynamixel client](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_control/dynamixel_client.cpp).
+  WR2 polls HTD servos individually and uses its own board timings.
+- **Unexpected tilt.** Stop when torso tilt reaches the configured 0.5 rad
+  (28.6°). The IMU detects tilt, so an upright vertical drop may go
+  undetected. Use a secure fixture. Lost IMU monitoring, command watchdog
+  expiry, transport failure, unsafe voltage, temperature, torque or installed
+  travel, and invalid data still invoke safety shutdown. A stop skips the
+  return and triggers torque release. Cut power if motion is unsafe or
+  release cannot be confirmed.
+- **Individual tracking or health issue.** A tracking error over 15 units
+  (3.6°), overdue health data, or a protected joint outside its hold band
+  isolates that joint. A sudden 16–20 unit jump at a steady unprotected
+  target can receive up to three read-only checks within one tick. Two
+  agreeing good replies clear the spike. Otherwise the worker continues
+  polling until a reading is within five units of its target. Suspect
+  samples stay out of the trusted cache. No stale sample counts toward
+  verification or authorizes a resend.
+- **Ordinary position misses.** Three distinct readings 6–15 units from a
+  stationary target can trigger a resend for that joint. Each joint gets
+  up to three such retries at home and three at zero. Right elbow 42 and
+  the reviewed joint receive no automatic correction. Retries never
+  restart the hold or extend a phase. Late batches and missed endpoint
+  checks produce warnings.
 
 Review `stand.json` under `results/runtime/qualification/<session>/` on the Mac.
-The adjacent `summary.json` covers the read-only stage. Check `passed`,
-`release_verified`, `phase_ticks`, `metrics`, `settled_units` and the joint table.
-The Pi streams warnings to the Mac outside the control thread. In `warnings`,
-each encoder delay has one entry with the first and peak age and the tick
-where the reading recovered. A missing recovery tick means the run ended
-before recovery was confirmed. Communication retry counts are cumulative
-across the session. They do not measure consecutive misses.
-`encoder_events` records previous readings, the suspect sample, raw HTD
-frames when available, timestamps, rereads and the decision. A recovered
-reading does not establish the physical cause. Use synchronized video with
-a fixed reference or an independent encoder to distinguish movement from a
-sensor error. `position_retries` records triggers, fresh confirmation,
-resends and their outcomes. `endpoint_outliers` and `hold_misses` record
-brief misses. The Mac rechecks passing traces. The test leaves
-`timing.qualified` unchanged. A pass covers suspended positioning only.
+The adjacent `summary.json` covers the read-only stage. The Pi streams warnings
+outside the control thread. Check these fields before further motion.
+
+- `completed` means the sequence finished with verified release. The diagnostic
+  command can exit successfully with `passed: false`. A pass also requires
+  `pose_verified` at all three endpoints and `command_trace_verified`. The Mac
+  checks the recorded targets and diagnostics even for an unverified pose.
+  Check `unverified_joints`, `settled_units`, `phase_ticks` and `metrics`.
+- `warnings` records the first and peak age for each delay and the tick
+  where fresh feedback returned. An absent recovery tick means recovery was
+  unconfirmed. Communication retry counts are cumulative across the session.
+- `encoder_events` records raw frames when available, timestamps, preceding
+  readings, rereads and the decision. Use synchronized video or an independent
+  encoder to distinguish movement from a sensor error. `position_retries`
+  lists resend requests. `endpoint_outliers` and `hold_misses` record misses.
+
+This behavior applies only to powered, suspended positioning. The read-only
+preflight, delivery test, walking checks and `timing.qualified` are unchanged.
 
 #### Resume after reviewing a short return
 
@@ -642,7 +637,7 @@ newer delivery, or a missing prior pass blocks this path.
 The original delivery stays failed. The standing test repeats its read-only
 preflight and starts from the current pose after **ARM**. The reviewed joint
 must already be within five units of standing home before and after
-confirmation and stay within that band throughout motion. For ID 11 this
+confirmation. A deviation during motion generates a warning and holds that joint. For ID 11 this
 means 503–513 around a target of 508 with the reviewed configuration.
 The test records both sessions in `stand.json` under `delivery_session`
 and `delivery_review`. It never repeats the powered delivery stroke or

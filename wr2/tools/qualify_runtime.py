@@ -403,7 +403,13 @@ def run(
             )
         elif warning["kind"] == "encoder_spike":
             print(f"WARNING {warning['joint']} spike cleared on fresh reads.")
-    if stand and report["passed"]:
+        elif warning["kind"] == "encoder_rejected":
+            print(
+                f"WARNING {warning['joint']} rejected a reading of {warning['units']} "
+                f"at target {warning['target_units']}. See encoder_events."
+            )
+    completed = report.get("completed", report["passed"]) if stand else report["passed"]
+    if stand and completed:
         from wr2.tools.qualify_stand import assess
 
         try:
@@ -412,10 +418,20 @@ def run(
             ):
                 raise ValueError("Pi standing evidence differs from the Mac")
             assess(report, build, bundle.contract)
+            if report["passed"] != (
+                report["pose_verified"] and report["command_trace_verified"]
+            ):
+                raise ValueError(
+                    "Pi standing verdict differs from the recorded evidence"
+                )
         except (ValueError, RuntimeError, KeyError) as exc:
             raise LoopError(
                 f"Standing trace verification failed for {path}. {exc}"
             ) from exc
+        if not report["passed"]:
+            print(
+                "WARNING Diagnostic completed with incomplete verification. Review stand.json before further motion."
+            )
     print(
         json.dumps(
             {
@@ -429,7 +445,7 @@ def run(
     print(
         f"Saved {path}. Review before further motion. No arming permission was changed."
     )
-    return 0 if status == 0 and report["passed"] and report["release_verified"] else 1
+    return 0 if status == 0 and completed and report["release_verified"] else 1
 
 
 def main():

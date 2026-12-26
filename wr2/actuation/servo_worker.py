@@ -79,6 +79,8 @@ class ServoWorker:
         # Enabled only for the bounded supported command-delivery test.
         self.delivery_trace = None
         self.position_check = None
+        self.stand_feedback = {}
+        self.silent_ids = set()
         self.replaced_targets = 0
         self.write_commands = 0
         self.duplicate_writes_skipped = 0
@@ -152,6 +154,7 @@ class ServoWorker:
                 "position_units": self.position.copy(),
                 "velocity_units_s": self.velocity.copy(),
                 "position_time_s": self.position_time.copy(),
+                **self.stand_feedback,
                 "position_misses": self.position_misses.copy(),
                 "position_recoveries": self.position_recoveries.copy(),
                 "read_retries": self.bus.read_retries,
@@ -170,11 +173,31 @@ class ServoWorker:
             }
 
     def record_position(
-        self, index, position, now, *, elapsed_s=0.0, misses=0, resumed=False
+        self,
+        index,
+        position,
+        now,
+        *,
+        elapsed_s=0.0,
+        misses=0,
+        resumed=False,
+        missing_reply=False,
     ):
         if position is not None and not 0 <= position <= 1000:
             raise ValueError(f"Invalid encoder position on {self.name}")
         with self.lock:
+            if self.position_check is not None:
+                # A reply withheld from the trusted cache still proves bus activity.
+                if missing_reply:
+                    self.silent_ids.add(self.motors[index].servo_id)
+                else:
+                    self.silent_ids.clear()
+                    self.stand_feedback["last_position_reply_s"] = now
+                self.stand_feedback.update(
+                    isolated_ids=tuple(self.position_check.isolated),
+                    silent_ids=tuple(self.silent_ids),
+                    last_position_poll_s=now,
+                )
             self.max_position_read_s = max(self.max_position_read_s, elapsed_s)
             self.position_misses[index] += misses
             if position is None:
@@ -273,6 +296,7 @@ class ServoWorker:
                 position = self.bus.read_position(
                     motor.servo_id, prior_misses=prior_misses
                 )
+                missing_reply = position is None
                 now = time.monotonic()
                 if (
                     self.armed
@@ -289,8 +313,9 @@ class ServoWorker:
                     elapsed_s=now - begin,
                     misses=self.bus.last_read_misses,
                     resumed=prior_misses > 0,
+                    missing_reply=missing_reply,
                 )
-                interrupted = position is None and (
+                interrupted = missing_reply and (
                     self.pending is not None or self.arm_target is not None
                 )
                 if interrupted:

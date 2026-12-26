@@ -22,13 +22,28 @@ from wr2.sim.interface import RobotObservation, _vector
 from wr2.sim.robot import EXTERNAL_JOINTS
 
 
-# Only the attended, suspended trial has a bounded recovery interval.
-# This is a control-loop budget, separate from wire transaction retries.
-STAND_GRACE_TICKS = 3
-
-
-def stand_encoder_timeout(limit, period):
-    return limit + STAND_GRACE_TICKS * period
+def check_stand_bus(role, state, limit):
+    """Require live encoder feedback on each USB board during suspended motion."""
+    ages = np.asarray(state["position_age_s"])
+    bus_age = state["bus_age_s"]
+    poll_age = state["poll_age_s"]
+    if (
+        not np.isfinite(ages).all()
+        or np.any(ages < 0)
+        or not 0 <= poll_age <= bus_age < np.inf
+    ):
+        raise RuntimeError(f"Invalid encoder timestamps on {role}")
+    # A full retry sweep can take longer than a board's freshness window.
+    # The last responding ID must have had another chance to answer.
+    if poll_age > limit:
+        raise RuntimeError(
+            f"{role} bus unavailable. No encoder polling progress for {poll_age * 1000:.1f} ms"
+        )
+    if bus_age > limit and len(state.get("silent_ids", ())) == len(ages):
+        raise RuntimeError(
+            f"{role} bus unavailable. No fresh encoder replies from any of "
+            f"{len(ages)} servos within {limit * 1000:g} ms"
+        )
 
 
 class StaleImuError(RuntimeError):
@@ -238,6 +253,7 @@ class RealWorld:
 
     def read(self, *, suspended_stand=False):
         timing, c = self.build.config["timing"], self.contract
+        diagnostic = suspended_stand and self.armed
         position, velocity = (
             # Keep the trained 21-joint observation layout. The two external
             # joints contribute zero position error and zero velocity.
@@ -250,10 +266,14 @@ class RealWorld:
             now = time.monotonic()
             ages = now - state["position_time_s"]
             limit = timing["max_position_age_s"][role]
-            if suspended_stand and self.armed:
-                limit = stand_encoder_timeout(limit, c.control_period_s)
+            state["position_age_s"] = ages
+            if diagnostic:
+                reply = state.get("last_position_reply_s", max(state["position_time_s"]))
+                state["bus_age_s"] = now - reply
+                state["poll_age_s"] = now - state.get("last_position_poll_s", reply)
+                check_stand_bus(role, state, limit)
             bad = np.flatnonzero(~np.isfinite(ages) | (ages < 0) | (ages > limit))
-            if bad.size:
+            if bad.size and not diagnostic:
                 details = []
                 for index in bad:
                     motor = worker.motors[index]
@@ -269,8 +289,11 @@ class RealWorld:
                     + " | ".join(details)
                 )
             health, health_ages = state["health"], now - state["health_time_s"]
-            if not np.isfinite(health).all() or np.any(
-                health_ages > timing["max_health_age_s"]
+            if (
+                not np.isfinite(health).all()
+                or not np.isfinite(health_ages).all()
+                or np.any(health_ages < 0)
+                or (not diagnostic and np.any(health_ages > timing["max_health_age_s"]))
             ):
                 raise RuntimeError(f"Missing or stale servo health on {role}")
             if np.any(health[:, 0] >= c.temperature_shutdown_c):
@@ -293,11 +316,8 @@ class RealWorld:
                     * state["velocity_units_s"][i]
                     * c.command_resolution_rad
                 )
-            diagnostics["buses"][role] = {
-                **state,
-                "position_age_s": ages,
-                "health_age_s": health_ages,
-            }
+            state["health_age_s"] = health_ages
+            diagnostics["buses"][role] = state
         if isinstance(self.imu, Icm45686Worker):
             # Pair the ICM sample counter with the timestamp from the same read.
             reading, imu_diagnostics = self.imu.read(with_diagnostics=True)
