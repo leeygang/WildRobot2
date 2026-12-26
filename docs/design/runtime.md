@@ -349,7 +349,7 @@ uv run --extra dev python -m wr2.tools.qualify_runtime --host wrdev.local --deli
 ```
 
 Add `--dry-run` for a local preview with no SSH or hardware access. Without
-`--delivery`, `--elbows` or `--stand` the command stays read-only.
+`--delivery`, `--elbows`, `--stand` or `--walk` the command stays read-only.
 
 1. The Mac collects a fresh 1,500-tick read-only run using the same pinned
    code, bundle and hardware snapshot as the delivery test. Failure stops
@@ -652,7 +652,71 @@ The test records both sessions in `stand.json` under `delivery_session`
 and `delivery_review`. It never repeats the powered delivery stroke or
 changes authorization for walking.
 
-### 5. General runtime trials on the Pi, only after qualification
+### 5. Supported walking policy test from the Mac
+
+**Fit an overhead harness that can take WR2's full weight immediately.**
+The Pi releases torque at the end of the trial or on a fault, possibly
+mid-step. There is no automatic recovery or return to zero. Leave room for
+the torso to travel forward and for either foot to lift. Keep people and
+cables out of the leg path. Keep the physical motor cutoff within reach.
+
+Preview from the Mac repository root. This checks the local standing record
+and runs the actual ONNX actor for 50 ticks with ideal joint following.
+It opens no SSH connection or hardware. It cannot establish balance.
+
+```bash
+uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
+  --host wrdev.local --walk --dry-run
+```
+
+For the attended trial, use a clear, level, nonslip floor. Secure the head
+and neck at home. Start with the legs near their calibrated zeros as in
+the verified standing test. Support the torso, stop other controllers,
+power the servo buses and leave torque off.
+
+```bash
+uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
+  --host wrdev.local --walk --diagnose-timing
+```
+
+1. The Mac and Pi independently replay the latest passing stand for this
+   robot. A newer failed stand blocks the test. They check the same
+   `stand.json` digest, policy artifacts, hardware configuration, near-zero
+   leg start, verified endpoints, command trace and torque release. The
+   launcher publishes the committed revision and repeats 1,500 read-only
+   ticks at the forward command with the strict walking checks. All IMU
+   samples must advance. Keep the installed `timing.qualified` unchanged.
+2. Check the measured positions, home targets and harness before typing
+   **WALK**. Press Enter to cancel. The Pi checks the pose again, then
+   approaches home at up to 6°/s. It checks home for one second and holds
+   for five. Walking starts automatically only after successful verification.
+3. The Pi resets the policy history and runs the twelve leg outputs,
+   including left hip roll, for 50 ticks at 50 Hz. The seven upper-body
+   servos including ID 42 hold home. The command is 0.08306 m/s forward,
+   zero lateral and zero yaw. Actual travel depends on contact and support.
+   The actor can move a target by up to 27 encoder units
+   (6.48°) per tick. Control, IMU and servo I/O all run locally on the Pi.
+4. Keep the harness in place through verified release. Ctrl-C requests a
+   shutdown. An SSH disconnect can be slow to propagate. Use the physical
+   cutoff if motion is unsafe or torque release is uncertain.
+
+This trial uses the restored 40M bundle by default. It scales the 0.10 m/s
+ToddlerBot command by 0.8306 and follows the [ToddlerBot hardware
+path](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/policies/mjx_policy.py)
+with zero added action delay. The trained observation history stays intact.
+The deployed actuator already receives a 20 ms move command. Its physical
+response delay remains to be measured during walking. The slower WR2
+approach uses the verified standing ramp before the handoff.
+
+Review `results/runtime/qualification/<session>/walk.json` on the Mac.
+Both machines replay completed policy outputs and check the delivered
+targets. Review `walk_metrics`, `metrics`, `warnings`, `errors`,
+`release_verified` and the recorded motion before another trial. A pass
+covers execution and feedback for this short supported trial. Confirm foot
+clearance, slipping and harness loading by observation or video. The test
+does not measure distance or authorize unsupported walking.
+
+### 6. General runtime trials on the Pi, only after qualification
 
 **A read-only pass leaves `timing.qualified` false.** It cannot establish
 loaded write latency or physical command delivery. Review those measurements

@@ -23,6 +23,7 @@ SOURCES = launcher.SOURCES + (
     "wr2/tools/qualify_runtime.py",
     "wr2/tools/qualify_delivery.py",
     "wr2/tools/qualify_stand.py",
+    "wr2/tools/qualify_walk.py",
     "wr2/tools/stand_feedback.py",
     "wr2/tools/elbow_comparison.py",
     "wr2/actuation/servo_worker.py",
@@ -38,7 +39,7 @@ SOURCES = launcher.SOURCES + (
 )
 
 
-def summarize(path, build, contract, steps=STEPS, *, stand=False):
+def summarize(path, build, contract, steps=STEPS, *, stand=False, walk=False):
     """Review actual read-only ticks. No command delivery can be qualified here."""
     limits = build.config["timing"]
     errors = []
@@ -91,6 +92,14 @@ def summarize(path, build, contract, steps=STEPS, *, stand=False):
         for n, r in enumerate(ticks)
     ):
         errors.append("Invalid inference sequence or hardware target submitted")
+    if walk:
+        from wr2.tools.qualify_walk import command
+
+        forward = command(contract)
+        if rows[0].get("action_delay_steps") != 0 or any(
+            not np.allclose(t["command"], forward, atol=1e-7, rtol=0) for t in ticks
+        ):
+            errors.append("Read-only workload differs from the supported walk")
     # Only completed observations have full telemetry. Exclude the fault
     # timestamp from the control cadence and retain the original fault reason.
     periods = np.diff([r["time_s"] for r in rows if r["event"] in ("tick", "complete")])
@@ -219,16 +228,17 @@ def run(
     diagnose_timing=False,
     stand=False,
     reviewed_delivery=None,
+    walk=False,
 ):
     if reviewed_delivery is not None and not stand:
         raise ValueError("--reviewed-delivery requires --stand")
     if hold_42 and not delivery:
         raise ValueError("--hold-42 requires --delivery")
-    if sum((delivery, elbows, stand)) > 1:
+    if sum((delivery, elbows, stand, walk)) > 1:
         raise ValueError(
-            "Choose either delivery, the elbow comparison or suspended standing"
+            "Choose either delivery, the elbow comparison, suspended standing or supported walking"
         )
-    powered = delivery or elbows or stand
+    powered = delivery or elbows or stand or walk
     bundle = PolicyBundle.load(bundle_path)
     root = launcher.ROOT
     if git(root, "status", "--porcelain", "--", *SOURCES):
@@ -257,6 +267,17 @@ def run(
     ]
     if diagnose_timing:
         command.append("--diagnose-timing")
+    if dry_run or walk:
+        build = HardwareBuild.load(
+            root / "wr2/descriptions/wr2/motors.yml", bundle.contract
+        )
+    if walk:
+        from wr2.tools import qualify_walk
+
+        evidence = qualify_walk.evidence(root / base, build, bundle, host=host)
+        policy = qualify_walk.load_policy(bundle)
+        forward = qualify_walk.command(bundle.contract)
+        command.extend(["--action-delay-steps", "0", "--command", *map(str, forward)])
     manifest = dict(
         git_sha=sha,
         source=str(source),
@@ -279,6 +300,15 @@ def run(
             manifest["delivery_command"].append("--elbows")
         if hold_42:
             manifest["delivery_command"].append("--hold-42")
+        if walk:
+            manifest["delivery_command"].extend(["--walk", evidence["stand_sha256"]])
+            manifest["supported_walk"] = dict(
+                **evidence,
+                command=forward,
+                action_delay_steps=0,
+                ticks=qualify_walk.WALK_TICKS,
+                torque_release="immediate at trial end or fault",
+            )
         if stand:
             manifest["delivery_command"].append("--stand")
             if reviewed_delivery is not None:
@@ -286,9 +316,8 @@ def run(
                     ["--reviewed-delivery", reviewed_delivery]
                 )
     if dry_run:
-        build = HardwareBuild.load(
-            root / "wr2/descriptions/wr2/motors.yml", bundle.contract
-        )
+        if walk:
+            manifest["supported_walk"]["mock"] = qualify_walk.mock_preview(policy)
         if stand:
             from wr2.tools.qualify_stand import delivery_evidence
 
@@ -320,6 +349,11 @@ def run(
     )
     remote.copy(local / "motors.yml", str(output / "motors.yml"), download=True)
     build = HardwareBuild.load(local / "motors.yml", bundle.contract)
+    if (
+        walk
+        and qualify_walk.evidence(root / base, build, bundle, host=host) != evidence
+    ):
+        raise LoopError("Standing evidence changed before preflight")
     if reviewed_delivery is not None:
         from wr2.tools.qualify_stand import delivery_evidence
 
@@ -366,7 +400,7 @@ def run(
         )
     log = local / "ticks.jsonl"
     remote.copy(log, str(output / "ticks.jsonl"), download=True)
-    result = summarize(log, build, bundle.contract, stand=stand)
+    result = summarize(log, build, bundle.contract, stand=stand, walk=walk)
     if status:
         result["passed"] = False
         result["errors"].append(f"Pi command exited with status {status}")
@@ -384,6 +418,12 @@ def run(
     if not powered:
         print("Read-only check complete. Torque was not enabled.")
         return 0
+    if walk:
+        print(
+            f"Matched standing test {evidence['stand_session']}. Fit the overhead harness before confirming. "
+            "WR2 will release torque after one second of walking or on a fault.",
+            flush=True,
+        )
     if stand:
         print(
             "STAGE A. Suspend WR2 securely by the torso, both feet clear of the floor. "
@@ -391,7 +431,7 @@ def run(
             flush=True,
         )
     print(
-        "Read-only check passed. The supported test requires confirmation on the Pi.",
+        "Read-only check passed. Confirm the supported test in this terminal.",
         flush=True,
     )
     command = (
@@ -404,7 +444,13 @@ def run(
         ["ssh", *remote.options, "-t", remote.target, command]
     ).returncode
     path = local / (
-        "stand.json" if stand else "elbows.json" if elbows else "delivery.json"
+        "walk.json"
+        if walk
+        else "stand.json"
+        if stand
+        else "elbows.json"
+        if elbows
+        else "delivery.json"
     )
     if (
         remote.python(
@@ -443,15 +489,15 @@ def run(
                 f"at target {warning['target_units']}. See encoder_events."
             )
     completed = report.get("completed", report["passed"]) if stand else report["passed"]
-    if stand and completed:
+    if (stand or walk) and completed:
         from wr2.tools.qualify_stand import assess
 
         try:
-            if reviewed_delivery is not None and any(
-                report[k] != value for k, value in evidence.items()
+            if (walk or reviewed_delivery is not None) and any(
+                report.get(k, {}) != value for k, value in evidence.items()
             ):
                 raise ValueError("Pi standing evidence differs from the Mac")
-            assess(report, build, bundle.contract)
+            assess(report, build, bundle.contract, walk_policy=policy if walk else None)
             if report["passed"] != (
                 report["pose_verified"] and report["command_trace_verified"]
             ):
@@ -460,7 +506,7 @@ def run(
                 )
         except (ValueError, RuntimeError, KeyError) as exc:
             raise LoopError(
-                f"Standing trace verification failed for {path}. {exc}"
+                f"Motion trace verification failed for {path}. {exc}"
             ) from exc
         if not report["passed"]:
             print(
@@ -496,6 +542,11 @@ def main():
         "--stand",
         action="store_true",
         help="After read-only timing, offer one attended suspended home pose, hold and return",
+    )
+    motion.add_argument(
+        "--walk",
+        action="store_true",
+        help="After verified standing and strict read-only timing, offer 50 supported forward policy ticks",
     )
     motion.add_argument(
         "--elbows",
@@ -534,6 +585,7 @@ def main():
                 args.hold_42,
                 args.diagnose_timing,
                 stand=args.stand,
+                walk=args.walk,
                 reviewed_delivery=args.reviewed_delivery,
             )
         )

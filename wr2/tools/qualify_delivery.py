@@ -480,7 +480,15 @@ def assess(backend, report):
 
 
 def run_check(
-    backend, policy, limits, *, elbows=False, hold_42=False, stand=False, **kwargs
+    backend,
+    policy,
+    limits,
+    *,
+    elbows=False,
+    hold_42=False,
+    stand=False,
+    walk=False,
+    **kwargs,
 ):
     report = dict(
         passed=False,
@@ -492,12 +500,26 @@ def run_check(
     )
     try:
         try:
-            if sum((stand, elbows, hold_42)) > 1:
+            if sum((stand, elbows, hold_42, walk)) > 1:
                 raise ValueError("Choose one powered qualification mode")
-            if stand:
+            if stand or walk:
                 from wr2.tools import qualify_stand
 
-                qualify_stand.exercise(backend, limits, report, **kwargs)
+                if walk and (
+                    policy is None
+                    or policy.action_delay_steps != 0
+                    or not kwargs.get("stand_sha256")
+                ):
+                    raise ValueError(
+                        "Walking requires verified standing evidence and a real-time policy"
+                    )
+                qualify_stand.exercise(
+                    backend,
+                    limits,
+                    report,
+                    walk_policy=policy if walk else None,
+                    **kwargs,
+                )
             elif elbows:
                 from wr2.tools import elbow_comparison
 
@@ -515,8 +537,13 @@ def run_check(
         for worker in backend.workers.values():
             if worker.error:
                 raise RuntimeError(worker.error)
-        if stand:
-            qualify_stand.assess(report, backend.build, backend.contract)
+        if stand or walk:
+            qualify_stand.assess(
+                report,
+                backend.build,
+                backend.contract,
+                walk_policy=policy if walk else None,
+            )
         elif not elbows:
             assess(backend, report)
     except (Exception, KeyboardInterrupt) as exc:
@@ -535,7 +562,7 @@ def run_check(
         for role, w in backend.workers.items()
         if isinstance(getattr(w, "bus", None), ServoIO)
     }
-    if stand and "warnings" in report:
+    if (stand or walk) and "warnings" in report:
         for role, counts in report["io_retries"].items():
             if counts["read"] or counts["write"]:
                 report["warnings"].append(dict(kind="io_retries", bus=role, **counts))
@@ -562,7 +589,7 @@ def run_check(
         except (ValueError, RuntimeError) as exc:
             report["errors"].append(str(exc))
     report["passed"] = not report["errors"] and report["release_verified"]
-    if stand:
+    if stand or walk:
         report["completed"] = report["passed"]
         report["passed"] = (
             report["completed"]
@@ -579,6 +606,11 @@ def main():
     mode.add_argument("--elbows", action="store_true")
     mode.add_argument("--hold-42", action="store_true")
     mode.add_argument("--stand", action="store_true")
+    mode.add_argument(
+        "--walk",
+        metavar="STAND_SHA256",
+        help="One supported trial pinned to the Mac's standing record",
+    )
     parser.add_argument("--reviewed-delivery")
     args = parser.parse_args()
     if args.reviewed_delivery is not None and not args.stand:
@@ -588,9 +620,10 @@ def main():
         parser.error("Powered delivery requires an attended terminal")
     bundle = PolicyBundle.load(session / "bundle")
     build = HardwareBuild.load(session / "motors.yml", bundle.contract)
-    if not summarize(session / "ticks.jsonl", build, bundle.contract, stand=args.stand)[
-        "passed"
-    ]:
+    walk = args.walk is not None
+    if not summarize(
+        session / "ticks.jsonl", build, bundle.contract, stand=args.stand, walk=walk
+    )["passed"]:
         parser.error("Read-only qualification failed")
 
     def stop(signum, frame):
@@ -600,7 +633,17 @@ def main():
         signal.signal(sig, stop)
     options = {}
     output = nullcontext()
-    if args.stand:
+    if walk:
+        from wr2.tools import qualify_walk
+        from wr2.tools.stand_feedback import warning_stream
+
+        output = warning_stream()
+        options = qualify_walk.evidence(session.parent, build, bundle)
+        if options["stand_sha256"] != args.walk:
+            parser.error(
+                "Pi standing evidence differs from the Mac. No torque enabled."
+            )
+    elif args.stand:
         from wr2.tools.qualify_stand import delivery_evidence
         from wr2.tools.stand_feedback import warning_stream
 
@@ -619,7 +662,9 @@ def main():
         ) as exc:
             parser.error(f"Standing preflight failed. No torque enabled. {exc}")
     limits = check_buses(build)
-    if args.stand:
+    if walk:
+        policy = qualify_walk.load_policy(bundle)
+    elif args.stand:
         policy = None
     elif args.elbows:
         from wr2.tools.elbow_comparison import elbow_build
@@ -633,14 +678,16 @@ def main():
             action_delay_steps=bundle.contract.training_action_delay_steps,
         )
     path = session / (
-        "stand.json"
+        "walk.json"
+        if walk
+        else "stand.json"
         if args.stand
         else "elbows.json"
         if args.elbows
         else "delivery.json"
     )
     with path.open("x") as stream, output as warn:
-        if args.stand:
+        if args.stand or walk:
             options["warn"] = warn
         result = run_check(
             RealWorld(bundle.contract, build),
@@ -649,11 +696,14 @@ def main():
             elbows=args.elbows,
             hold_42=args.hold_42,
             stand=args.stand,
+            walk=walk,
             **options,
         )
         json.dump(result, stream, default=json_value, allow_nan=False)
     label = "Elbow comparison" if args.elbows else "Delivery test"
-    if args.stand:
+    if walk:
+        label = "Supported walking policy trial"
+    elif args.stand:
         label = "Suspended standing test"
     elif args.hold_42:
         label = "18-servo delivery with ID 42 holding home"
@@ -667,7 +717,7 @@ def main():
         print(reason)
     if not result["shutdown_complete"]:
         print("Cut servo power. Shutdown was not confirmed.")
-    return 0 if result.get("completed", result["passed"]) else 1
+    return 0 if result["completed" if args.stand else "passed"] else 1
 
 
 if __name__ == "__main__":
