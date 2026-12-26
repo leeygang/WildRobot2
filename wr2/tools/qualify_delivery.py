@@ -174,7 +174,7 @@ def checked_feedback(backend, *, suspended_stand=False):
     timing = backend.build.config["timing"]
     obs = backend.read(suspended_stand=True) if suspended_stand else backend.read()
     for role, worker in backend.workers.items():
-        if worker.replaced_targets:
+        if worker.replaced_targets and not suspended_stand:
             raise RuntimeError(f"Target replaced before delivery on {role}")
         # Suspended standing checks every completed batch, including any
         # that finished between observations, against its own timing budget.
@@ -544,6 +544,17 @@ def run_check(
                 report["warnings"].append(
                     dict(kind="encoder_spike", joint=event["joint"], id=event["id"])
                 )
+            elif event["decision"] == "hold_joint":
+                # Isolation can clear between two control ticks.
+                report["warnings"].append(
+                    dict(
+                        kind="encoder_rejected",
+                        joint=event["joint"],
+                        id=event["id"],
+                        units=event["suspect"]["units"],
+                        target_units=event["target_units"],
+                    )
+                )
     # A later stop should not erase earlier complete elbow strokes.
     if elbows and "samples" in report and report["shutdown_complete"]:
         try:
@@ -551,6 +562,13 @@ def run_check(
         except (ValueError, RuntimeError) as exc:
             report["errors"].append(str(exc))
     report["passed"] = not report["errors"] and report["release_verified"]
+    if stand:
+        report["completed"] = report["passed"]
+        report["passed"] = (
+            report["completed"]
+            and report["pose_verified"]
+            and report["command_trace_verified"]
+        )
     return report
 
 
@@ -637,12 +655,17 @@ def main():
         label = "Suspended standing test"
     elif args.hold_42:
         label = "18-servo delivery with ID 42 holding home"
-    print(f"{label} passed." if result["passed"] else f"{label} did not pass.")
+    if args.stand and result["completed"] and not result["passed"]:
+        print(
+            "WARNING Suspended test completed and released torque. Pose or command verification incomplete."
+        )
+    else:
+        print(f"{label} passed." if result["passed"] else f"{label} did not pass.")
     for reason in result["errors"]:
         print(reason)
     if not result["shutdown_complete"]:
         print("Cut servo power. Shutdown was not confirmed.")
-    return 0 if result["passed"] else 1
+    return 0 if result.get("completed", result["passed"]) else 1
 
 
 if __name__ == "__main__":

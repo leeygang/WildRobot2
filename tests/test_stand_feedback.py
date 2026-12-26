@@ -126,18 +126,36 @@ def test_478_spike_only_publishes_confirmed_feedback(monkeypatch, replies):
         ([493, 494, 494, 460], 0),  # gross error
         ([495, 490, 485, 478], 0),  # accumulating lag
         ([493, 478], 0),  # insufficient history
-        ([493, 494, 494, 478, 495, 494, 478], 0),  # recurring anomaly
+        ([493, 494, 494, 478, 495, 494, 478, 478], 1),  # recurring anomaly
     ],
 )
-def test_uncertain_or_unsafe_reading_stops_without_replaying_motion(
+def test_uncertain_reading_isolates_only_this_joint_until_recovery(
     monkeypatch, values, reads
 ):
     worker, wire, events = setup_guard(monkeypatch, values)
+    original = worker.record_position
+
+    def record(index, position, stamp, **kwargs):
+        original(index, position, stamp, **kwargs)
+        if not wire.values:
+            worker.stop()
+
+    worker.record_position = record
     worker.run()
-    assert worker.error and not worker.shutdown_errors
-    assert events[-1]["decision"] == "stop" and len(events[-1]["rereads"]) == reads
+    assert not worker.error and not worker.shutdown_errors
+    assert (
+        events[-1]["decision"] == "hold_joint" and len(events[-1]["rereads"]) == reads
+    )
     assert worker.write_commands == 0 and worker.position[0] != 478
     assert CMD_LOAD_OR_UNLOAD_READ in wire.calls
+    assert worker.snapshot()["isolated_ids"] == (15,)
+    assert worker.snapshot()["silent_ids"] == ()
+    assert worker.snapshot()["last_position_reply_s"] > worker.position_time[0]
+    assert worker.position_check(worker, 0, 485, wire.now)[0] is None
+    recovered, stamp = worker.position_check(worker, 0, 495, wire.now)
+    worker.record_position(0, recovered, stamp)
+    assert recovered == 495
+    assert worker.snapshot()["isolated_ids"] == ()
 
 
 @pytest.mark.parametrize("reason", ["protected", "late", "changed", "stop", "limits"])
@@ -157,6 +175,10 @@ def test_ineligible_rechecks(monkeypatch, reason):
         wire.latency = 0.021
     if reason == "stop":
         worker.stop()
-    with pytest.raises(RuntimeError):
-        guard(worker, 0, value, wire.now)
-    assert events[0]["decision"] == "stop"
+    if reason == "limits":
+        with pytest.raises(RuntimeError, match="unsafe"):
+            guard(worker, 0, value, wire.now)
+        assert events[0]["decision"] == "stop"
+    else:
+        assert guard(worker, 0, value, wire.now)[0] is None
+        assert events[0]["decision"] == "hold_joint"

@@ -80,6 +80,7 @@ class StandEncoderCheck:
         self.events = events
         self.period = period
         self.history = defaultdict(lambda: deque(maxlen=STABLE_READINGS))
+        self.isolated = set()
 
     def __call__(self, worker, index, value, stamp):
         motor = worker.motors[index]
@@ -89,6 +90,11 @@ class StandEncoderCheck:
         recent = self.history[sid]
         error = abs(value - target)
         frame = worker.bus.position_frame
+        if sid in self.isolated and low <= value <= high:
+            if error > TOLERANCE:
+                return None, stamp
+            self.isolated.remove(sid)
+            recent.clear()
         if error > MAX_TRACKING_UNITS or not low <= value <= high:
             event = dict(
                 joint=motor.name,
@@ -120,16 +126,16 @@ class StandEncoderCheck:
                 and 0 < stamp - recent[-1][0] <= worker.max_position_age_s
                 and abs(value - recent[-1][1]) > MAX_TRACKING_UNITS
             )
-            if (
-                not stable
-                or not low <= value <= high
-                or len(self.events) > 1
-                or motor.name in self.protected
-                or error > MAX_RECHECK_UNITS
-            ):
+            if not low <= value <= high:
                 raise RuntimeError(
                     f"{motor.name} unsafe encoder reading {value}, target {target}"
                 )
+            # Keep the suspect value out of the trusted cache. Only this
+            # joint holds its target while normal polling continues.
+            event["decision"] = "hold_joint"
+            if not stable or motor.name in self.protected or error > MAX_RECHECK_UNITS:
+                self.isolated.add(sid)
+                return None, stamp
             deadline = stamp + self.period
             if worker.last_submit_s is not None:
                 deadline = min(
@@ -156,9 +162,11 @@ class StandEncoderCheck:
                 previous_time = now
                 if check is None:
                     continue
+                if not low <= check <= high:
+                    event["decision"] = "stop"
+                    raise RuntimeError(f"{motor.name} outside installed servo limits")
                 if (
-                    not low <= check <= high
-                    or abs(check - target) > TOLERANCE
+                    abs(check - target) > TOLERANCE
                     or abs(check - recent[-1][1]) > TOLERANCE
                 ):
                     break
@@ -169,9 +177,8 @@ class StandEncoderCheck:
                     value, stamp, frame = check, now, worker.bus.position_frame
                     break
                 good = check
-            if event["decision"] == "stop":
-                raise RuntimeError(
-                    f"{motor.name} abnormal reading {value}, target {target}. Could not confirm recovery"
-                )
+            if event["decision"] == "hold_joint":
+                self.isolated.add(sid)
+                return None, stamp
         recent.append((stamp, value, target, frame))
         return value, stamp
