@@ -17,7 +17,13 @@ from wr2.policies.bundle import OnnxPolicy, PolicyBundle
 from wr2.policies.walk import WalkPolicy
 from wr2.sensing.icm45686_imu import Icm45686Worker
 from wr2.sim.interface import RobotObservation, _vector
-from wr2.sim.real_world import HardwareBuild, RealWorld, StaleImuError, startup_target
+from wr2.sim.real_world import (
+    HardwareBuild,
+    RealWorld,
+    ServoVoltageError,
+    StaleImuError,
+    startup_target,
+)
 
 
 def json_value(value):
@@ -286,6 +292,8 @@ def run_trial(
         details = {}
         if isinstance(exc, StaleImuError):
             details["imu_fault"] = exc.details
+        if isinstance(exc, ServoVoltageError):
+            details["voltage_fault"] = exc.details
         if diagnose_timing and backend.imu.last_poll is not None:
             stamp, empty = backend.imu.last_poll
             details["imu_poll"] = dict(completed_s=stamp, consecutive_empty=empty)

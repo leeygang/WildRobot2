@@ -764,6 +764,42 @@ def test_stale_imu_preserves_rejected_age_and_final_trace(contract, monkeypatch,
     assert result["imu_timing_events"] == [pause]
 
 
+def test_read_only_voltage_fault_keeps_rejected_readings(contract, tmp_path):
+    from wr2.sim.real_world import ServoVoltageError
+    from wr2.tools.qualify_runtime import summarize
+
+    build = make_hardware(contract)
+    readings = [9.6, 12.6, 9.5, 11.0, 12.7, 12.0]
+    state = dict(
+        health=np.array([[30, v, 0] for v in readings]),
+        health_time_s=np.full((6, 3), 9.98),
+    )
+    backend, log = MockBackend(contract), Log()
+    backend.wait_ready = backend.read
+
+    def fail():
+        raise ServoVoltageError(
+            "left_leg", build.boards["left_leg"], state, 10.0, contract.voltage_range_v
+        )
+
+    backend.read = fail
+    with pytest.raises(ServoVoltageError):
+        run_trial(
+            WalkPolicy(contract, Actor(), action_delay_steps=0),
+            backend,
+            [0, 0, 0],
+            max_steps=1,
+            logger=log,
+            read_only=True,
+            realtime=False,
+        )
+    path = tmp_path / "ticks.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in log.records))
+    result = summarize(path, build, contract, steps=1)
+    assert result["shutdown_complete"] and not result["passed"] and result["ticks"] == 0
+    assert [v["voltage_v"] for v in result["voltage_fault"]["readings"]] == [9.5, 12.7]
+
+
 def test_hardware_build_rejects_missing_and_duplicate_mapping(contract, tmp_path):
     import yaml
 
@@ -2067,6 +2103,8 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "walk_limit",
         "walk_late",
         "walk_stale",
+        "walk_low_voltage",
+        "walk_high_voltage",
         "walk_invalid",
         "walk_no_evidence",
         "tilt",
@@ -2165,6 +2203,10 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             extra = {}
             if self.armed and self.motors[0].name == "left_hip_pitch":
                 tick = len(self.delivery_trace)
+                # Reject the observation after 24 completed policy ticks.
+                if tick == 654 and fault in ("walk_low_voltage", "walk_high_voltage"):
+                    health[1, 1] = 9.412 if fault == "walk_low_voltage" else 12.811
+                    health_stamps[1, 1] = now - 0.004
                 if tick >= 40:
                     if fault == "bus_silent":
                         stamps[:] = now - 1
@@ -2385,6 +2427,30 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             assert not result["passed"]
             return
         assert result["release_verified"], result["errors"]
+        if fault in ("walk_low_voltage", "walk_high_voltage"):
+            low = fault == "walk_low_voltage"
+            assert not result["passed"] and not result["completed"]
+            assert len(result["ticks"]) == 654
+            assert all(len(trace) == 654 for trace in result["delivery_trace"].values())
+            assert result["ticks"][-1]["buses"]["left_leg"]["health"][1, 1] == 12.0
+            saved = json.loads(json.dumps(result, default=json_value, allow_nan=False))
+            event = saved["voltage_fault"]
+            assert event["bus"] == "left_leg"
+            assert event["range_v"] == [9.6, 12.6]
+            assert len(event["readings"]) == 1
+            reading = event["readings"][0]
+            assert reading["id"] == config["motors"]["left_hip_roll"]["id"]
+            assert reading["joint"] == "left_hip_roll"
+            assert reading["voltage_v"] == (9.412 if low else 12.811)
+            assert reading["direction"] == ("low" if low else "high")
+            assert event["checked_s"] - reading["sample_s"] == pytest.approx(0.004)
+            assert (
+                event["checked_s"]
+                <= saved["shutdown_requested_s"]
+                <= saved["shutdown_complete_s"]
+            )
+            assert "left_hip_roll" in saved["errors"][0]
+            return
         if fault != "walk":
             assert not result["passed"]
             expected = {
