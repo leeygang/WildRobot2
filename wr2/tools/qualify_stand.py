@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import yaml
 
-from wr2.sim.real_world import startup_target
+from wr2.sim.real_world import STAND_GRACE_TICKS, stand_encoder_timeout, startup_target
 from wr2.sensing.icm45686_imu import MAX_SAMPLE_GAP_S
 from wr2.tools.qualify_delivery import (
     HOLD,
@@ -352,6 +352,63 @@ def observe_home(windows, misses, phase, name, stamp, error):
         return sum(e > TOLERANCE for _, e in window) >= 2
 
 
+def encoder_warnings(build, period, buses, phase, tick, gaps, warnings, warn=None):
+    """Coalesce a run of late samples into one warning without refreshing the cache."""
+    for role, motors in build.boards.items():
+        limit = build.config["timing"]["max_position_age_s"][role]
+        timeout = stand_encoder_timeout(limit, period)
+        for motor, age in zip(motors, buses[role]["position_age_s"]):
+            name = motor.name
+            if not 0 <= age <= timeout:
+                raise RuntimeError(f"Stale standing feedback on {role} for {name}")
+            if age <= limit:
+                if name in gaps:
+                    gaps.pop(name)["recovered_tick"] = tick
+                continue
+            if name not in gaps:
+                gaps[name] = dict(
+                    kind="encoder_age",
+                    joint=name,
+                    id=motor.servo_id,
+                    phase=phase,
+                    tick=tick,
+                    limit_s=limit,
+                    first_age_s=age,
+                    peak_age_s=age,
+                )
+                warnings.append(gaps[name])
+                if warn:
+                    warn(
+                        f"{phase} tick {tick} — {name} (ID {motor.servo_id}) "
+                        f"encoder age {age * 1000:.2f} ms, warning at {limit * 1000:g} ms. "
+                        f"Continuing while polling, stop at {timeout * 1000:g} ms."
+                    )
+            event = gaps[name]
+            event["peak_age_s"] = max(event["peak_age_s"], age)
+            if tick - event["tick"] >= STAND_GRACE_TICKS:
+                raise RuntimeError(f"Encoder feedback did not recover for {name}")
+
+
+def check_completed_write(
+    role, index, batch, period, deadline, late, warnings, warn=None
+):
+    """Only an actually completed write can use the cycle's overrun allowance."""
+    if not batch["writes"]:
+        return
+    elapsed = batch["finish_s"] - batch["submit_s"]
+    if not 0 <= elapsed <= deadline:
+        raise RuntimeError(f"Late standing command on {role} ({elapsed * 1000:.2f} ms)")
+    if elapsed <= period:
+        late[role] = 0
+        return
+    late[role] += 1
+    if late[role] > STAND_GRACE_TICKS:
+        raise RuntimeError(f"Repeated late standing commands on {role}")
+    warnings.append(dict(kind="late_write", bus=role, tick=index, elapsed_s=elapsed))
+    if warn:
+        warn(f"{role} batch {index} completed in {elapsed * 1000:.2f} ms. Continuing.")
+
+
 def request_recovery(report, phase, failed, protected):
     """Restart stationary verification, never a ramp or a torque transition."""
     destination = "settle" if phase == "settle" else "verify"
@@ -389,6 +446,7 @@ def preview(rows, period, steps, hold, return_steps):
     lines.extend(
         (
             f"Move to home in {steps * period:.2f}s, return to zero in {return_steps * period:.2f}s (6 degrees/s maximum).",
+            f"Late encoder readings warn for up to {STAND_GRACE_TICKS} ticks. Endpoints require fresh feedback.",
             f"Home requires two of three fresh readings within {TOLERANCE} units. "
             f"Confirmed errors above {MAX_TRACKING_UNITS} units stop motion.",
             f"Stationary targets may be resent up to {VERIFY_RETRIES} times after fresh checks.",
@@ -409,6 +467,7 @@ def exercise(
     delivery_session,
     delivery_review=None,
     confirm=input,
+    warn=None,
     clock=time.monotonic,
     sleep=time.sleep,
 ):
@@ -426,6 +485,7 @@ def exercise(
         endpoint_outliers={},
         encoder_events=[],
         position_retries=[],
+        warnings=[],
     )
     notice = ""
     if delivery_review:
@@ -476,10 +536,20 @@ def exercise(
     backend._hold_start_pose(obs)
     report["all_torque_enabled"] = True
     ticks = report["ticks"]
+
+    def warn_motion(kind, message, **fields):
+        report["warnings"].append(
+            dict(kind=kind, phase=phase, tick=len(ticks), message=message, **fields)
+        )
+        if warn:
+            warn(message)
+
     previous = start
     checked = dict.fromkeys(backend.workers, 0)
+    late = dict.fromkeys(backend.workers, 0)
     last_sample = None
     windows = defaultdict(lambda: deque(maxlen=STABLE_READINGS))
+    gaps = {}
     stages = {
         "prepare": (start, home, steps, "verify"),
         "verify": (home, home, HOLD, "stand"),
@@ -492,12 +562,24 @@ def exercise(
         origin, goal, count, following = stages[phase]
         if phase == "verify":
             windows.clear()
-        for index in range(1, count + 1):
+        index = extra = 0
+        while index < count:
+            index += 1
             begin = clock()
             if ticks and begin - ticks[-1]["tick_s"] > deadline:
                 raise RuntimeError("Standing tick deadline exceeded")
-            obs = checked_feedback(backend)
+            obs = checked_feedback(backend, suspended_stand=True)
             diag = backend.last_diagnostics
+            encoder_warnings(
+                backend.build,
+                period,
+                diag["buses"],
+                phase,
+                len(ticks),
+                gaps,
+                report["warnings"],
+                warn,
+            )
             failed = {}
             resend = []
             # Compare encoder units to the last quantized targets actually submitted.
@@ -546,6 +628,10 @@ def exercise(
                         raise RuntimeError(
                             f"{motor.name} tracking error {error:.1f} units in {phase}"
                         )
+                    if motor.name in gaps:
+                        # The last known position still has to satisfy the hard
+                        # guards above. It cannot confirm recovery or cast a vote.
+                        continue
                     if recovery and motor.name in recovery["joints"]:
                         joint = recovery["joints"][motor.name]
                         if "confirmed_s" not in joint and stamp > joint["trigger_s"]:
@@ -554,6 +640,7 @@ def exercise(
                                 joint["write_tick"] = len(ticks)
                                 resend.append(motor.name)
                     if phase in ("verify", "stand"):
+                        misses = report["hold_misses"].get(motor.name, 0)
                         if observe_home(
                             windows,
                             report["hold_misses"],
@@ -567,14 +654,27 @@ def exercise(
                                 target_units=desired,
                                 before_errors=[e for _, e in windows[motor.name]],
                             )
+                        if report["hold_misses"].get(motor.name, 0) > misses:
+                            warn_motion(
+                                "hold_miss",
+                                f"{motor.name} (ID {motor.servo_id}) "
+                                f"measured {raw:g}, target {desired}. Checking fresh feedback.",
+                                joint=motor.name,
+                                id=motor.servo_id,
+                            )
                 trace = worker.delivery_trace
                 end = len(trace)
-                for batch in trace[checked[role] : end]:
-                    if (
-                        batch["writes"]
-                        and batch["finish_s"] - batch["submit_s"] > period
-                    ):
-                        raise RuntimeError(f"Late standing command on {role}")
+                for batch_index in range(checked[role], end):
+                    check_completed_write(
+                        role,
+                        batch_index,
+                        trace[batch_index],
+                        period,
+                        deadline,
+                        late,
+                        report["warnings"],
+                        warn,
+                    )
                 checked[role] = end
             sample = (diag["imu"]["sample_count"], obs.time_s - diag["imu_age_s"][0])
             if last_sample is not None and (
@@ -607,7 +707,18 @@ def exercise(
             )
             ticks.append(diag)
             previous = target
-            if phase in ("verify", "stand", "settle") and index == count:
+            if phase in ("verify", "stand", "settle") and index == count and not failed:
+                if gaps:
+                    # Keep the existing stationary command and watchdog alive.
+                    # Do not start the next motion or declare success on old data.
+                    if extra >= STAND_GRACE_TICKS:
+                        raise RuntimeError(
+                            "Encoder feedback did not recover at end of " + phase
+                        )
+                    extra += 1
+                    index -= 1
+                    finish_tick(begin, period, deadline, clock, sleep)
+                    continue
                 pose, failed, tolerated = check_stand_endpoint(backend, report, phase)
                 if recovery:
                     for name, joint in recovery["joints"].items():
@@ -616,6 +727,11 @@ def exercise(
                         joint.update(after_units=pose[name], passed=name not in failed)
                 if tolerated:
                     report["endpoint_outliers"][phase] = tolerated
+                    warn_motion(
+                        "endpoint_outlier",
+                        f"{phase} accepted two of three readings for "
+                        + ", ".join(tolerated),
+                    )
                 else:
                     report["endpoint_outliers"].pop(phase, None)
                 report["settled_units"][phase] = pose
@@ -627,6 +743,11 @@ def exercise(
                                 "position_time_s"
                             ][j]
                 recovery = request_recovery(report, phase, failed, protected)
+                warn_motion(
+                    "position_retry",
+                    f"{phase} recovery {recovery['attempt']}/{VERIFY_RETRIES} for "
+                    + ", ".join(failed),
+                )
                 phase = recovery["destination"]
                 finish_tick(begin, period, deadline, clock, sleep)
                 break
@@ -642,6 +763,16 @@ def assess(report, build, c):
     return_steps = ramp_steps(c, report["joints"], returning=True)
     hold = math.ceil(STAND_SECONDS / c.control_period_s)
     timing = build.config["timing"]
+    gaps, warnings, delayed = {}, [], []
+    for i, tick in enumerate(ticks):
+        encoder_warnings(
+            build, c.control_period_s, tick["buses"], tick["phase"], i, gaps, warnings
+        )
+        delayed.append(bool(gaps))
+    if gaps or warnings != [
+        w for w in report["warnings"] if w["kind"] == "encoder_age"
+    ]:
+        raise RuntimeError("Unresolved or inconsistent standing encoder warnings")
     # A retry repeats only a stationary window. Reconstruct all attempts,
     # including any partial stand that preceded a fresh five-second hold.
     if len(report["encoder_events"]) > 1 or any(
@@ -652,6 +783,17 @@ def assess(report, build, c):
     ):
         raise RuntimeError("Unresolved encoder anomaly in standing trace")
     phases = ["prepare"] * n
+
+    def stationary(phase, duration):
+        """Replay a bounded endpoint wait from the actual ages in the trace."""
+        phases.extend([phase] * duration)
+        for _ in range(STAND_GRACE_TICKS):
+            if len(phases) > len(ticks) or not delayed[len(phases) - 1]:
+                break
+            phases.append(phase)
+        if len(phases) > len(ticks) or delayed[len(phases) - 1]:
+            raise RuntimeError(f"Missing fresh encoder feedback at end of {phase}")
+
     retries = {r["tick"]: r for r in report["position_retries"]}
     if len(retries) != len(report["position_retries"]) or any(
         r["destination"] not in ("verify", "settle") for r in retries.values()
@@ -663,10 +805,10 @@ def assess(report, build, c):
         if len(attempts) > VERIFY_RETRIES:
             raise RuntimeError("Too many stationary retries")
         for number, attempt in enumerate(attempts, 1):
-            phases.extend([destination] * HOLD)
+            stationary(destination, HOLD)
             pos = attempt["tick"]
             if destination == "verify" and attempt["phase"] == "stand":
-                if not 1 <= pos - len(phases) <= hold:
+                if not 1 <= pos - len(phases) <= hold + STAND_GRACE_TICKS:
                     raise RuntimeError("Invalid interrupted hold")
                 phases.extend(["stand"] * (pos - len(phases)))
             if (
@@ -701,6 +843,8 @@ def assess(report, build, c):
                         for i in range(pos, min(pos + HOLD, len(ticks)))
                         if ticks[i]["buses"][role]["position_time_s"][j]
                         > joint["trigger_s"]
+                        and ticks[i]["buses"][role]["position_age_s"][j]
+                        <= timing["max_position_age_s"][role]
                     ),
                     None,
                 )
@@ -722,9 +866,10 @@ def assess(report, build, c):
                     if tick != fresh:
                         raise RuntimeError("Position retry outside stationary window")
                     retry_writes[tick].append(joint["id"])
-        phases.extend([destination] * HOLD)
+        stationary(destination, HOLD)
         if destination == "verify":
-            phases.extend(["stand"] * hold)
+            verified = len(phases)
+            stationary("stand", hold)
             home_end = len(phases)
             phases.extend(["return"] * return_steps)
     if [t["phase"] for t in ticks] != phases:
@@ -732,8 +877,8 @@ def assess(report, build, c):
     # Recompute the three fresh readings at each endpoint, including before
     # the five-second hold. A saved median alone cannot establish freshness.
     endpoints = (
-        ("verify", home_end - hold, "home", HOLD),
-        ("stand", home_end, "home", hold),
+        ("verify", verified, "home", HOLD),
+        ("stand", home_end, "home", home_end - verified),
         ("settle", len(phases), "back", HOLD),
     )
     for phase, end, _, _ in endpoints:
@@ -772,6 +917,7 @@ def assess(report, build, c):
         or report["max_tilt_deg"] >= math.degrees(timing["max_tilt_rad"])
     ):
         raise RuntimeError("Unsafe standing timing or tilt")
+    late = dict.fromkeys(build.boards, 0)
     for role, motors in build.boards.items():
         batches = report["delivery_trace"][role]
         if len(batches) != len(ticks):
@@ -779,8 +925,23 @@ def assess(report, build, c):
         latency = max(
             (b["finish_s"] - b["submit_s"] for b in batches if b["writes"]), default=0
         )
-        if latency > c.control_period_s:
-            raise RuntimeError(f"Standing command late on {role}")
+        write_warnings = []
+        for i, batch in enumerate(batches):
+            check_completed_write(
+                role,
+                i,
+                batch,
+                c.control_period_s,
+                c.control_period_s + timing["max_cycle_overrun_s"],
+                late,
+                write_warnings,
+            )
+        if write_warnings != [
+            w
+            for w in report["warnings"]
+            if w["kind"] == "late_write" and w["bus"] == role
+        ]:
+            raise RuntimeError(f"Inconsistent write warnings for {role}")
         commands = np.array([b["units"] for b in batches])
         if not np.array_equal(commands, [t["target_units"][role] for t in ticks]):
             raise RuntimeError(
@@ -808,8 +969,6 @@ def assess(report, build, c):
             retry_count += len(expected)
         states = [t["buses"][role] for t in ticks]
         ages = np.array([s["position_age_s"] for s in states])
-        if not np.all((ages >= 0) & (ages <= timing["max_position_age_s"][role])):
-            raise RuntimeError(f"Stale standing feedback on {role}")
         feedback = np.array([s["position_units"] for s in states])
         review = report.get("delivery_review")
         for j, motor in enumerate(motors):
@@ -827,13 +986,15 @@ def assess(report, build, c):
                         f"Reviewed {motor.name} left standing home tolerance"
                     )
         tracking = np.abs(feedback - np.vstack((starts, commands[:-1])))
-        hold_tracking = tracking[home_end - hold : home_end]
+        hold_tracking = tracking[verified:home_end]
         if tracking.max() > MAX_TRACKING_UNITS:
             raise RuntimeError(f"Standing tracking failed on {role}")
         for i in range(n, home_end):
             if i in retries:
                 windows.clear()
             for j, motor in enumerate(motors):
+                if ages[i, j] > timing["max_position_age_s"][role]:
+                    continue
                 if observe_home(
                     windows,
                     misses,

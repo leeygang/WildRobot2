@@ -17,6 +17,14 @@ from wr2.actuation.servo_worker import ServoCalibration, ServoWorker
 from wr2.tools.stand_feedback import StandEncoderCheck
 
 
+def test_standing_warnings_reach_terminal(capsys):
+    from wr2.tools.stand_feedback import warning_stream
+
+    with warning_stream() as warn:
+        warn("left_hip_pitch encoder age 103.39 ms")
+    assert "WARNING left_hip_pitch encoder age 103.39 ms" in capsys.readouterr().out
+
+
 class Wire:
     def __init__(self, values):
         self.values = deque(values)

@@ -1,7 +1,7 @@
 """Pi-side, operator-attended command delivery test on a supported WR2."""
 
 import argparse
-from contextlib import closing
+from contextlib import closing, nullcontext
 import json
 from pathlib import Path
 import signal
@@ -169,14 +169,16 @@ def check_hold(backend, report, holds, retry):
     return result, failed
 
 
-def checked_feedback(backend):
+def checked_feedback(backend, *, suspended_stand=False):
     period = backend.control_period_s
     timing = backend.build.config["timing"]
-    obs = backend.read()
+    obs = backend.read(suspended_stand=True) if suspended_stand else backend.read()
     for role, worker in backend.workers.items():
         if worker.replaced_targets:
             raise RuntimeError(f"Target replaced before delivery on {role}")
-        if worker.delivery_trace:
+        # Suspended standing checks every completed batch, including any
+        # that finished between observations, against its own timing budget.
+        if worker.delivery_trace and not suspended_stand:
             batch = worker.delivery_trace[-1]
             if batch["writes"] and batch["finish_s"] - batch["submit_s"] > period:
                 raise RuntimeError(f"Delivery exceeded one control period on {role}")
@@ -533,6 +535,15 @@ def run_check(
         for role, w in backend.workers.items()
         if isinstance(getattr(w, "bus", None), ServoIO)
     }
+    if stand and "warnings" in report:
+        for role, counts in report["io_retries"].items():
+            if counts["read"] or counts["write"]:
+                report["warnings"].append(dict(kind="io_retries", bus=role, **counts))
+        for event in report["encoder_events"]:
+            if event["decision"] == "confirmed_in_range":
+                report["warnings"].append(
+                    dict(kind="encoder_spike", joint=event["joint"], id=event["id"])
+                )
     # A later stop should not erase earlier complete elbow strokes.
     if elbows and "samples" in report and report["shutdown_complete"]:
         try:
@@ -568,9 +579,12 @@ def main():
     for sig in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, stop)
     options = {}
+    output = nullcontext()
     if args.stand:
         from wr2.tools.qualify_stand import delivery_evidence
+        from wr2.tools.stand_feedback import warning_stream
 
+        output = warning_stream()
         try:
             options = delivery_evidence(
                 session.parent, build, bundle, reviewed_delivery=args.reviewed_delivery
@@ -605,7 +619,9 @@ def main():
         if args.elbows
         else "delivery.json"
     )
-    with path.open("x") as stream:
+    with path.open("x") as stream, output as warn:
+        if args.stand:
+            options["warn"] = warn
         result = run_check(
             RealWorld(bundle.contract, build),
             policy,

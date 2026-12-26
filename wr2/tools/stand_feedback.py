@@ -1,6 +1,9 @@
 """Raw encoder checks for the attended, suspended standing test only."""
 
 from collections import defaultdict, deque
+from contextlib import contextmanager
+from queue import SimpleQueue
+from threading import Thread
 import time
 
 from wr2.actuation.servo_io import RETRIES, SafetyTimeout
@@ -10,6 +13,28 @@ MAX_TRACKING_UNITS = 15
 # One settling tolerance of headroom for *checking*, never for accepting
 # an unconfirmed position or commanding a corrective motion.
 MAX_RECHECK_UNITS = MAX_TRACKING_UNITS + TOLERANCE
+
+
+@contextmanager
+def warning_stream():
+    """Keep SSH terminal I/O off the 50 Hz control thread."""
+    messages = SimpleQueue()
+
+    def display():
+        try:
+            for message in iter(messages.get, None):
+                print(f"WARNING {message}", flush=True)
+        except OSError:
+            # The same events are retained in stand.json.
+            return
+
+    thread = Thread(target=display, name="stand_warnings", daemon=True)
+    thread.start()
+    try:
+        yield messages.put
+    finally:
+        messages.put(None)
+        thread.join(timeout=1)
 
 
 def _sample(stamp, value, frame):
