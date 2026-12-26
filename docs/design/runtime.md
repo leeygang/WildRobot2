@@ -272,7 +272,8 @@ pending commands and the watchdog take priority. A moving target also has
 a retry deadline of one control period (20 ms) from submission. Torque release
 has its own retry budget during shutdown. Only a valid response updates the
 position timestamp. The leg and upper-body freshness limits remain 100 ms
-and 250 ms. A stale reading stops the run and names the joint and ID.
+and 250 ms for preflight, delivery and general policy runs. The powered
+suspended standing test uses the bounded recovery interval described below.
 
 On a failed run, the summary retains metrics from completed ticks. The fault
 message gives the age at the rejected tick, which can be higher than the last
@@ -558,6 +559,23 @@ uv run --extra dev python -m wr2.tools.qualify_runtime \
 
 #### Standing recovery and diagnostics
 
+- The configured encoder ages are warning thresholds during powered
+  suspended standing. The 100 ms leg setting was a provisional five-tick
+  budget for measuring the USB buses. It is independent of the command
+  watchdog. A late sample keeps its original timestamp while polling
+  continues. Allow up to three more 20 ms ticks for fresh feedback.
+  With the installed settings, feedback older than 160 ms on a leg or
+  310 ms on the upper body stops the test. Invalid timestamps still stop
+  immediately. Preflight and walking remain strict.
+- A delayed reading cannot count as a fresh vote or justify resending
+  a movement command. The ramps stay on schedule. At the end of a
+  stationary phase WR2 holds the same targets for up to three extra
+  ticks to obtain fresh feedback before moving on or declaring success.
+- A completed movement batch taking more than 20 ms but no more than
+  the configured cycle deadline (25 ms here) produces a warning. A
+  fourth consecutive late movement batch on the same bus, a batch over
+  the cycle deadline, or a lost or replaced command fails the trial.
+  The separate delivery qualification retains its 20 ms limit.
 - At a stationary home or zero target, a failed check requests fresh encoder
   feedback. If the joint remains 6–15 units away and all safety checks pass,
   only that joint receives the same target again. If already in range, the
@@ -588,6 +606,11 @@ uv run --extra dev python -m wr2.tools.qualify_runtime \
 Review `stand.json` under `results/runtime/qualification/<session>/` on the Mac.
 The adjacent `summary.json` covers the read-only stage. Check `passed`,
 `release_verified`, `phase_ticks`, `metrics`, `settled_units` and the joint table.
+The Pi streams warnings to the Mac outside the control thread. In `warnings`,
+each encoder delay has one entry with the first and peak age and the tick
+where the reading recovered. A missing recovery tick means the run ended
+before recovery was confirmed. Communication retry counts are cumulative
+across the session. They do not measure consecutive misses.
 `encoder_events` records previous readings, the suspect sample, raw HTD
 frames when available, timestamps, rereads and the decision. A recovered
 reading does not establish the physical cause. Use synchronized video with

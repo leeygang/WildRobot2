@@ -384,6 +384,25 @@ def run(
         )
     remote.copy(path, str(output / path.name), download=True)
     report = json.loads(path.read_text())
+    for warning in report.get("warnings", []):
+        if warning["kind"] == "encoder_age":
+            recovered = warning.get("recovered_tick")
+            outcome = (
+                "recovery unconfirmed"
+                if recovered is None
+                else f"recovered at tick {recovered}"
+            )
+            print(
+                f"WARNING {warning['joint']} (ID {warning['id']}) encoder peaked at "
+                f"{warning['peak_age_s'] * 1000:.2f} ms, {outcome}."
+            )
+        elif warning["kind"] == "io_retries":
+            print(
+                f"WARNING {warning['bus']} used {warning['read']} read and "
+                f"{warning['write']} write retries."
+            )
+        elif warning["kind"] == "encoder_spike":
+            print(f"WARNING {warning['joint']} spike cleared on fresh reads.")
     if stand and report["passed"]:
         from wr2.tools.qualify_stand import assess
 

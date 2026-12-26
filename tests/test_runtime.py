@@ -1014,6 +1014,12 @@ def test_hardware_stale_feedback_and_inclusive_temperature_stop(contract):
         RuntimeError, match=r"left_ankle_roll \(ID \d+\) age .* ms, missed reads 2"
     ):
         backend.read()
+    with pytest.raises(RuntimeError, match="Stale encoder"):
+        backend.read(suspended_stand=True)  # The pre-arm check is still strict.
+    backend.armed = True
+    with pytest.raises(RuntimeError, match="Stale encoder"):
+        backend.read()  # Walking and delivery keep their original limits.
+    backend.read(suspended_stand=True)
     workers["left_leg"].snapshot = lambda: snapshot(6, stale=True)
     with pytest.raises(RuntimeError, match="Stale encoder"):
         backend.read()
@@ -1923,6 +1929,8 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "eeprom",
         "wrong_id",
         "late",
+        "slight_lateness",
+        "repeated_lateness",
         "missing_command",
         "stuck",
         "catch_up",
@@ -1930,6 +1938,13 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "excess_error",
         "repeated_lag",
         "ramp_stale",
+        "brief_gap",
+        "hold_gap",
+        "verify_gap",
+        "exit_gap",
+        "settle_gap",
+        "lost_encoder",
+        "gap_and_heat",
         "ankle_verify",
         "isolated_misses",
         "cached_miss",
@@ -2011,6 +2026,32 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 or (fault == "ramp_stale" and len(self.delivery_trace) > 30)
             )
             stamps = np.full(n, now - int(stale))
+            health = np.tile([28.0, 12.0, float(self.armed)], (n, 1))
+            # ID 10 in run 20261226_022025_678405 had a cached reading
+            # 103.39 ms old during the hold. Keep that timestamp as it ages.
+            gap_tick = {
+                "brief_gap": 40,
+                "verify_gap": 379,
+                "hold_gap": 433,
+                "lost_encoder": 433,
+                "gap_and_heat": 433,
+                "exit_gap": 629,
+                "settle_gap": 1009,
+            }.get(fault)
+            if (
+                self.armed
+                and gap_tick is not None
+                and self.motors[0].name == "left_hip_pitch"
+            ):
+                elapsed = len(self.delivery_trace) - gap_tick
+                if elapsed == -5:
+                    self.frozen_at = now - 0.00339
+                    self.frozen_pos = self.pos[0]
+                if -5 <= elapsed < (4 if fault == "lost_encoder" else 3):
+                    stamps[0] = self.frozen_at
+                    self.pos[0] = self.frozen_pos
+                    if fault == "gap_and_heat" and elapsed == 0:
+                        health[0, 0] = 85
             if (
                 fault == "cached_miss"
                 and self.armed
@@ -2021,7 +2062,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 position_units=self.pos.copy(),
                 velocity_units_s=np.zeros(n),
                 position_time_s=stamps,
-                health=np.tile([28.0, 12.0, float(self.armed)], (n, 1)),
+                health=health,
                 health_time_s=np.full((n, 3), now),
             )
 
@@ -2035,6 +2076,13 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             i = len(self.delivery_trace)
             if fault == "interrupt" and i == 20:
                 raise KeyboardInterrupt()
+            latency = 0.004
+            if fault == "late" and i == 5:
+                latency = 0.026
+            if (
+                fault == "slight_lateness" and i in (1, 3, 5)
+            ) or fault == "repeated_lateness":
+                latency = 0.023
             self.delivery_trace.append(
                 dict(
                     units=units,
@@ -2043,8 +2091,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                     retry_ids=retry_ids,
                     submit_s=clock.now,
                     start_s=clock.now + 0.001,
-                    finish_s=clock.now
-                    + (0.023 if fault == "late" and i == 5 else 0.004),
+                    finish_s=clock.now + latency,
                 )
             )
             self.last_sent = np.array(units)
@@ -2155,6 +2202,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             leg.pos[roll] += 2
         return "" if fault == "cancel" else "ARM"
 
+    messages = []
     result = qualify_delivery.run_check(
         backend,
         None,
@@ -2162,6 +2210,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         stand=True,
         delivery_session="prior",
         delivery_review=review,
+        warn=messages.append,
         confirm=confirm,
         clock=time.monotonic,
         sleep=lambda dt: setattr(clock, "now", clock.now + dt),
@@ -2169,6 +2218,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     success = fault in (
         None,
         "reviewed",
+        "slight_lateness",
         "catch_up",
         "return_lag",
         "repeated_lag",
@@ -2182,6 +2232,11 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         "hold_retry",
         "zero_retry",
         "short_approach",
+        "brief_gap",
+        "hold_gap",
+        "verify_gap",
+        "exit_gap",
+        "settle_gap",
     )
     assert result["passed"] == success, result["errors"]
     assert all(w.closed and not w.armed for w in workers.values())
@@ -2203,6 +2258,10 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     if fault == "reviewed":
         assert result["delivery_review"] == review
     elif not success:
+        if fault == "repeated_lateness":
+            assert "Repeated late standing commands" in result["errors"][0]
+        if fault == "late":
+            assert "Late standing command" in result["errors"][0]
         if fault in ("stuck", "excess_error", "hold_hard_limit"):
             assert "16.0 units" in result["errors"][0]
             assert result["tracking_fault"]["joint"] == "left_knee_pitch"
@@ -2215,6 +2274,11 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             assert "right_elbow_pitch" in result["errors"][0]
         if fault == "ramp_stale":
             assert "Stale encoder" in result["errors"][0]
+        if fault == "lost_encoder":
+            assert "Stale encoder" in result["errors"][0]
+            assert "163.39 ms" in result["errors"][0]
+        if fault == "gap_and_heat":
+            assert "temperature" in result["errors"][0]
         if fault == "unsettled_home":
             assert "Failed to settle in verify" in result["errors"][0]
             assert all(t["phase"] != "stand" for t in result["ticks"])
@@ -2227,6 +2291,24 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     assert len(result["joints"]) == 19
     steps = 84 if fault == "short_approach" else 330
     assert result["ramp_ticks"] == steps
+    if fault == "slight_lateness":
+        assert any("completed in 23.00 ms" in line for line in messages)
+        assert result["metrics"]["left_leg"]["max_submit_to_finish_s"] == pytest.approx(
+            0.023
+        )
+    if fault in ("brief_gap", "hold_gap", "verify_gap", "exit_gap", "settle_gap"):
+        warnings = [w for w in result["warnings"] if w["kind"] == "encoder_age"]
+        assert len(warnings) == 1
+        warning = warnings[0]
+        assert warning["joint"] == "left_hip_pitch"
+        assert len([line for line in messages if "encoder age 103.39 ms" in line]) == 1
+        assert warning["first_age_s"] == pytest.approx(0.10339)
+        assert warning["peak_age_s"] == pytest.approx(0.14339)
+        assert warning["recovered_tick"] == warning["tick"] + 3
+        if fault in ("verify_gap", "exit_gap", "settle_gap"):
+            assert len(result["ticks"]) == 1013
+        else:
+            assert len(result["ticks"]) == 1010
     assert result["return_ticks"] == 330
     counts = result["phase_ticks"]
     assert counts["prepare"] == steps and counts["return"] == 330
@@ -2263,6 +2345,8 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         assert retries == []
     if fault == "isolated_misses":
         assert result["hold_misses"] == {"left_knee_pitch": 4}
+        assert len([w for w in result["warnings"] if w["kind"] == "hold_miss"]) == 4
+        assert any("left_knee_pitch" in line for line in messages)
     if fault == "cached_miss":
         assert result["hold_misses"] == {"left_knee_pitch": 1}
     if fault == "ankle_verify":
@@ -2282,6 +2366,11 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     assert result["joints"]["right_elbow_pitch"]["start"] == 513
     saved = json.loads(json.dumps(result, default=json_value, allow_nan=False))
     qualify_stand.assess(saved, build, contract)
+    if fault == "hold_gap":
+        saved["warnings"].clear()
+        with pytest.raises(RuntimeError, match="encoder warnings"):
+            qualify_stand.assess(saved, build, contract)
+        return
     if fault == "isolated_misses":
         saved["ticks"][403]["buses"]["left_leg"]["position_units"][3] -= 6
         with pytest.raises(RuntimeError, match="three"):

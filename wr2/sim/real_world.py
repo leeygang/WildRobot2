@@ -22,6 +22,15 @@ from wr2.sim.interface import RobotObservation, _vector
 from wr2.sim.robot import EXTERNAL_JOINTS
 
 
+# Only the attended, suspended trial has a bounded recovery interval.
+# This is a control-loop budget, separate from wire transaction retries.
+STAND_GRACE_TICKS = 3
+
+
+def stand_encoder_timeout(limit, period):
+    return limit + STAND_GRACE_TICKS * period
+
+
 class StaleImuError(RuntimeError):
     """Keep the rejected observation separate from the last completed tick."""
 
@@ -227,7 +236,7 @@ class RealWorld:
             worker.start()
         self.imu.start()
 
-    def read(self):
+    def read(self, *, suspended_stand=False):
         timing, c = self.build.config["timing"], self.contract
         position, velocity = (
             # Keep the trained 21-joint observation layout. The two external
@@ -241,6 +250,8 @@ class RealWorld:
             now = time.monotonic()
             ages = now - state["position_time_s"]
             limit = timing["max_position_age_s"][role]
+            if suspended_stand and self.armed:
+                limit = stand_encoder_timeout(limit, c.control_period_s)
             bad = np.flatnonzero(~np.isfinite(ages) | (ages < 0) | (ages > limit))
             if bad.size:
                 details = []
