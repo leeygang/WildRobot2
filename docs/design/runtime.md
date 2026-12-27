@@ -655,13 +655,15 @@ changes authorization for walking.
 ### 5. Supported walking policy test from the Mac
 
 **Fit an overhead harness that can take WR2's full weight immediately.**
-The Pi releases torque at the end of the trial or on a fault, possibly
-mid-step. There is no automatic recovery or return to zero. Leave room for
+The goal is one short forward start followed by a controlled return to
+standing. A fault still releases torque immediately, possibly mid-step.
+There is no automatic fall recovery or return to zero. Leave room for
 the torso to travel forward and for either foot to lift. Keep people and
 cables out of the leg path. Keep the physical motor cutoff within reach.
 
 Preview from the Mac repository root. This checks the local standing record
-and runs the actual ONNX actor for 50 ticks with ideal joint following.
+and runs the actual ONNX actor for 50 ticks followed by 75 ticks of
+return and hold, with ideal joint following.
 It opens no SSH connection or hardware. It cannot establish balance.
 
 ```bash
@@ -709,19 +711,45 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
    second and holds for five. All phases proceed automatically.
 4. The Pi resets the policy history and runs the twelve leg outputs,
    including left hip roll, for 50 ticks at 50 Hz. The seven upper-body
-   servos including ID 42 hold home. The command is 0.08306 m/s forward,
-   zero lateral and zero yaw. Actual travel depends on contact and support.
-   The actor can move a target by up to 27 encoder units
-   (6.48°) per tick. Control, IMU and servo I/O all run locally on the Pi.
-5. Keep the harness in place through verified release. Ctrl-C requests a
-   shutdown. An SSH disconnect can be slow to propagate. Use the physical
-   cutoff if motion is unsafe or torque release is uncertain.
+   servos including ID 42 hold home. The new command is **0.04984 m/s**
+   forward, zero lateral and zero yaw. Each target can change by at most
+   13 encoder units (3.12°) per tick.
+5. On a normal finish, the Pi ends network control and eases the last
+   joint targets back to the bent-knee standing pose over 25 ticks
+   (0.5 s) using a cubic smoothstep. It holds home for 50 ticks (1 s)
+   and releases torque. This is a position transition without active
+   balance correction. Keep the harness in place through verified release.
+   Ctrl-C requests shutdown. Use the physical cutoff for emergencies.
+6. Once release is verified and the Mac has replayed the trial, secure WR2
+   and switch motor power off. If the automatic checks passed, answer the
+   physical review prompt. Press Enter if the outcome was unclear.
 
-The one-second window is a commissioning choice. With a 0.60 s gait
-cycle, 50 control ticks cover about 1.67 cycles. This exposes the handoff
-from standing and the first weight transfers while limiting powered
-motion. The network can run for longer. This test ends at a fixed tick
-count and can release torque mid-step.
+#### Exit criteria
+
+The supported test limits exposure while checking the initial steps and
+return to stance. General walking must sustain balance for longer,
+respond to changing commands and stop on demand. A short supported pass
+does not authorize general walking or change `timing.qualified`.
+
+| Check | Requirement | Record |
+|---|---|---|
+| Execution | Fresh preflight, verified starting poses, all commands replayed, no safety stop, torque release verified | `walk.json` → `execution_passed` |
+| Final stance | Last 25 ticks of hold within 5° of upright, RMS gyro magnitude ≤0.05 rad/s and verified home positions | `walk.json` → `stability` |
+| Physical walking | Operator saw alternating steps, net forward progress and a stable finish without slipping, falling or harness support before release | `walk_review.json` → `operator_confirmed` |
+
+The final stance thresholds are provisional commissioning criteria.
+At the endpoint, each joint needs three distinct encoder readings.
+At least two must be within five units of home. ID 42 and the reviewed
+joint require all three. These checks score the recorded hold after release.
+They do not extend the hold or change the emergency cutoff.
+
+Use **`walk_review.json` → `verdict`** as the overall result. A physical
+pass requires all three checks. A failed automatic check or a negative
+answer produces `failed`. Skipping the observation produces `unverified`
+when the automatic checks passed. Only a pass returns success to the
+shell. A missing review file leaves the trial unqualified. The Pi's
+`walk.json` → `passed` covers the automatic checks only. The robot cannot
+measure travel distance, foot contacts or harness load directly.
 
 #### Reading the walking stage log
 
@@ -731,8 +759,12 @@ The Pi streams stage changes through a queue to keep SSH output off the
 
 ```text
 [stand] DONE  250/250 ticks, 5.04 s
-[walk] START  Walking policy controls the 12 leg joints. 50 ticks, 1.00 s. Forward 0.08306 m/s. Torque releases at the end.
+[walk] START  Walking policy controls the 12 leg joints. 50 ticks, 1.00 s. Forward 0.04984 m/s, half tempo.
 [walk] DONE  50/50 ticks, 1.01 s
+[return_stand] START  Ease the leg targets back to standing. 25 ticks, 0.50 s.
+[return_stand] DONE  25/25 ticks, 0.50 s
+[hold_stand] START  Hold standing and measure stability before release. 50 ticks, 1.00 s.
+[hold_stand] DONE  50/50 ticks, 1.00 s
 [release] START  Release torque and verify all buses.
 ```
 
@@ -743,25 +775,45 @@ order with monotonic timestamps, elapsed seconds and status. For motion
 stages, `start_tick` indexes the first tick in the full trace and
 `completed_ticks` counts only finished ticks. A failed stage includes its
 reason. A successful release or post-release recording does not erase a
-motion failure. Always check the overall `passed` and `release_verified`.
+motion failure. Warnings print in yellow on color terminals. Set
+`NO_COLOR` for plain output. The saved reports contain no terminal codes.
 
-This trial uses the restored 40M bundle by default. It scales the 0.10 m/s
-ToddlerBot command by 0.8306 and follows the [ToddlerBot hardware
-path](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/policies/mjx_policy.py)
-with zero added action delay. The trained observation history stays intact.
-The deployed actuator already receives a 20 ms move command. Its physical
-response delay remains to be measured during walking. The slower WR2
-approach follows [ToddlerBot's preparation from measured motor positions](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/policies/stand.py)
-with an additional calibrated-zero check before WR2's bent-knee stance.
+#### Why the supported test runs more slowly
 
-Review `results/runtime/qualification/<session>/walk.json` on the Mac.
-Both machines replay completed policy outputs and check the delivered
-targets. Check `phase_ticks.zero`, `phase_ticks.verify_zero` and
-`settled_units.verify_zero` for startup. Review `walk_metrics`, `metrics`, `warnings`, `errors`,
-`release_verified` and the recorded motion before another trial. A pass
-covers execution and feedback for this short supported trial. Confirm foot
-clearance, slipping and harness loading by observation or video. The test
-does not measure distance or authorize unsupported walking.
+The restored 40M policy uses the [ToddlerBot real-hardware delay path](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/policies/mjx_policy.py)
+with no additional software delay. As in [ToddlerBot's preparation](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/policies/stand.py),
+motion starts at the measured pose. WR2 also verifies calibrated zero.
+[ToddlerBot checks recent commands before switching away from walking](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/policies/walk.py).
+WR2 checks the measured stance and asks about the physical result as well.
+
+The supported trial scales a 0.06 m/s ToddlerBot command by 0.8306.
+This stays above the training command threshold of 0.05 ToddlerBot m/s.
+Reducing the command alone shortened steps without reducing their frequency
+in simulation. The experimental trial keeps the latest feedback and 50 Hz
+inference, doubles the phase period from 0.60 to 1.20 s, and samples the
+15 history frames at 40 ms intervals. The network weights and standard
+runner retain their trained settings. This change is outside the trained
+timing distribution. The phase period is an input to the network. Actual
+foot timing depends on the dynamics.
+
+The [MJX regression test](../../tests/test_supported_walk_sim.py) uses the
+local 40M bundle and training dynamics. In three-second simulation-only
+runs, same-foot landing intervals were 0.38 s originally, 0.36 s with the
+lower speed alone and 0.64 s with the slower trial profile. Torso travel
+was 25.5 cm, 12.6 cm and 8.8 cm respectively. In the actual one-second
+trial schedule with return and hold, the slower profile finished only
+0.76–0.92 cm ahead in four simulated delay conditions. Mark the floor
+and use side video to check small movements. Physical speed remains to be verified.
+
+In session `20261226_211657_618344`, 220 distinct leg encoder samples
+arrived during the 50 walking ticks. The median observed per-joint
+interval was 54.3 ms. Comparing samples to completed command batches
+shifted by 0–150 ms in 5 ms increments reduced mean absolute error from
+1.97° at zero delay to 1.23° near 55 ms. This includes mechanical tracking
+and sampling effects. The gyro reached −110.4°/s before release, but the
+trace cannot isolate the cause of the backward lean. New reports include
+the observed encoder interval, final pitch and peak pitch rate in
+`walk_metrics`.
 
 **Voltage reporting during a supported walk.** The read-only preflight and
 the checks before torque enable still require 9.6–12.6 V. Before arming,

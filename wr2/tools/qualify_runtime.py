@@ -15,6 +15,7 @@ from wr2.policies.bundle import PolicyBundle
 from wr2.sensing.icm45686_imu import MAX_SAMPLE_GAP_S, IcmCalibration
 from wr2.sim.real_world import HardwareBuild
 from wr2.tools import icm45686_remote as launcher
+from wr2.tools.stand_feedback import print_warning
 
 
 STEPS = 1500
@@ -110,11 +111,15 @@ def summarize(path, build, contract, steps=STEPS, *, stand=False, walk=False):
     ):
         errors.append("Invalid inference sequence or hardware target submitted")
     if walk:
-        from wr2.tools.qualify_walk import command
+        from wr2.tools.qualify_walk import TEMPO_DIVISOR, command
 
         forward = command(contract)
-        if rows[0].get("action_delay_steps") != 0 or any(
-            not np.allclose(t["command"], forward, atol=1e-7, rtol=0) for t in ticks
+        if (
+            rows[0].get("action_delay_steps") != 0
+            or rows[0].get("tempo_divisor") != TEMPO_DIVISOR
+            or any(
+                not np.allclose(t["command"], forward, atol=1e-7, rtol=0) for t in ticks
+            )
         ):
             errors.append("Read-only workload differs from the supported walk")
     # Only completed observations have full telemetry. Exclude the fault
@@ -294,7 +299,15 @@ def run(
         evidence = qualify_walk.evidence(root / base, build, bundle, host=host)
         policy = qualify_walk.load_policy(bundle)
         forward = qualify_walk.command(bundle.contract)
-        command.extend(["--action-delay-steps", "0", "--command", *map(str, forward)])
+        command.extend(
+            [
+                "--walk-preflight",
+                "--action-delay-steps",
+                "0",
+                "--command",
+                *map(str, forward),
+            ]
+        )
     manifest = dict(
         git_sha=sha,
         source=str(source),
@@ -325,6 +338,9 @@ def run(
                 command=forward,
                 action_delay_steps=0,
                 ticks=qualify_walk.WALK_TICKS,
+                phase_ticks=qualify_walk.PHASE_TICKS,
+                phase_period_s=policy.gait_cycle_s,
+                tempo_divisor=policy.tempo_divisor,
                 torque_release="immediate at trial end or fault",
             )
         if stand:
@@ -447,8 +463,8 @@ def run(
     print(json.dumps(result, indent=2))
     for warning in result.get("warnings", []):
         if warning["kind"] == "imu_repeat":
-            print(
-                f"WARNING Tick {warning['tick']} reused IMU sample {warning['sample_count']} "
+            print_warning(
+                f"Tick {warning['tick']} reused IMU sample {warning['sample_count']} "
                 f"at {warning['age_s'] * 1000:.2f} ms old. Fresh data at tick {warning['recovered_tick']}."
             )
     print(f"Pi checkout {source}\nPi bundle {output / 'bundle'}")
@@ -461,7 +477,7 @@ def run(
         print(
             f"Matched standing test {evidence['stand_session']}. Fit the overhead harness before confirming. "
             "WR2 will straighten its legs to calibrated zero before moving to standing. "
-            "WR2 will release torque after one second of walking or on a fault.",
+            "After one second of walking, WR2 will return to standing, hold for one second and release torque. Faults release torque immediately.",
             flush=True,
         )
     if stand:
@@ -520,23 +536,25 @@ def run(
                 if recovered is None
                 else f"recovered at tick {recovered}"
             )
-            print(
-                f"WARNING {warning['joint']} (ID {warning['id']}) encoder peaked at "
+            print_warning(
+                f"{warning['joint']} (ID {warning['id']}) encoder peaked at "
                 f"{warning['peak_age_s'] * 1000:.2f} ms, {outcome}."
             )
         elif warning["kind"] == "io_retries":
-            print(
-                f"WARNING {warning['bus']} used {warning['read']} read and "
+            print_warning(
+                f"{warning['bus']} used {warning['read']} read and "
                 f"{warning['write']} write retries."
             )
         elif warning["kind"] == "encoder_spike":
-            print(f"WARNING {warning['joint']} spike cleared on fresh reads.")
+            print_warning(f"{warning['joint']} spike cleared on fresh reads.")
         elif warning["kind"] == "encoder_rejected":
-            print(
-                f"WARNING {warning['joint']} rejected a reading of {warning['units']} "
+            print_warning(
+                f"{warning['joint']} rejected a reading of {warning['units']} "
                 f"at target {warning['target_units']}. See encoder_events."
             )
-    completed = report.get("completed", report["passed"]) if stand else report["passed"]
+    completed = (
+        report.get("completed", report["passed"]) if stand or walk else report["passed"]
+    )
     if (stand or walk) and completed:
         from wr2.tools.qualify_stand import assess
 
@@ -552,7 +570,9 @@ def run(
                 raise ValueError("Pi standing evidence differs from the Mac")
             assess(report, build, bundle.contract, walk_policy=policy if walk else None)
             if report["passed"] != (
-                report["pose_verified"] and report["command_trace_verified"]
+                report["pose_verified"]
+                and report["command_trace_verified"]
+                and (not walk or report["stability"]["passed"])
             ):
                 raise ValueError(
                     "Pi standing verdict differs from the recorded evidence"
@@ -564,8 +584,8 @@ def run(
         if walk:
             print("[Mac replay] DONE  Walking trace verified.", flush=True)
         if not report["passed"]:
-            print(
-                "WARNING Diagnostic completed with incomplete verification. Review stand.json before further motion."
+            print_warning(
+                f"Diagnostic completed without a full pass. Review {path.name} before further motion."
             )
     print(
         json.dumps(
@@ -588,6 +608,13 @@ def run(
     print(
         f"Saved {path}. Review before further motion. No arming permission was changed."
     )
+    if walk:
+        outcome = qualify_walk.physical_review(report, status)
+        write_json(local / "walk_review.json", outcome)
+        print(
+            f"Supported walking result {outcome['verdict'].upper()}. Saved {local / 'walk_review.json'}."
+        )
+        return 0 if outcome["verdict"] == "passed" else 1
     return 0 if status == 0 and completed and report["release_verified"] else 1
 
 

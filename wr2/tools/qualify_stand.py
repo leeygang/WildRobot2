@@ -807,7 +807,9 @@ def assess(report, build, c, *, walk_policy=None):
     if walking:
         from wr2.tools import qualify_walk
 
-    if len(ticks) != prep_ticks + (qualify_walk.WALK_TICKS if walking else 0):
+    if len(ticks) != prep_ticks + (
+        sum(qualify_walk.PHASE_TICKS.values()) if walking else 0
+    ):
         raise RuntimeError("Incomplete motion sequence")
     for event in report["encoder_events"]:
         if event["decision"] == "hold_joint":
@@ -891,7 +893,7 @@ def assess(report, build, c, *, walk_policy=None):
         if sequence.unverified:
             raise RuntimeError("Walking began without verified standing")
         qualify_walk.verify(report, build, walk_policy)
-        report["phase_ticks"]["walk"] = qualify_walk.WALK_TICKS
+        report["phase_ticks"].update(qualify_walk.PHASE_TICKS)
     tick_times = [t["tick_s"] for t in ticks]
     intervals = np.diff(tick_times)
     report["max_tick_interval_s"] = float(intervals.max())
@@ -948,7 +950,7 @@ def assess(report, build, c, *, walk_policy=None):
         if (
             walking
             and np.abs(changes[prep_ticks:]).max() * c.command_resolution_rad
-            > c.max_target_step_rad + 1e-7
+            > walk_policy.max_target_step_rad + 1e-7
         ):
             raise RuntimeError(f"Walking command step exceeds policy limit on {role}")
         previous = np.array(starts)

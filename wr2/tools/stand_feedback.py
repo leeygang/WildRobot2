@@ -2,7 +2,9 @@
 
 from collections import defaultdict, deque
 from contextlib import contextmanager
+import os
 from queue import SimpleQueue
+import sys
 from threading import Thread
 import time
 
@@ -15,6 +17,18 @@ MAX_TRACKING_UNITS = 15
 MAX_RECHECK_UNITS = MAX_TRACKING_UNITS + TOLERANCE
 
 
+def print_warning(message):
+    """Color only terminal output. Reports and redirected streams stay plain."""
+    line = f"WARNING {message}"
+    if (
+        sys.stdout.isatty()
+        and "NO_COLOR" not in os.environ
+        and os.getenv("TERM") != "dumb"
+    ):
+        line = f"\033[33m{line}\033[0m"
+    print(line, flush=True)
+
+
 @contextmanager
 def terminal_stream():
     """Keep SSH terminal I/O off the 50 Hz control thread."""
@@ -23,7 +37,10 @@ def terminal_stream():
     def display():
         try:
             for message in iter(messages.get, None):
-                print(message, flush=True)
+                if message.startswith("WARNING "):
+                    print_warning(message.removeprefix("WARNING "))
+                else:
+                    print(message, flush=True)
         except OSError:
             # The same events are retained in the trial report.
             return

@@ -179,6 +179,7 @@ def run_trial(
             "read_only": read_only,
             "stand_only": stand_only,
             "action_delay_steps": policy.action_delay_steps,
+            "tempo_divisor": policy.tempo_divisor,
             "contract": c.layout_id,
             "max_steps": max_steps,
         }
@@ -357,6 +358,11 @@ def main():
     )
     parser.add_argument("--log", type=Path)
     parser.add_argument(
+        "--walk-preflight",
+        action="store_true",
+        help="Use the supported walk profile for read-only timing",
+    )
+    parser.add_argument(
         "--diagnose-timing",
         action="store_true",
         help="Trace slow IMU polls, register reads and GC during read-only qualification",
@@ -374,7 +380,18 @@ def main():
                 "Choose --action-delay-steps after measuring installed command latency"
             )
         delay = bundle.contract.training_action_delay_steps
-    policy = WalkPolicy(bundle.contract, OnnxPolicy(bundle), action_delay_steps=delay)
+    if args.walk_preflight:
+        if not args.read_only or delay != 0:
+            parser.error(
+                "--walk-preflight requires --read-only and --action-delay-steps 0"
+            )
+        from wr2.tools.qualify_walk import load_policy
+
+        policy = load_policy(bundle)
+    else:
+        policy = WalkPolicy(
+            bundle.contract, OnnxPolicy(bundle), action_delay_steps=delay
+        )
     command = _vector(args.command, 3, "command")
     if np.any(command < bundle.contract.command_lower) or np.any(
         command > bundle.contract.command_upper
