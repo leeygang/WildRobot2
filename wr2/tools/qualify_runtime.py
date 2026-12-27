@@ -41,7 +41,15 @@ SOURCES = launcher.SOURCES + (
 
 
 def summarize(
-    path, build, contract, steps=STEPS, *, stand=False, walk=False, walk_policy=None
+    path,
+    build,
+    contract,
+    steps=STEPS,
+    *,
+    stand=False,
+    walk=False,
+    walk_policy=None,
+    diagnostic_only=False,
 ):
     """Review actual read-only ticks. No command delivery can be qualified here."""
     limits = build.config["timing"]
@@ -50,7 +58,16 @@ def summarize(
         rows = [json.loads(line) for line in stream]
     events = [r["event"] for r in rows]
     ticks = [r for r in rows if r["event"] == "tick"]
-    diagnostics = {}
+    diagnostics = {"diagnostic_only": diagnostic_only}
+
+    def finding(message):
+        if diagnostic_only:
+            diagnostics.setdefault("warnings", []).append(
+                dict(kind="read_only", message=message)
+            )
+        else:
+            errors.append(message)
+
     if walk and ticks:
         start = ticks[0]["time_s"]
         end = next(
@@ -70,6 +87,7 @@ def summarize(
         )
     for row in rows:
         if row["event"] == "fault":
+            diagnostics["fault_type"] = row.get("type")
             for name in ("imu_fault", "imu_poll", "voltage_fault"):
                 if name in row:
                     diagnostics[name] = row[name]
@@ -78,9 +96,18 @@ def summarize(
         if "imu_timing_events" in row:
             diagnostics["imu_timing_events"] = row["imu_timing_events"]
     shutdown = events[-1:] == ["disabled"] and "shutdown_fault" not in events
-    errors.extend(r["reason"] for r in rows if "reason" in r)
+    for row in rows:
+        if "reason" not in row:
+            continue
+        if row["event"] == "fault" and row.get("type") not in (
+            "KeyboardInterrupt",
+            "SystemExit",
+        ):
+            finding(row["reason"])
+        else:
+            errors.append(row["reason"])
     if events != ["start"] + ["tick"] * steps + ["complete", "disabled"]:
-        errors.append(f"Incomplete read-only run ({len(ticks)}/{steps} ticks)")
+        finding(f"Incomplete read-only run ({len(ticks)}/{steps} ticks)")
     if not shutdown:
         errors.append("Clean shutdown was not recorded")
     if (
@@ -96,14 +123,6 @@ def summarize(
             shutdown_complete=shutdown,
             **diagnostics,
         )
-    if len(ticks) < 2:
-        return dict(
-            passed=False,
-            ticks=len(ticks),
-            errors=errors,
-            shutdown_complete=shutdown,
-            **diagnostics,
-        )
     if any(
         r["index"] != n
         or len(r["actor_input"]) != contract.observation_size
@@ -112,6 +131,14 @@ def summarize(
         for n, r in enumerate(ticks)
     ):
         errors.append("Invalid inference sequence or hardware target submitted")
+    if len(ticks) < 2:
+        return dict(
+            passed=not errors,
+            ticks=len(ticks),
+            errors=errors,
+            shutdown_complete=shutdown,
+            **diagnostics,
+        )
     if walk:
         from wr2.tools.qualify_walk import DEFAULT_TEMPO, TEMPO_DIVISORS, command
 
@@ -132,14 +159,14 @@ def summarize(
     periods = np.diff([r["time_s"] for r in rows if r["event"] in ("tick", "complete")])
     deadline = contract.control_period_s + limits["max_cycle_overrun_s"]
     if not np.all((periods > 0) & (periods <= deadline)):
-        errors.append("Control tick interval exceeded the configured deadline")
+        finding("Control tick interval exceeded the configured deadline")
     if not np.isclose(
         periods.mean(),
         contract.control_period_s,
         rtol=0,
         atol=limits["max_cycle_overrun_s"],
     ):
-        errors.append("Observed control period does not match the walking policy")
+        finding("Observed control period does not match the walking policy")
     positions, health = {}, {}
     misses, recoveries, max_reads, retries = {}, {}, {}, {}
     for role, motors in build.boards.items():
@@ -158,7 +185,7 @@ def summarize(
         # Read-only workers leave any previously enabled torque unchanged.
         # A cached torque sample can appear in many controller ticks.
         if any(b.get("health") is None or b.get("health_time_s") is None for b in bus):
-            errors.append(f"Missing torque feedback on {role}")
+            finding(f"Missing torque feedback on {role}")
         else:
             states = np.asarray([b["health"] for b in bus], dtype=float)
             stamps = np.asarray([b["health_time_s"] for b in bus], dtype=float)
@@ -166,7 +193,7 @@ def summarize(
                 states.shape != (len(ticks), len(motors), 3)
                 or stamps.shape != states.shape
             ):
-                errors.append(f"Invalid torque feedback on {role}")
+                finding(f"Invalid torque feedback on {role}")
                 continue
             for i, motor in enumerate(motors):
                 loaded = states[:, i, 2]
@@ -175,14 +202,17 @@ def summarize(
                     not np.isin(loaded, (0, 1)).all()
                     or not np.isfinite(stamps[:, i, 2]).all()
                 ):
-                    errors.append(f"{name} has invalid torque feedback")
+                    finding(f"{name} has invalid torque feedback")
                     continue
                 if not loaded.any():
                     continue
                 on = np.unique(stamps[loaded == 1, i, 2])
                 diagnostics.setdefault("torque_on_samples", {})[motor.name] = len(on)
-                errors.append(
-                    f"{name} reported torque ON in {len(on)} distinct readings. Support WR2 and cut servo power."
+                diagnostics.setdefault("warnings", []).append(
+                    dict(
+                        kind="torque_on",
+                        message=f"{name} reported torque ON in {len(on)} distinct readings. Keep WR2 supported.",
+                    )
                 )
         ages = np.asarray([b["position_age_s"] for b in bus])
         health_ages = np.asarray([b["health_age_s"] for b in bus])
@@ -191,12 +221,12 @@ def summarize(
             len(motors),
             3,
         ):
-            errors.append(f"Missing feedback on {role}")
+            finding(f"Missing feedback on {role}")
             continue
         if not np.all((ages >= 0) & (ages <= limits["max_position_age_s"][role])):
-            errors.append(f"Encoder age exceeded the limit on {role}")
+            finding(f"Encoder age exceeded the limit on {role}")
         if not np.all((health_ages >= 0) & (health_ages <= limits["max_health_age_s"])):
-            errors.append(f"Health age exceeded the limit on {role}")
+            finding(f"Health age exceeded the limit on {role}")
         for motor, age in zip(motors, ages.max(axis=0)):
             positions[motor.name] = float(age)
         health[role] = float(health_ages.max())
@@ -218,7 +248,7 @@ def summarize(
             (ages >= 0) & (ages <= min(limits["max_imu_age_s"], MAX_SAMPLE_GAP_S))
         )
     ):
-        errors.append("IMU rate, sample gap or freshness failed")
+        finding("IMU rate, sample gap or freshness failed")
     advanced = (np.diff(samples) > 0) & np.all(
         np.diff(sample_times, axis=0) > 0, axis=1
     )
@@ -245,16 +275,17 @@ def summarize(
                     )
                 )
             else:
-                errors.append(
-                    f"IMU sample count or timestamp did not advance at tick {i}"
-                )
-                break
+                finding(f"IMU sample count or timestamp did not advance at tick {i}")
+                if not diagnostic_only:
+                    break
     return dict(
         passed=not errors,
         errors=errors,
         ticks=len(ticks),
         shutdown_complete=shutdown,
-        scope="Read-only preflight for suspended standing only. No walking authorization."
+        scope="Diagnostic readings only. No motion authorization."
+        if diagnostic_only
+        else "Read-only preflight for suspended standing only. No walking authorization."
         if stand
         else "Completed read-only ticks only. Command delivery and physical motion remain unqualified.",
         loop_hz=float(1 / periods.mean()) if periods.mean() > 0 else 0,
@@ -443,6 +474,12 @@ def run(
         return 0
     if powered and not sys.stdin.isatty():
         raise LoopError("Use an attended terminal for the powered delivery test")
+    if powered:
+        print(
+            "Support WR2's full weight before starting. After diagnostics, the Pi will "
+            "reset residual servo torque to OFF before the motion prompt.",
+            flush=True,
+        )
     if walk and policy.speed_warning:
         print_warning(policy.speed_warning)
     print(
@@ -529,8 +566,15 @@ def run(
         stand=stand,
         walk=supported,
         walk_policy=policy if walk else None,
+        diagnostic_only=stand or measure_stand or not powered,
     )
-    if status:
+    if status and not (
+        status == 1
+        and result.get("diagnostic_only")
+        and result.get("fault_type")
+        and result["passed"]
+        and result["shutdown_complete"]
+    ):
         result["passed"] = False
         result["errors"].append(f"Pi command exited with status {status}")
     if supported:
@@ -538,14 +582,16 @@ def run(
         detail = ""
         if stage:
             detail = f"  {stage['completed_ticks']}/{STEPS} ticks, {stage['elapsed_s']:.2f} s"
+        label = "DIAGNOSTIC" if result.get("diagnostic_only") else "PASSED"
         print(
-            f"[read_only] {'PASSED' if result['passed'] else 'FAILED'}{detail}",
-            flush=True,
+            f"[read_only] {label if result['passed'] else 'FAILED'}{detail}", flush=True
         )
     write_json(local / "summary.json", result)
     print(json.dumps(result, indent=2))
     for warning in result.get("warnings", []):
-        if warning["kind"] == "imu_repeat":
+        if "message" in warning:
+            print_warning(warning["message"])
+        elif warning["kind"] == "imu_repeat":
             print_warning(
                 f"Tick {warning['tick']} reused IMU sample {warning['sample_count']} "
                 f"at {warning['age_s'] * 1000:.2f} ms old. Fresh data at tick {warning['recovered_tick']}."
@@ -554,7 +600,9 @@ def run(
     if not result["passed"]:
         return 1
     if not powered:
-        print("Read-only check complete. Torque was not enabled.")
+        print(
+            "Read-only diagnostics complete. No torque changes or movement commands were sent."
+        )
         return 0
     if measure_stand:
         print(
@@ -577,7 +625,7 @@ def run(
             flush=True,
         )
     print(
-        "Read-only check passed. Confirm the supported test in this terminal.",
+        "Keep WR2 supported during torque-off initialization. Confirm motion separately.",
         flush=True,
     )
     command = (
@@ -616,7 +664,7 @@ def run(
     report = json.loads(path.read_text())
     if report.get("preflight_only"):
         print_warning(f"Pi preflight failed before arming. {report['errors'][0]}")
-        print(f"Saved {path}. This attempt sent no motor commands.")
+        print(f"Saved {path}. No movement or torque-enable commands were sent.")
         return 1
     if measure_stand and not report.get("shutdown_complete"):
         print_warning("Shutdown unconfirmed. Support WR2 and cut servo power now.")

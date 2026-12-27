@@ -39,8 +39,8 @@ TOLERANCE = servo_setup.POSITION_TOLERANCE
 RIGHT_ELBOW = "right_elbow_pitch"
 
 
-def check_buses(build, *, walk=False):
-    """Read the actual EEPROM stops before handing each bus to its worker."""
+def check_buses(build, *, walk=False, initialization=None):
+    """Validate each configured ID and start each powered test with torque off."""
     limits = {}
     voltage_limits = {}
     for role, motors in build.boards.items():
@@ -48,18 +48,10 @@ def check_buses(build, *, walk=False):
         if subprocess.run(["fuser", port], capture_output=True).returncode != 1:
             raise RuntimeError(f"Busy or inaccessible servo port {port}")
         with closing(ServoIO.wrap(servo_setup.open_bus(port))) as bus:
+            reset = []
             for motor in motors:
                 sid = motor.servo_id
                 label = f"{role} {motor.name} (ID {sid})"
-                torque = servo_setup.read_torque_state(bus, sid)
-                if torque is None:
-                    raise RuntimeError(
-                        f"{label} did not return a valid torque state. Check power and wiring."
-                    )
-                if torque is not False:
-                    raise RuntimeError(
-                        f"{label} reports torque ON. Support WR2 and cut servo power."
-                    )
                 actual_id = bus.read_id(sid)
                 if actual_id != sid:
                     raise RuntimeError(f"{label} ID read returned {actual_id!r}")
@@ -79,6 +71,32 @@ def check_buses(build, *, walk=False):
                             f"Cannot verify EEPROM voltage limits for {motor.name} (ID {sid}). No torque enabled."
                         )
                     voltage_limits[motor.name] = protection
+                torque = servo_setup.read_torque_state(bus, sid)
+                if torque is not False:
+                    reset.append(motor)
+            if not reset:
+                continue
+            ids = [m.servo_id for m in reset]
+            print_warning(
+                f"{role} resetting torque OFF for IDs {ids}. Keep WR2 supported."
+            )
+            checks = bus.release_all(ids, retry_delay_s=0.02)
+            if initialization is not None:
+                initialization[role] = checks
+            for motor in reset:
+                sid = motor.servo_id
+                torque = checks[sid][-1]["loaded"]
+                if torque is not False:
+                    reason = (
+                        "still reports torque ON"
+                        if torque is True
+                        else "did not return a valid torque state"
+                    )
+                    raise RuntimeError(
+                        f"{role} {motor.name} (ID {sid}) {reason} after {len(checks[sid])} release attempts. "
+                        "Support WR2 and cut servo power."
+                    )
+            print(f"[init] {role} confirmed torque OFF for IDs {ids}.", flush=True)
     return limits, voltage_limits
 
 
@@ -823,6 +841,7 @@ def main():
         stand=args.stand,
         walk=supported,
         walk_policy=policy,
+        diagnostic_only=args.stand or measure_stand,
     )["passed"]:
         parser.error("Read-only qualification failed")
 
@@ -838,7 +857,7 @@ def main():
 
         output = terminal_stream()
         print(
-            "[Pi] Checking standing evidence and servo limits with torque off.",
+            "[Pi] Checking standing evidence and servo limits, then verifying torque OFF.",
             flush=True,
         )
         options = qualify_walk.evidence(session.parent, build, bundle)
@@ -875,8 +894,11 @@ def main():
         if args.elbows
         else "delivery.json"
     )
+    initialization = {}
     try:
-        limits, voltage_limits = check_buses(build, walk=supported)
+        limits, voltage_limits = check_buses(
+            build, walk=supported, initialization=initialization
+        )
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         # No worker was started. Do not claim to have released pre-existing torque.
         with path.open("x") as stream:
@@ -885,6 +907,7 @@ def main():
                     passed=False,
                     completed=False,
                     preflight_only=True,
+                    initial_torque_reset=initialization,
                     all_torque_enabled=False,
                     release_verified=False,
                     errors=[str(exc)],
@@ -935,6 +958,7 @@ def main():
             measure_stand=measure_stand,
             **options,
         )
+        result["initial_torque_reset"] = initialization
         json.dump(result, stream, default=json_value, allow_nan=False)
     label = "Elbow comparison" if args.elbows else "Delivery test"
     if measure_stand:

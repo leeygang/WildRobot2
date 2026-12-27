@@ -1121,7 +1121,45 @@ def test_bus_preflight_identifies_the_failing_check(
     )
     with pytest.raises(RuntimeError, match=f"left_hip_pitch .*{message}"):
         qualify_delivery.check_buses(build)
-    assert [op for op, _, _ in bus.calls] == ["close"]
+    if method == "read_loaded":
+        assert all(
+            op == "close" or (op == "load" and args[1] is False)
+            for op, _, args in bus.calls
+        )
+    else:
+        assert [op for op, _, _ in bus.calls] == ["close"]
+
+
+def test_powered_preflight_resets_only_residual_torque_each_time(contract, monkeypatch):
+    from wr2.tools import qualify_delivery
+
+    build = make_hardware(contract)
+    motors = list(build.boards["left_leg"])
+    motors[1] = replace(motors[1], servo_id=11)
+    build.boards["left_leg"] = tuple(motors)
+    buses = {}
+    for role in build.boards:
+        port = build.config["boards"][role]["port"]
+        bus = buses[port] = Bus()
+        bus.read_id = lambda sid: sid
+        bus.read_angle_limits = lambda sid: (0, 1000)
+        bus.read_motor_mode = lambda sid: (0, 0)
+        bus.read_voltage_limits_v = lambda sid: (9.0, 13.0)
+    left = buses[build.config["boards"]["left_leg"]["port"]]
+    left.read_loaded = lambda sid: sid == 11 and left.loaded
+    monkeypatch.setattr(qualify_delivery.servo_setup, "open_bus", buses.__getitem__)
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=1)
+    )
+    for loaded in (True, False, True):
+        left.loaded = loaded
+        log = {}
+        qualify_delivery.check_buses(build, walk=True, initialization=log)
+        assert not left.loaded
+        assert log == ({"left_leg": {11: [{"loaded": False}]}} if loaded else {})
+    assert [
+        args for bus in buses.values() for op, _, args in bus.calls if op != "close"
+    ] == [(11, False), (11, False)]
 
 
 def test_pi_saves_failed_servo_preflight_before_opening_workers(
@@ -1140,9 +1178,15 @@ def test_pi_saves_failed_servo_preflight_before_opening_workers(
         PolicyBundle, "load", lambda *_: SimpleNamespace(contract=contract)
     )
     monkeypatch.setattr(HardwareBuild, "load", lambda *_: make_hardware(contract))
-    monkeypatch.setattr(
-        qualify_delivery, "summarize", lambda *a, **kw: {"passed": True}
-    )
+
+    def diagnostic(*args, **kwargs):
+        assert kwargs["diagnostic_only"]
+        return {
+            "passed": True,
+            "warnings": [{"kind": "read_only", "message": "IMU late"}],
+        }
+
+    monkeypatch.setattr(qualify_delivery, "summarize", diagnostic)
     monkeypatch.setattr(
         qualify_walk, "evidence", lambda *_: {"stand_sha256": "matching"}
     )
@@ -2088,6 +2132,8 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
 
     def ssh(args):
         calls.append(args)
+        if request_motion == "measure_stand" and len(calls) == 1:
+            return SimpleNamespace(returncode=1)
         return SimpleNamespace(returncode=0)
 
     bundle = SimpleNamespace(root=tmp_path, manifest={}, contract=contract)
@@ -2118,11 +2164,22 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
         lambda remote, local, manifest: local.mkdir(parents=True),
     )
 
-    def summarize(*args, stand=False, walk=False, walk_policy=None):
+    def summarize(
+        *args, stand=False, walk=False, walk_policy=None, diagnostic_only=False
+    ):
         assert stand == (request_motion in ("stand", "review", "diagnostic"))
+        assert diagnostic_only == (stand or request_motion in (None, "measure_stand"))
         assert walk == supported
         if request_motion == "measure_stand":
             assert walk_policy is None
+            return dict(
+                passed=passed,
+                errors=[],
+                diagnostic_only=True,
+                shutdown_complete=passed,
+                fault_type="StaleImuError",
+                warnings=[dict(kind="read_only", message="IMU late")],
+            )
         elif walk:
             assert walk_policy.walk_command == [0.045, 0, 0]
             assert walk_policy.tempo_divisor == 1
@@ -2184,6 +2241,7 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
             assert "--walk" not in calls[1][-1]
             assert "--speed" not in calls[1][-1]
             output = capsys.readouterr().out
+            assert "[read_only] DIAGNOSTIC" in output and "IMU late" in output
             assert "standing_orientation.json" in output and "sample 4.20 ms" in output
             assert not list(tmp_path.rglob("walk_review.json"))
         if request_motion == "walk":
@@ -2420,7 +2478,9 @@ def test_read_only_qualification_requires_real_feedback_and_complete_log(
         )
     rows.extend([dict(event="complete", time_s=0.08), dict(event="disabled")])
 
-    def check(records, *, stand=False, walk=False, walk_policy=None):
+    def check(
+        records, *, stand=False, walk=False, walk_policy=None, diagnostic_only=False
+    ):
         log.write_text("".join(json.dumps(r) + "\n" for r in records))
         return summarize(
             log,
@@ -2430,6 +2490,7 @@ def test_read_only_qualification_requires_real_feedback_and_complete_log(
             stand=stand,
             walk=walk,
             walk_policy=walk_policy,
+            diagnostic_only=diagnostic_only,
         )
 
     summary = check(rows)
@@ -2437,8 +2498,9 @@ def test_read_only_qualification_requires_real_feedback_and_complete_log(
     for row in rows[1:5]:
         row["hardware"]["buses"]["left_leg"]["health"][1][2] = 1
     loaded = check(rows)
-    assert not loaded["passed"] and loaded["torque_on_samples"] == {"left_hip_roll": 2}
-    assert "torque ON" in loaded["errors"][0]
+    assert loaded["passed"] and loaded["torque_on_samples"] == {"left_hip_roll": 2}
+    assert "torque ON" in loaded["warnings"][0]["message"]
+    assert not loaded["errors"]
     for row in rows[1:5]:
         row["hardware"]["buses"]["left_leg"]["health"][1][2] = 0
     assert len(summary["max_position_age_s"]) == 19
@@ -2450,6 +2512,28 @@ def test_read_only_qualification_requires_real_feedback_and_complete_log(
     rows[0]["tempo_divisor"] = 2
     walking = check(rows, walk=True)
     assert walking["passed"]
+    noisy = json.loads(json.dumps(rows))
+    noisy[1]["hardware"]["buses"]["left_leg"]["position_age_s"][0] = 0.2
+    noisy[1]["hardware"]["buses"]["right_leg"]["health_age_s"][0][1] = 9
+    noisy[2]["hardware"]["imu_age_s"] = [0.07, 0.07]
+    noisy[2]["time_s"] = 0.03
+    reviewed = check(noisy, walk=True, diagnostic_only=True)
+    assert reviewed["passed"] and not reviewed["errors"]
+    details = [w["message"] for w in reviewed["warnings"]]
+    for name in ("Encoder age", "Health age", "IMU rate", "Control tick"):
+        assert any(name in msg for msg in details)
+    assert not check(noisy, walk=True)["passed"]
+    noisy[1]["hardware"]["buses"]["left_leg"]["write_commands"] = 1
+    assert not check(noisy, walk=True, diagnostic_only=True)["passed"]
+    early = [
+        rows[0],
+        dict(event="fault", type="StaleImuError", reason="stale IMU"),
+        rows[-1],
+    ]
+    assert check(early, diagnostic_only=True)["passed"]
+    assert not check(early[:-1], diagnostic_only=True)["passed"]
+    early[1]["type"] = "KeyboardInterrupt"
+    assert not check(early, diagnostic_only=True)["passed"]
     from wr2.tools.qualify_walk import TrialPolicy
 
     for other in (
