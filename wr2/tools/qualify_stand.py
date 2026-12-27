@@ -646,6 +646,9 @@ def exercise(
             return_pose=None,
             stand_session=stand_session,
             stand_sha256=stand_sha256,
+            walk_command=walk_policy.walk_command,
+            tempo=walk_policy.tempo,
+            tempo_divisor=walk_policy.tempo_divisor,
             voltage_limits_v=voltage_limits,
         )
     backend.start()
@@ -662,7 +665,11 @@ def exercise(
     if walking:
         stages.begin("confirm")
         prompt = qualify_walk.preview(
-            c, report, before, ramp_steps(c, before, "start", "back"), zero_home_steps
+            walk_policy,
+            report,
+            before,
+            ramp_steps(c, before, "start", "back"),
+            zero_home_steps,
         )
     else:
         prompt = notice + preview(

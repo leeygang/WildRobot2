@@ -536,9 +536,9 @@ def run_check(
                         progress,
                     )
                 if walk and (
-                    policy is None
+                    not isinstance(policy, qualify_walk.TrialPolicy)
                     or policy.action_delay_steps != 0
-                    or policy.tempo_divisor != qualify_walk.TEMPO_DIVISOR
+                    or policy.tempo_divisor != qualify_walk.TEMPO_DIVISORS[policy.tempo]
                     or not kwargs.get("stand_sha256")
                 ):
                     raise ValueError(
@@ -693,17 +693,33 @@ def main():
         help="One supported trial pinned to the Mac's standing record",
     )
     parser.add_argument("--reviewed-delivery")
+    parser.add_argument("--speed", type=float, metavar="M/S")
+    parser.add_argument("--tempo", choices=("half", "normal"))
     args = parser.parse_args()
     if args.reviewed_delivery is not None and not args.stand:
         parser.error("--reviewed-delivery requires --stand")
+    if args.walk is None and (args.speed is not None or args.tempo is not None):
+        parser.error("--speed and --tempo require --walk")
     session = args.session
     if not sys.stdin.isatty():
         parser.error("Powered delivery requires an attended terminal")
     bundle = PolicyBundle.load(session / "bundle")
     build = HardwareBuild.load(session / "motors.yml", bundle.contract)
     walk = args.walk is not None
+    policy = None
+    if walk:
+        from wr2.tools import qualify_walk
+
+        policy = qualify_walk.load_policy(
+            bundle, speed=args.speed, tempo=args.tempo or qualify_walk.DEFAULT_TEMPO
+        )
     if not summarize(
-        session / "ticks.jsonl", build, bundle.contract, stand=args.stand, walk=walk
+        session / "ticks.jsonl",
+        build,
+        bundle.contract,
+        stand=args.stand,
+        walk=walk,
+        walk_policy=policy,
     )["passed"]:
         parser.error("Read-only qualification failed")
 
@@ -715,7 +731,6 @@ def main():
     options = {}
     output = nullcontext()
     if walk:
-        from wr2.tools import qualify_walk
         from wr2.tools.stand_feedback import terminal_stream
 
         output = terminal_stream()
@@ -749,15 +764,11 @@ def main():
     limits, voltage_limits = check_buses(build, walk=walk)
     if walk:
         options["voltage_limits"] = voltage_limits
-        policy = qualify_walk.load_policy(bundle)
-    elif args.stand:
-        policy = None
     elif args.elbows:
         from wr2.tools.elbow_comparison import elbow_build
 
         build = elbow_build(build)
-        policy = None
-    else:
+    elif not args.stand:
         policy = WalkPolicy(
             bundle.contract,
             OnnxPolicy(bundle),

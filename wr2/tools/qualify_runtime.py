@@ -40,7 +40,9 @@ SOURCES = launcher.SOURCES + (
 )
 
 
-def summarize(path, build, contract, steps=STEPS, *, stand=False, walk=False):
+def summarize(
+    path, build, contract, steps=STEPS, *, stand=False, walk=False, walk_policy=None
+):
     """Review actual read-only ticks. No command delivery can be qualified here."""
     limits = build.config["timing"]
     errors = []
@@ -111,12 +113,15 @@ def summarize(path, build, contract, steps=STEPS, *, stand=False, walk=False):
     ):
         errors.append("Invalid inference sequence or hardware target submitted")
     if walk:
-        from wr2.tools.qualify_walk import TEMPO_DIVISOR, command
+        from wr2.tools.qualify_walk import DEFAULT_TEMPO, TEMPO_DIVISORS, command
 
-        forward = command(contract)
+        forward = walk_policy.walk_command if walk_policy else command(contract)
+        divisor = (
+            walk_policy.tempo_divisor if walk_policy else TEMPO_DIVISORS[DEFAULT_TEMPO]
+        )
         if (
             rows[0].get("action_delay_steps") != 0
-            or rows[0].get("tempo_divisor") != TEMPO_DIVISOR
+            or rows[0].get("tempo_divisor") != divisor
             or any(
                 not np.allclose(t["command"], forward, atol=1e-7, rtol=0) for t in ticks
             )
@@ -251,7 +256,11 @@ def run(
     stand=False,
     reviewed_delivery=None,
     walk=False,
+    speed=None,
+    tempo=None,
 ):
+    if not walk and (speed is not None or tempo is not None):
+        raise ValueError("--speed and --tempo require --walk")
     if reviewed_delivery is not None and not stand:
         raise ValueError("--reviewed-delivery requires --stand")
     if hold_42 and not delivery:
@@ -296,12 +305,14 @@ def run(
     if walk:
         from wr2.tools import qualify_walk
 
+        tempo = qualify_walk.DEFAULT_TEMPO if tempo is None else tempo
+        policy = qualify_walk.load_policy(bundle, speed=speed, tempo=tempo)
         evidence = qualify_walk.evidence(root / base, build, bundle, host=host)
-        policy = qualify_walk.load_policy(bundle)
-        forward = qualify_walk.command(bundle.contract)
+        forward = policy.walk_command
         command.extend(
             [
                 "--walk-preflight",
+                tempo,
                 "--action-delay-steps",
                 "0",
                 "--command",
@@ -331,16 +342,28 @@ def run(
         if hold_42:
             manifest["delivery_command"].append("--hold-42")
         if walk:
-            manifest["delivery_command"].extend(["--walk", evidence["stand_sha256"]])
+            manifest["delivery_command"].extend(
+                [
+                    "--walk",
+                    evidence["stand_sha256"],
+                    "--speed",
+                    str(forward[0]),
+                    "--tempo",
+                    tempo,
+                ]
+            )
             manifest["supported_walk"] = dict(
                 **evidence,
                 startup="Measured pose → calibrated zero → verified standing → walking",
                 command=forward,
+                tempo=tempo,
                 action_delay_steps=0,
                 ticks=qualify_walk.WALK_TICKS,
                 phase_ticks=qualify_walk.PHASE_TICKS,
                 phase_period_s=policy.gait_cycle_s,
                 tempo_divisor=policy.tempo_divisor,
+                max_target_step_deg=float(np.degrees(policy.max_target_step_rad)),
+                speed_warning=policy.speed_warning,
                 torque_release="immediate at trial end or fault",
             )
         if stand:
@@ -369,6 +392,8 @@ def run(
         return 0
     if powered and not sys.stdin.isatty():
         raise LoopError("Use an attended terminal for the powered delivery test")
+    if walk and policy.speed_warning:
+        print_warning(policy.speed_warning)
     print(
         f"Read-only run on {remote.target}. Support WR2, power the servos and stop other controllers.",
         flush=True,
@@ -446,7 +471,14 @@ def run(
         )
     log = local / "ticks.jsonl"
     remote.copy(log, str(output / "ticks.jsonl"), download=True)
-    result = summarize(log, build, bundle.contract, stand=stand, walk=walk)
+    result = summarize(
+        log,
+        build,
+        bundle.contract,
+        stand=stand,
+        walk=walk,
+        walk_policy=policy if walk else None,
+    )
     if status:
         result["passed"] = False
         result["errors"].append(f"Pi command exited with status {status}")
@@ -477,7 +509,7 @@ def run(
         print(
             f"Matched standing test {evidence['stand_session']}. Fit the overhead harness before confirming. "
             "WR2 will straighten its legs to calibrated zero before moving to standing. "
-            "After one second of walking, WR2 will return to standing, hold for one second and release torque. Faults release torque immediately.",
+            f"{policy.description} After one second of walking, WR2 will return to standing, hold for one second and release torque. Faults release torque immediately.",
             flush=True,
         )
     if stand:
@@ -638,6 +670,17 @@ def main():
         action="store_true",
         help="After preflight, zero all 19 servos, verify standing and run 50 supported forward policy ticks",
     )
+    parser.add_argument(
+        "--speed",
+        type=float,
+        metavar="M/S",
+        help="Forward speed for --walk in physical m/s (default 0.04984 on WR2)",
+    )
+    parser.add_argument(
+        "--tempo",
+        choices=("half", "normal"),
+        help="Stepping rhythm for --walk (default half). Both run at 50 Hz.",
+    )
     motion.add_argument(
         "--elbows",
         action="store_true",
@@ -676,6 +719,8 @@ def main():
                 args.diagnose_timing,
                 stand=args.stand,
                 walk=args.walk,
+                speed=args.speed,
+                tempo=args.tempo,
                 reviewed_delivery=args.reviewed_delivery,
             )
         )

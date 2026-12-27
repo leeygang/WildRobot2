@@ -105,7 +105,7 @@ def test_slower_supported_gait_and_stop():
     window = [("walk", i) for i in range(150)]
     normal = WalkPolicy(c, trial.actor, action_delay_steps=0)
     old = rollout(normal, window, command=[0.10 * c.normalization_scale, 0, 0])
-    reduced = rollout(normal, window)
+    reduced = rollout(normal, window, command=qualify_walk.command(c))
     slow = rollout(trial, window)
     for name, data in (
         ("previous", old),
