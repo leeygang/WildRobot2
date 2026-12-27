@@ -342,6 +342,8 @@ def run(
         if hold_42:
             manifest["delivery_command"].append("--hold-42")
         if walk:
+            if diagnose_timing:
+                manifest["delivery_command"].append("--diagnose-timing")
             manifest["delivery_command"].extend(
                 [
                     "--walk",
@@ -631,6 +633,7 @@ def run(
                     "samples",
                     "strokes",
                     "post_release_imu",
+                    "imu_timing_events",
                     "stages",
                 )
             },
@@ -699,7 +702,7 @@ def main():
     parser.add_argument(
         "--diagnose-timing",
         action="store_true",
-        help="Trace slow ICM polls, SPI reads and garbage collection in the read-only stage",
+        help="Trace slow ICM polls, SPI reads and garbage collection in the read-only stage and powered --walk",
     )
     parser.add_argument(
         "--dry-run",

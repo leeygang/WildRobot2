@@ -9,6 +9,7 @@ import yaml
 
 from wr2.policies.bundle import OnnxPolicy, file_sha256
 from wr2.policies.walk import WalkPolicy, torso_euler
+from wr2.sensing.icm45686_imu import STILL_RATE_RAD_S
 from wr2.sim.interface import RobotObservation
 from wr2.sim.real_world import ServoVoltageError
 from wr2.tools.qualify_delivery import (
@@ -375,6 +376,24 @@ def _check_pose(build, buses, report, *, starting):
                     raise RuntimeError(f"{m.name} outside standing hold tolerance")
 
 
+def _check_imu_progress(previous, diag, stamp, period):
+    current, last = diag["imu"], previous["imu"]
+    if current["sample_count"] <= last["sample_count"]:
+        raise RuntimeError("Walking IMU did not advance")
+    if current.get("hold_gap") != last.get("hold_gap"):
+        raise RuntimeError("IMU gap outside stationary hold")
+    if previous["phase"] == "stand" and (
+        max(diag["imu_age_s"]) > period
+        or np.any(
+            stamp - np.asarray(diag["imu_age_s"])
+            <= previous["observation_s"] - np.asarray(previous["imu_age_s"])
+        )
+    ):
+        raise RuntimeError(
+            "Walking handoff requires a fresh IMU sample within one control period"
+        )
+
+
 def active(
     backend,
     policy,
@@ -411,8 +430,7 @@ def active(
             report,
             starting=phase == "walk" and index == 0,
         )
-        if diag["imu"]["sample_count"] <= ticks[-1]["imu"]["sample_count"]:
-            raise RuntimeError("Walking IMU did not advance")
+        _check_imu_progress(ticks[-1], diag, obs.time_s, period)
         before = clock()
         target, values = trial_step(policy, obs, phase, index)
         inferred = clock()
@@ -474,12 +492,12 @@ def assess_stability(report, build):
             ) > int(m.name not in protected):
                 missed.append(m.name)
     return dict(
-        passed=bool(tilt <= 5 and rms <= 0.05 and not missed),
+        passed=bool(tilt <= 5 and rms <= STILL_RATE_RAD_S and not missed),
         window_ticks=len(tail),
         max_tilt_deg=tilt,
         tilt_limit_deg=5.0,
         gyro_rms_rad_s=rms,
-        gyro_limit_rad_s=0.05,
+        gyro_limit_rad_s=STILL_RATE_RAD_S,
         unverified_joints=missed,
     )
 
@@ -545,11 +563,9 @@ def verify(report, build, policy):
             and any(k in t for k in ("action", "command", "actor_input"))
         ):
             raise RuntimeError("Unexpected walking phase or command")
-        if (
-            t["tick_s"] - previous["tick_s"] > deadline
-            or t["imu"]["sample_count"] <= previous["imu"]["sample_count"]
-        ):
+        if t["tick_s"] - previous["tick_s"] > deadline:
             raise RuntimeError("Walking control timing or IMU progress failed")
+        _check_imu_progress(previous, t, t["observation_s"], c.control_period_s)
         previous = t
         _check_pose(build, t["buses"], report, starting=phase == "walk" and index == 0)
         obs = RobotObservation(

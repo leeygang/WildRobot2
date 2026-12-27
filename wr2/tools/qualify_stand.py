@@ -11,8 +11,14 @@ import numpy as np
 import yaml
 
 from wr2.actuation.servo_worker import DeliveryProgress
-from wr2.sim.real_world import WalkVoltageMonitor, check_stand_bus
-from wr2.sensing.icm45686_imu import MAX_SAMPLE_GAP_S
+from wr2.policies.walk import torso_euler
+from wr2.sensing.icm45686_imu import (
+    Icm45686Worker,
+    MAX_HOLD_GAP_S,
+    MAX_SAMPLE_GAP_S,
+    STILL_RATE_RAD_S,
+)
+from wr2.sim.real_world import StaleImuError, WalkVoltageMonitor, check_stand_bus
 from wr2.tools.qualify_delivery import (
     HOLD,
     RIGHT_ELBOW,
@@ -594,6 +600,92 @@ def preview(rows, period, steps, hold, return_steps):
     return "\n".join(lines)
 
 
+def _hold_deadline(rejected, period):
+    # Re-reading the same sample cannot buy another control period.
+    stamp = rejected["checked_s"] - max(rejected["age_s"])
+    return stamp + min(MAX_HOLD_GAP_S, rejected["limit_s"] + period)
+
+
+def _check_hold_recovery(previous, current, rejected, period):
+    imu = current["imu"]
+    stamp = current["observation_s"]
+    ages = np.asarray(current["imu_age_s"])
+    gap = imu.get("hold_gap")
+    if (
+        previous["phase"] != "stand"
+        or current["phase"] != "stand"
+        or np.linalg.norm(previous["gyro_rad_s"]) > STILL_RATE_RAD_S
+        or np.linalg.norm(current["gyro_rad_s"]) > STILL_RATE_RAD_S
+        or max(ages) > period
+        or imu["sample_count"] <= previous["imu"]["sample_count"]
+        or np.any(
+            stamp - ages
+            <= previous["observation_s"] - np.asarray(previous["imu_age_s"])
+        )
+        or (gap is not None and gap["gap_s"] > MAX_HOLD_GAP_S)
+    ):
+        raise RuntimeError("IMU recovery requires a fresh, stationary sample")
+    if rejected is not None and (
+        stamp > _hold_deadline(rejected, period)
+        or imu["sample_count"] <= rejected["sample_count"]
+        or np.any(stamp - ages <= rejected["checked_s"] - np.asarray(rejected["age_s"]))
+    ):
+        raise RuntimeError("IMU recovery failed to advance within the hold deadline")
+
+
+def _hold_feedback(backend, voltage, report, sequence, clock, sleep):
+    """Wait for fresh feedback once, without resubmitting or advancing the pose."""
+    previous = report["ticks"][-1]
+    tick = len(report["ticks"])
+    rejected = None
+    try:
+        obs = checked_feedback(backend, walk_voltage=voltage)
+    except StaleImuError as exc:
+        rejected = exc.details
+        age = max(rejected["age_s"])
+        deadline = _hold_deadline(rejected, backend.control_period_s)
+        if clock() >= deadline or rejected["sample_count"] is None:
+            raise
+        report["imu_hold_wait"] = rejected
+        sequence.warning(
+            "imu_stale",
+            f"Stationary hold tick {tick}: IMU age {age * 1000:.2f} ms. Waiting for fresh feedback.",
+            tick=tick,
+            **rejected,
+        )
+        while clock() < deadline:
+            sleep(min(0.001, max(0, deadline - clock())))
+            try:
+                obs = checked_feedback(backend, walk_voltage=voltage)
+            except StaleImuError:
+                continue
+            break
+        else:
+            raise
+
+    diag = backend.last_diagnostics
+    imu = diag["imu"]
+    gap = imu.get("hold_gap")
+    if rejected is not None or gap is not None:
+        # The worker can already have recovered by the time the controller polls.
+        diag.update(
+            phase="stand",
+            observation_s=obs.time_s,
+            gyro_rad_s=obs.angular_velocity_torso_rad_s,
+        )
+        _check_hold_recovery(previous, diag, rejected, backend.control_period_s)
+        report["imu_hold_recovery"] = sequence.warning(
+            "imu_recovered",
+            f"Stationary hold tick {tick}: IMU recovered. Fresh sample age {max(diag['imu_age_s']) * 1000:.2f} ms.",
+            tick=tick,
+            sample_count=imu["sample_count"],
+            recovered_s=obs.time_s,
+            age_s=diag["imu_age_s"].tolist(),
+            acquisition_gap=gap,
+        )
+    return obs
+
+
 def exercise(
     backend,
     limits,
@@ -732,6 +824,7 @@ def exercise(
     ticks = report["ticks"]
     checked = {} if walking else dict.fromkeys(backend.workers, 0)
     last_sample = None
+    can_wait = False
     target = start.copy()
     joints = [
         (motor, c.actuator_names.index(motor.name))
@@ -740,15 +833,30 @@ def exercise(
     ]
     for phase, index in sequence.schedule():
         begin = clock()
+        attempt = begin
         if walking and index == 1:
             stages.begin(phase, sequence.phases[phase])
         tick = len(ticks)
         if ticks and begin - ticks[-1]["tick_s"] > deadline:
             sequence.warning("late_tick", f"Late {phase} tick {tick}.", tick=tick)
-        obs = checked_feedback(
-            backend, suspended_stand=not walking, walk_voltage=walk_voltage
-        )
+        if can_wait:
+            obs = _hold_feedback(backend, walk_voltage, report, sequence, clock, sleep)
+            if "imu_hold_recovery" in report:
+                # Start the accepted tick at the fresh observation. Preserve the
+                # attempted read time and never compress the next command.
+                report["imu_hold_recovery"]["attempt_s"] = begin
+                begin = obs.time_s
+        else:
+            obs = checked_feedback(
+                backend, suspended_stand=not walking, walk_voltage=walk_voltage
+            )
         diag = backend.last_diagnostics
+        if (
+            walking
+            and diag["imu"].get("hold_gap")
+            and "imu_hold_recovery" not in report
+        ):
+            raise RuntimeError("IMU gap outside verified stationary hold")
         for role in checked:
             worker = backend.workers[role]
             end = len(worker.delivery_trace)
@@ -771,13 +879,24 @@ def exercise(
             )
         last_sample = sample
         resend = sequence.step(phase, index, tick, diag["buses"])
+        if walking and phase == "stand":
+            can_wait = (
+                index < sequence.phases[phase]
+                and not sequence.unverified
+                and not sequence.issues
+                and not resend
+                and "imu_hold_recovery" not in report
+                and np.linalg.norm(obs.angular_velocity_torso_rad_s) <= STILL_RATE_RAD_S
+            )
+            if isinstance(backend.imu, Icm45686Worker):
+                backend.imu.stationary_hold = can_wait
         zeroing = phase in ("zero", "verify_zero")
         if not zeroing:
             for motor, j in joints:
                 target[j] = motor.radians(
                     sequence.targets[motor.name], c.command_resolution_rad
                 )
-        if clock() - begin > timing["command_timeout_s"]:
+        if clock() - attempt > timing["command_timeout_s"]:
             raise RuntimeError("Standing command watchdog expired before submission")
         if zeroing:
             backend.write_zero_step(sequence.targets, retry_joints=resend)
@@ -789,6 +908,13 @@ def exercise(
             observation_s=obs.time_s,
             tilt_rad=float(np.arccos(np.clip(-obs.projected_gravity_torso[2], -1, 1))),
         )
+        if walking and phase == "stand":
+            roll, pitch, _ = np.degrees(torso_euler(obs.torso_to_world_quat_wxyz))
+            diag.update(
+                roll_deg=float(roll),
+                pitch_deg=float(pitch),
+                gyro_rad_s=obs.angular_velocity_torso_rad_s,
+            )
         ticks.append(diag)
         if "verify_zero" in sequence.unverified:
             failed = ", ".join(sequence.unverified["verify_zero"])
@@ -905,6 +1031,14 @@ def assess(report, build, c, *, walk_policy=None):
     if walking:
         if sequence.unverified:
             raise RuntimeError("Walking began without verified standing")
+        recovery = report.get("imu_hold_recovery")
+        if recovery:
+            i = recovery["tick"]
+            _check_hold_recovery(
+                ticks[i - 1], ticks[i], report.get("imu_hold_wait"), c.control_period_s
+            )
+        elif "imu_hold_wait" in report or ticks[prep_ticks - 1]["imu"].get("hold_gap"):
+            raise RuntimeError("Missing IMU recovery in standing trace")
         qualify_walk.verify(report, build, walk_policy)
         report["phase_ticks"].update(qualify_walk.PHASE_TICKS)
     tick_times = [t["tick_s"] for t in ticks]

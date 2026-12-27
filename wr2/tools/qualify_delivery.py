@@ -1,6 +1,7 @@
 """Pi-side, operator-attended command delivery test on a supported WR2."""
 
 import argparse
+from collections import deque
 from contextlib import closing, nullcontext
 import json
 from pathlib import Path
@@ -21,6 +22,7 @@ from wr2.sim.real_world import (
     RealWorld,
     ServoStateError,
     ServoVoltageError,
+    StaleImuError,
     startup_target,
 )
 from wr2.tools import servo_setup
@@ -510,6 +512,7 @@ def run_check(
     hold_42=False,
     stand=False,
     walk=False,
+    diagnose_timing=False,
     progress=None,
     **kwargs,
 ):
@@ -527,6 +530,8 @@ def run_check(
         try:
             if sum((stand, elbows, hold_42, walk)) > 1:
                 raise ValueError("Choose one powered qualification mode")
+            if walk and diagnose_timing:
+                backend.imu.timing_events = deque(maxlen=64)
             if stand or walk:
                 from wr2.tools import qualify_stand
 
@@ -563,10 +568,19 @@ def run_check(
             else:
                 exercise(backend, policy, limits, report, hold_42=hold_42, **kwargs)
         except (Exception, KeyboardInterrupt) as exc:
+            if walk and diagnose_timing:
+                report["fault_time_s"] = time.monotonic()
+                poll = getattr(backend.imu, "last_poll", None)
+                if poll:
+                    report["imu_poll"] = dict(
+                        completed_s=poll[0], consecutive_empty=poll[1]
+                    )
             if stages:
                 stages.finish("failed", str(exc) or type(exc).__name__)
             if isinstance(exc, ServoVoltageError):
                 report["voltage_fault"] = exc.details
+            if isinstance(exc, StaleImuError):
+                report["imu_fault"] = exc.details
             if (
                 walk
                 and report["all_torque_enabled"]
@@ -605,6 +619,8 @@ def run_check(
                 if stages:
                     stages.finish()
             finally:
+                if walk and diagnose_timing:
+                    report["imu_timing_events"] = list(backend.imu.timing_events)
                 report["delivery_trace"] = {
                     role: w.delivery_trace for role, w in backend.workers.items()
                 }
@@ -682,6 +698,15 @@ def run_check(
             and report["command_trace_verified"]
         )
         if walk:
+            window = [t for t in report.get("ticks", ()) if t["phase"] == "stand"][
+                -HOLD:
+            ]
+            if window:
+                report["standing_orientation"] = dict(
+                    mean_roll_deg=float(np.mean([t["roll_deg"] for t in window])),
+                    mean_pitch_deg=float(np.mean([t["pitch_deg"] for t in window])),
+                    ticks=len(window),
+                )
             report["execution_passed"] = report["passed"]
             report["passed"] = (
                 report["execution_passed"] and report["stability"]["passed"]
@@ -706,6 +731,7 @@ def main():
     parser.add_argument("--reviewed-delivery")
     parser.add_argument("--speed", type=float, metavar="M/S")
     parser.add_argument("--tempo", choices=("half", "normal"))
+    parser.add_argument("--diagnose-timing", action="store_true")
     args = parser.parse_args()
     if args.reviewed_delivery is not None and not args.stand:
         parser.error("--reviewed-delivery requires --stand")
@@ -775,6 +801,7 @@ def main():
     limits, voltage_limits = check_buses(build, walk=walk)
     if walk:
         options["voltage_limits"] = voltage_limits
+        options["diagnose_timing"] = args.diagnose_timing
     elif args.elbows:
         from wr2.tools.elbow_comparison import elbow_build
 

@@ -293,7 +293,7 @@ the Mac.
 uv run --extra dev python -m wr2.tools.qualify_runtime --host wrdev.local --diagnose-timing
 ```
 
-The IMU age and sample gap limits remain 50 ms. General qualification,
+Read-only IMU age and sample gap limits remain 50 ms. General qualification,
 delivery and the elbow comparison require a new sample every tick.
 `max_imu_age_s` covers completed ticks. `imu_fault.age_s` records the
 ages rejected by the runtime. `imu_stalled_ticks` lists zero-based indices
@@ -306,7 +306,8 @@ Python garbage collection, SPI reads, sample calls and time between polls.
 Compare their monotonic timestamps with `fault_time_s` and `imu_poll`, which
 records the last completed poll and consecutive polls without data. A long
 register read can include scheduling delays. Overlapping intervals must
-not be added together. The tracer only runs during the read-only stage.
+not be added together. With `--walk --diagnose-timing`, the Pi also records
+the powered portion separately in `walk.json`.
 
 WildRobot's `servo_io_worker.py` gives encoder reads priority when the oldest
 position reaches 70% of the configured age limit. WR2 follows that rule at
@@ -749,6 +750,34 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
 6. Once release is verified and the Mac has replayed the trial, secure WR2
    and switch motor power off. If the automatic checks passed, answer the
    physical review prompt. Press Enter if the outcome was unclear.
+
+#### Standing orientation and IMU recovery before walking
+
+WR2 holds the trained joint positions for five seconds. There is no active
+torso balance correction during this hold. A level torso is the nominal pose.
+The final 50 available standing ticks contribute to `standing_orientation`
+in `walk.json`, including when a trial stops early. Negative pitch means
+backward lean. Compare it with the [front-to-back digital level
+reading](../hardware/icm45686_calibration.md#use-a-single-axis-digital-level)
+on a fixed shoulder pad. A constant tilt and a tilt growing during the
+first steps are separate measurements.
+
+Like [ToddlerBot](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/sim/real_world.py),
+WR2 reads the latest IMU sample from a background worker. During the verified
+stationary hold only, WR2 allows one recovery if a sample is older than
+50 ms or the worker sees an acquisition gap over 50 ms. The deadline is
+70 ms from the last sample (50 ms plus one 20 ms control period). While
+waiting, the Pi sends no new commands. Recovery requires an advancing
+sample count and timestamps, age at most 20 ms, and gyro magnitude at most
+0.05 rad/s before and after the gap. The worker also checks gravity magnitude
+on the first sample after an acquisition gap. A second gap, motion during
+recovery, or an expired deadline ends the trial.
+
+`imu_hold_wait` records the rejected reading when the controller had to wait.
+`imu_hold_recovery` records the new reading even if the worker recovered
+between control ticks. Both the Pi and Mac check the recorded recovery.
+The first walking command requires another new sample at most 20 ms old.
+Ramps, active walking, return and final hold retain the 50 ms limit.
 
 #### Delivery timing during the supported walk
 

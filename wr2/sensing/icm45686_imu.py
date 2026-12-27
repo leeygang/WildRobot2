@@ -21,6 +21,9 @@ from wr2.sensing.imu import ImuReading, normalize_quaternion_wxyz, rotate_vector
 
 
 MAX_SAMPLE_GAP_S = 0.05
+# A verified, stationary pre-walk hold may wait one extra 50 Hz period.
+MAX_HOLD_GAP_S = MAX_SAMPLE_GAP_S + 0.02
+STILL_RATE_RAD_S = 0.05
 
 
 @dataclass(frozen=True)
@@ -85,16 +88,22 @@ class IcmEstimator:
         self.ready = False
         self.diagnostics = {}
         self.sample_count = 0
+        self.hold_gap = None
         self.max_gap = 0.0
 
-    def update(self, raw):
+    def gap_limit(self, stationary_hold):
+        if stationary_hold and self.ready and self.hold_gap is None:
+            return MAX_HOLD_GAP_S
+        return MAX_SAMPLE_GAP_S
+
+    def update(self, raw, *, stationary_hold=False):
         stamp = raw.received_s
         if not np.isfinite(stamp):
             raise ValueError("ICM sample timestamp is not finite")
         if self.last_time is not None and stamp == self.last_time:
             return None  # A cached report cannot advance estimator freshness.
         dt = 0.0 if self.last_time is None else stamp - self.last_time
-        if dt < 0 or dt > MAX_SAMPLE_GAP_S:
+        if dt < 0 or dt > self.gap_limit(stationary_hold):
             raise RuntimeError(f"ICM acquisition gap/non-monotonic time: {dt:.6f}s")
         self.last_time = stamp
         self.sample_count += 1
@@ -108,6 +117,12 @@ class IcmEstimator:
         ):
             raise ValueError("ICM calibrated sample is invalid")
         norm_g = float(np.linalg.norm(accel) / GRAVITY)
+        if dt > MAX_SAMPLE_GAP_S:
+            if not 0.8 <= norm_g <= 1.2 or np.linalg.norm(gyro) > STILL_RATE_RAD_S:
+                raise RuntimeError("Motion during ICM stationary hold recovery")
+            self.hold_gap = dict(
+                gap_s=dt, sample_s=stamp, sample_count=self.sample_count
+            )
         # Startup requires usable gravity; valid free-fall/dynamic acceleration
         # after initialization is handled by the published rejection algorithm.
         if self.ahrs.flags.initialising and not 0.8 <= norm_g <= 1.2:
@@ -136,6 +151,8 @@ class IcmEstimator:
                 gyro - np.deg2rad(corrected_sensor_deg_s)
             ).tolist(),
         )
+        if self.hold_gap is not None:
+            self.diagnostics["hold_gap"] = self.hold_gap
         if not self.ready:
             return None
         quat = normalize_quaternion_wxyz(self.ahrs.quaternion.wxyz)
@@ -148,6 +165,7 @@ class Icm45686Worker:
     def __init__(self, sensor, mount, calibration):
         self.sensor, self.mount, self.calibration = sensor, mount, calibration
         self.timing_events = None
+        self.stationary_hold = False
         self.last_poll = None
         self.latest = None
         self.error = None
@@ -179,16 +197,18 @@ class Icm45686Worker:
                         )
                         self.last_poll = (time.monotonic(), polls_without_data)
                     if raw is None:
+                        limit = estimator.gap_limit(self.stationary_hold)
                         if (
                             estimator.last_time is not None
-                            and time.monotonic() - estimator.last_time
-                            > MAX_SAMPLE_GAP_S
+                            and time.monotonic() - estimator.last_time > limit
                         ):
                             raise RuntimeError(
-                                "ICM data-ready stream stalled beyond 50ms"
+                                f"ICM data-ready stream stalled beyond {limit * 1000:g}ms"
                             )
                     else:
-                        reading = estimator.update(raw)
+                        reading = estimator.update(
+                            raw, stationary_hold=self.stationary_hold
+                        )
                         with self.lock:
                             if reading is not None or not estimator.ready:
                                 self.latest = reading
