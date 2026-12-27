@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +14,7 @@ import numpy.typing as npt
 import yaml
 
 from wr2.sim.interface import PositionActionContract
+from wr2.sim.standing_pose import FILENAME, load_pose
 from wr2.sensing.imu import normalize_quaternion_wxyz
 
 
@@ -68,6 +70,7 @@ class RobotDescription:
     action_home_position_rad_values: tuple[float, ...]
     action: PositionActionContract
     config: dict[str, Any]
+    standing_pose_rad: tuple[float, ...] | None = None
 
     @property
     def actuator_count(self) -> int:
@@ -87,8 +90,11 @@ class RobotDescription:
 
     @property
     def home_position_rad(self) -> npt.NDArray[np.float32]:
-        """Policy action origin from the configured reference keyframe."""
-        return np.asarray(self.action_home_position_rad_values, dtype=np.float32)
+        """Shared standing target, falling back to the reference keyframe."""
+        return np.asarray(
+            self.standing_pose_rad or self.action_home_position_rad_values,
+            dtype=np.float32,
+        )
 
     @property
     def neutral_position_rad(self) -> npt.NDArray[np.float32]:
@@ -306,6 +312,15 @@ class RobotDescription:
                 "robot.yml IMU mounting rotation does not match the MJCF site"
             )
 
+        standing = None
+        if (robot_dir / FILENAME).is_file():
+            standing = load_pose(
+                robot_dir,
+                order,
+                np.array([m.lower_limit_rad for m in motors]),
+                np.array([m.upper_limit_rad for m in motors]),
+                hashlib.sha256((robot_dir / "wr2_mjx.xml").read_bytes()).hexdigest(),
+            )
         return cls(
             name=name,
             directory=robot_dir,
@@ -315,6 +330,7 @@ class RobotDescription:
             control_period_s=control_dt,
             imu_sensor_to_torso_quat_wxyz=imu_quat,
             action_home_position_rad_values=action_home,
+            standing_pose_rad=standing,
             action=PositionActionContract(
                 normalized_limit=1.0,
                 joint_limit_margin_rad=float(action_config["joint_limit_margin_rad"]),

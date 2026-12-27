@@ -83,6 +83,7 @@ def validate_paper_training_reference(training_config):
     key = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, "walk_home")
     reference = PaperWalkReference(
         model, keyframe_id=key, actuator_names=robot.actuator_names,
+        standing_pose_rad=robot.standing_pose_rad,
         config=training_config.environment, control_dt=robot.control_period_s,
         normalization_scale=training_config.environment.normalization_scale,
     )

@@ -14,6 +14,7 @@ from wr2.agents.bno085_test_loop import LoopError, Remote, digest, git, write_js
 from wr2.policies.bundle import PolicyBundle
 from wr2.sensing.icm45686_imu import MAX_SAMPLE_GAP_S, IcmCalibration
 from wr2.sim.real_world import HardwareBuild
+from wr2.sim.standing_pose import FILENAME as STANCE_FILE, validate_pose
 from wr2.tools import icm45686_remote as launcher
 from wr2.tools.stand_feedback import print_warning
 
@@ -25,6 +26,7 @@ SOURCES = launcher.SOURCES + (
     "wr2/tools/qualify_delivery.py",
     "wr2/tools/qualify_stand.py",
     "wr2/tools/qualify_walk.py",
+    "wr2/tools/setup_standing.py",
     "wr2/tools/stand_feedback.py",
     "wr2/tools/elbow_comparison.py",
     "wr2/actuation/servo_worker.py",
@@ -319,7 +321,12 @@ def run(
     speed=None,
     tempo=None,
     measure_stand=False,
+    setup_stand=False,
 ):
+    if setup_stand:
+        measure_stand = True
+    setup_name = "setup_standing" if setup_stand else "measure_stand"
+    pose_report = "standing_setup.json" if setup_stand else "standing_orientation.json"
     if not walk and (speed is not None or tempo is not None):
         raise ValueError("--speed and --tempo require --walk")
     if reviewed_delivery is not None and not stand:
@@ -344,6 +351,7 @@ def run(
     session = base / datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     local, output = root / session, repo / session
     installed = repo / "wr2/descriptions/wr2/motors.yml"
+    stance_file = root / "wr2/descriptions/wr2" / STANCE_FILE
     command = [
         ".venv/bin/python",
         "-m",
@@ -371,7 +379,11 @@ def run(
         policy = (
             qualify_walk.load_policy(bundle, speed=speed, tempo=tempo) if walk else None
         )
-        evidence = qualify_walk.evidence(root / base, build, bundle, host=host)
+        if walk and getattr(build, "standing_pose_rad", None) is not None:
+            policy.standing_target = build.standing_pose_rad
+        evidence = qualify_walk.evidence(
+            root / base, build, bundle, host=host, measure_stand=measure_stand
+        )
         forward = policy.walk_command if walk else qualify_walk.command(bundle.contract)
         command.extend(
             [
@@ -397,7 +409,7 @@ def run(
         manifest["delivery_command"] = [
             ".venv/bin/python",
             "-m",
-            "wr2.tools.qualify_delivery",
+            "wr2.tools.setup_standing" if setup_stand else "wr2.tools.qualify_delivery",
             "--session",
             str(output),
         ]
@@ -409,14 +421,27 @@ def run(
             manifest["delivery_command"].append("--diagnose-timing")
         if measure_stand:
             manifest["delivery_command"].extend(
-                ["--measure-stand", evidence["stand_sha256"]]
+                [
+                    "--stand-sha256" if setup_stand else "--measure-stand",
+                    evidence["stand_sha256"],
+                ]
             )
-            manifest["measure_stand"] = dict(
+            manifest[setup_name] = dict(
                 **evidence,
-                startup="Measured pose → calibrated zero → verified standing → 5 s settling → powered level entry → torque release",
+                startup="Measured pose → calibrated zero → verified standing → 5 s settling → "
+                + (
+                    "interactive hip tuning → release and save"
+                    if setup_stand
+                    else "powered level entry → torque release"
+                ),
                 policy_ticks=0,
-                report="standing_orientation.json",
+                report=pose_report,
             )
+            if setup_stand:
+                manifest[setup_name]["save_to"] = str(stance_file)
+                manifest[setup_name]["controls"] = (
+                    "f/F +3/+5, b/B -3/-5 hip units, s save, q cancel"
+                )
         if walk:
             manifest["delivery_command"].extend(
                 [
@@ -452,7 +477,7 @@ def run(
         if measure_stand:
             from wr2.tools.qualify_stand import forward_stance
 
-            manifest["measure_stand"]["forward_pose"] = forward_stance(
+            manifest[setup_name]["forward_pose"] = forward_stance(
                 build, bundle.contract
             )
         if walk:
@@ -500,10 +525,19 @@ def run(
         installed,
     )
     remote.copy(local / "motors.yml", str(output / "motors.yml"), download=True)
+    if stance_file.is_file():
+        (local / STANCE_FILE).write_bytes(stance_file.read_bytes())
+        remote.copy(local / STANCE_FILE, str(output / STANCE_FILE))
+    local_config = build.config if supported else None
+    local_pose = getattr(build, "standing_pose_rad", None) if supported else None
     build = HardwareBuild.load(local / "motors.yml", bundle.contract)
-    if (
-        supported
-        and qualify_walk.evidence(root / base, build, bundle, host=host) != evidence
+    if supported and (
+        build.config != local_config
+        or getattr(build, "standing_pose_rad", None) != local_pose
+        or qualify_walk.evidence(
+            root / base, build, bundle, host=host, measure_stand=measure_stand
+        )
+        != evidence
     ):
         raise LoopError("Standing evidence changed before preflight")
     if reviewed_delivery is not None:
@@ -604,7 +638,13 @@ def run(
             "Read-only diagnostics complete. No torque changes or movement commands were sent."
         )
         return 0
-    if measure_stand:
+    if setup_stand:
+        print(
+            "Fit the full-weight harness. WR2 will zero all servos and settle into standing. "
+            "Wait for READY. Saving or quitting releases torque immediately.",
+            flush=True,
+        )
+    elif measure_stand:
         print(
             "Fit the overhead harness. WR2 will move to calibrated zero, then bend at both hips to test a forward stance. "
             "No steps. After 5 s, torque stays ON for your digital level entry. "
@@ -638,7 +678,7 @@ def run(
         ["ssh", *remote.options, "-t", remote.target, command]
     ).returncode
     path = local / (
-        "standing_orientation.json"
+        pose_report
         if measure_stand
         else "walk.json"
         if walk
@@ -733,6 +773,7 @@ def run(
                 bundle.contract,
                 walk_policy=policy if walk else None,
                 measure_stand=measure_stand,
+                setup_stand=setup_stand,
             )
             if report["passed"] != (
                 report["pose_verified"]
@@ -740,6 +781,7 @@ def run(
                 and (not supported or report["stability"]["passed"])
                 and (
                     not measure_stand
+                    or setup_stand
                     or (
                         report["pitch_in_range"]
                         and report["level_comparison"]["within_tolerance"]
@@ -803,7 +845,38 @@ def run(
     )
     if measure_stand:
         if any(stage["status"] == "cancelled" for stage in report.get("stages", [])):
+            if setup_stand:
+                print("Setup cancelled. The saved standing pose is unchanged.")
+                return 0 if report.get("shutdown_complete") else 1
             return 2
+        if setup_stand:
+            if status or not (
+                completed and report["passed"] and report["release_verified"]
+            ):
+                print_warning(
+                    "Setup did not verify. The standing pose was not changed."
+                )
+                return 1
+            candidate = local / "saved_standing_pose.json"
+            c = bundle.contract
+            validate_pose(
+                report["saved_pose"],
+                c.actuator_names,
+                c.lower_rad,
+                c.upper_rad,
+                c.model_sha256,
+            )
+            write_json(candidate, report["saved_pose"])
+            remote.copy(candidate, str(output / candidate.name))
+            remote.python(
+                "from pathlib import Path; import sys,shutil; src,dst=map(Path,sys.argv[1:]); "
+                "tmp=dst.with_suffix('.tmp'); shutil.copyfile(src,tmp); tmp.replace(dst)",
+                output / candidate.name,
+                installed.with_name(STANCE_FILE),
+            )
+            write_json(stance_file, report["saved_pose"])
+            print(f"Saved standing targets on the Pi and at {stance_file}.")
+            return 0
         if pair := report.get("level_comparison"):
             print(
                 f"At entry  level {pair['level_pitch_deg']:+.2f}°, "

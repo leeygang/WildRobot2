@@ -17,6 +17,7 @@ from wr2.locomotion.paper_rewards import paper_reward_terms, qualified_air_time_
 from wr2.reference.paper_walk import PaperWalkReference
 from wr2.reference.walk_zmp import WR2ZMPReference, periodic_foot_reference
 from wr2.sim.robot import RobotDescription
+from wr2.sim.standing_pose import grounded_qpos
 
 
 _TWO_PI = 2.0 * np.pi
@@ -410,6 +411,7 @@ class WR2WalkingEnv(PipelineEnv):
         if self._paper_recipe:
             self._zmp_reference = PaperWalkReference(
                 mj_model, keyframe_id=key_id, actuator_names=self.robot.actuator_names,
+                standing_pose_rad=self.robot.standing_pose_rad,
                 config=self.config, control_dt=self.robot.control_period_s,
                 normalization_scale=self.config.normalization_scale,
             )
@@ -446,6 +448,17 @@ class WR2WalkingEnv(PipelineEnv):
                 max_position_residual_m=zmp_config.max_position_residual_m,
                 max_orientation_residual_rad=(zmp_config.max_orientation_residual_rad),
             )
+
+        if not self._paper_recipe and self.robot.standing_pose_rad is not None:
+            standing = grounded_qpos(
+                mj_model,
+                key_id,
+                self.robot.actuator_names,
+                self.robot.standing_pose_rad,
+            )
+            self._default_qpos = jp.asarray(standing)
+            self._home_ctrl = self._default_qpos[self._joint_qpos_indices]
+            self._zmp_reference.set_standing_pose(standing, self._home_ctrl)
 
         self._action_center = self._home_ctrl
         if self.config.model_home_hip_pitch_action_center:
@@ -1703,6 +1716,15 @@ class WR2WalkingEnv(PipelineEnv):
         unwrapped_euler = state.info["last_euler"] + jp.mod(euler - state.info["last_euler"] + np.pi, _TWO_PI) - np.pi
         heading = state.info["reference_heading"] + command[2] * dt
         reference_quat = jp.asarray([jp.cos(heading / 2), 0.0, 0.0, jp.sin(heading / 2)])
+        if self.robot.standing_pose_rad is not None:
+            home = self._default_qpos[3:7]
+            delta = heading - torso_heading(home)
+            standing_quat = _quaternion_multiply(
+                jp.asarray([jp.cos(delta / 2), 0.0, 0.0, jp.sin(delta / 2)]), home
+            )
+            reference_quat = jp.where(
+                jp.linalg.norm(command) < 1e-6, standing_quat, reference_quat
+            )
         orientation_error = torso_orientation_error(quat, reference_quat)
         motor = pipeline.q[self._joint_qpos_indices]
         motor_velocity = pipeline.qd[self._joint_qvel_indices]

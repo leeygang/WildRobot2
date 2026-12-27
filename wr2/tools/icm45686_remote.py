@@ -26,6 +26,7 @@ SOURCES = (
     "wr2/tools/servo_setup.py",
     "wr2/tools/servo_zero.py",
     "wr2/sim/robot.py",
+    "wr2/sim/standing_pose.py",
     "wr2/actuation/htd45h.py",
     "wr2/actuation/servo_io.py",
     "wr2/descriptions/wr2/motors.yml.example",

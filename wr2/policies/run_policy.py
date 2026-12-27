@@ -188,6 +188,9 @@ def run_trial(
         backend.start()
         initial = backend.wait_ready()
         initial.validate(len(c.actuator_names))
+        pose = getattr(getattr(backend, "build", None), "standing_pose_rad", None)
+        if pose is not None:
+            policy.standing_target = pose
         start_position = initial.joint_position_rad.copy()
         if not read_only:
             start_position = startup_target(c, start_position)
@@ -229,7 +232,7 @@ def run_trial(
                         state = "stand"
                     fraction = min((index + 1) / max(move_steps, 1), 1.0)
                     target = start_position + fraction * (
-                        np.asarray(c.observation_home_rad) - start_position
+                        np.asarray(policy.standing_target) - start_position
                     )
                     target = previous_target + np.clip(
                         target - previous_target,
@@ -244,6 +247,7 @@ def run_trial(
                 else:
                     if state != "active":
                         policy.reset()
+                        policy.previous_target = previous_target.copy()
                         state = "active"
                         logger.emit({"event": "active", "time_s": start})
                     target, values = policy.step(observation, command_now)

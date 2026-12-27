@@ -20,6 +20,7 @@ from wr2.sensing.icm45686_imu import (
 from wr2.sensing.imu import hardware_imu_mount, quaternion_multiply_wxyz
 from wr2.sim.interface import RobotObservation, _vector
 from wr2.sim.robot import EXTERNAL_JOINTS
+from wr2.sim.standing_pose import load_pose
 
 
 def check_stand_bus(role, state, limit):
@@ -203,6 +204,7 @@ class HardwareBuild:
     config: dict
     boards: dict
     timing_qualified: bool
+    standing_pose_rad: tuple[float, ...] | None = None
 
     @classmethod
     def load(cls, path, contract):
@@ -327,7 +329,14 @@ class HardwareBuild:
             raise ValueError("Invalid command watchdog or tilt threshold")
         validate_imu_config(config)
         hardware_imu_mount(config, contract.sensor_to_torso_quat_wxyz)
-        return cls(config, mapped, timing.get("qualified") is True)
+        pose = load_pose(
+            Path(path).parent,
+            names,
+            contract.lower_rad,
+            contract.upper_rad,
+            contract.model_sha256,
+        )
+        return cls(config, mapped, timing.get("qualified") is True, pose)
 
 
 class RealWorld:

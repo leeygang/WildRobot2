@@ -1188,7 +1188,7 @@ def test_pi_saves_failed_servo_preflight_before_opening_workers(
 
     monkeypatch.setattr(qualify_delivery, "summarize", diagnostic)
     monkeypatch.setattr(
-        qualify_walk, "evidence", lambda *_: {"stand_sha256": "matching"}
+        qualify_walk, "evidence", lambda *a, **kw: {"stand_sha256": "matching"}
     )
     with (
         patch.object(
@@ -2076,6 +2076,8 @@ def test_stand_keeps_an_existing_gc_pause_on_error(monkeypatch):
         ("walk", True, True),
         ("measure_stand", False, False),
         ("measure_stand", True, True),
+        ("setup_stand", False, False),
+        ("setup_stand", True, True),
         ("review", False, False),
         ("review", True, True),
     ],
@@ -2086,7 +2088,9 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
     from wr2.tools import qualify_runtime as runtime
 
     calls = []
-    supported = request_motion in ("walk", "measure_stand")
+    supported = request_motion in ("walk", "measure_stand", "setup_stand")
+    if request_motion == "setup_stand":
+        (tmp_path / "wr2/descriptions/wr2").mkdir(parents=True)
     evidence = {"delivery_session": "prior", "delivery_review": {"session": "latest"}}
 
     class Pi:
@@ -2104,12 +2108,23 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
                 "stand.json",
                 "walk.json",
                 "standing_orientation.json",
+                "standing_setup.json",
             ):
                 local.write_text(
                     json.dumps(
                         dict(
                             passed=request_motion != "diagnostic",
                             completed=True,
+                            saved_pose=dict(
+                                version=1,
+                                model_sha256=contract.model_sha256,
+                                joint_rad=dict(
+                                    zip(
+                                        contract.actuator_names,
+                                        contract.observation_home_rad,
+                                    )
+                                ),
+                            ),
                             execution_passed=True,
                             stability={"passed": True},
                             pitch_in_range=True,
@@ -2168,9 +2183,11 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
         *args, stand=False, walk=False, walk_policy=None, diagnostic_only=False
     ):
         assert stand == (request_motion in ("stand", "review", "diagnostic"))
-        assert diagnostic_only == (stand or request_motion in (None, "measure_stand"))
+        assert diagnostic_only == (
+            stand or request_motion in (None, "measure_stand", "setup_stand")
+        )
         assert walk == supported
-        if request_motion == "measure_stand":
+        if request_motion in ("measure_stand", "setup_stand"):
             assert walk_policy is None
             return dict(
                 passed=passed,
@@ -2230,7 +2247,16 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
         assert ("[collect] DONE" in output) == launch
         assert ("[Mac replay] DONE" in output) == launch
     if launch:
-        assert "-t" in calls[1] and "wr2.tools.qualify_delivery" in calls[1][-1]
+        assert "-t" in calls[1]
+        if request_motion == "setup_stand":
+            assert (
+                "wr2.tools.setup_standing" in calls[1][-1]
+                and "--stand-sha256 matching" in calls[1][-1]
+            )
+            assert "--walk" not in calls[1][-1]
+            assert (tmp_path / "wr2/descriptions/wr2/standing_pose.json").exists()
+            return
+        assert "wr2.tools.qualify_delivery" in calls[1][-1]
         assert ("--elbows" in calls[1][-1]) == (request_motion == "elbows")
         assert ("--hold-42" in calls[1][-1]) == (request_motion == "hold_42")
         assert ("--stand" in calls[1][-1]) == mode.get("stand", False)
@@ -2361,7 +2387,10 @@ def test_level_input_is_nonblocking_and_requires_direction(monkeypatch):
         remote.write(b"8\n")
         assert parse_level(poll_level_input()) == -0.8
         remote.write(b"Q\n")
-        assert poll_level_input() == "q"
+        assert poll_level_input() == "Q"
+        for key in "fFbB":
+            remote.write((key + "\n").encode())
+            assert poll_level_input() == key
         remote.write(b"\x04")
         with pytest.raises(EOFError):
             poll_level_input()
@@ -2866,6 +2895,10 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "walk_imu_active",
         "walk_imu_handoff",
         "walk_measure",
+        "walk_measure_setup",
+        "walk_measure_setup_quit",
+        "walk_measure_setup_limit",
+        "walk_measure_setup_unsteady",
         "walk_measure_gc",
         "walk_measure_encoder_delay",
         "walk_measure_ramp_delay",
@@ -2911,6 +2944,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
 
     walk = bool(fault and fault.startswith("walk"))
     measure = walk and fault.startswith("walk_measure")
+    setup = measure and fault.startswith("walk_measure_setup")
 
     # The deployed bundle uses a deeper knee bend than the generic test model.
     home = list(contract.observation_home_rad)
@@ -3346,6 +3380,8 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 np.deg2rad([observed if tick >= active_start - 50 else 2.3, 1]) / 2
             )
             unsteady = fault == "walk_measure_unsteady" and tick >= active_start - 25
+            if fault == "walk_measure_setup_unsteady":
+                unsteady = tick >= active_start - 25
             quat = np.array(
                 [
                     np.cos(pitch) * np.cos(roll),
@@ -3375,10 +3411,15 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         limits["left_knee_pitch"] = (510, 800)
     if fault == "walk_measure_limit":
         limits["left_hip_pitch"] = (0, 619)
+    if fault == "walk_measure_setup_limit":
+        limits["right_hip_pitch"] = (396, 1000)
 
     def confirm(prompt):
         assert not any(w.arm_done.is_set() for w in workers.values())
         assert all(m.name in prompt for ms in build.boards.values() for m in ms)
+        if setup:
+            assert "Type SETUP" in prompt and "No steps" in prompt
+            return "SETUP"
         if measure:
             assert "Type MEASURE" in prompt and "Type WALK" not in prompt
             assert "policy home 598 → standing 620" in prompt
@@ -3420,6 +3461,24 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     def poll_level():
         assert measure and all(worker.armed for worker in workers.values())
         i = len(workers["left_leg"].delivery_trace) - active_start
+        if setup:
+            assert i < 240, "Setup failed to accept a stable save"
+            if fault == "walk_measure_setup_limit":
+                return {1: "F", 5: "s"}.get(i)
+            if fault == "walk_measure_setup_unsteady":
+                return {2: "f", 6: "s", 10: "q"}.get(i)
+            if fault == "walk_measure_setup_quit":
+                return {2: "F", 20: "q"}.get(i)
+            return {
+                -50: "F",
+                1: "f",
+                2: "s",
+                41: "F",
+                81: "b",
+                121: "B",
+                161: "f",
+                201: "s",
+            }.get(i)
         if i == 2:
             return "0.8"  # Missing sign. Must keep holding.
         # Outlast the previous 66.7 s level wait that tripped the command watchdog.
@@ -3447,6 +3506,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         stand=not walk,
         walk=walk and not measure,
         measure_stand=measure,
+        setup_stand=setup,
         poll_level=poll_level,
         diagnose_timing=walk,
         progress=progress.append,
@@ -3473,6 +3533,37 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         assert not progress and "stages" not in result
     if walk:
         assert "imu_timing_events" in result
+        if setup:
+            assert result["release_verified"], result["errors"]
+            tail = result["ticks"][active_start:]
+            assert all(t["phase"] == "stand" and "action" not in t for t in tail)
+            if fault in ("walk_measure_setup_quit", "walk_measure_setup_unsteady"):
+                assert not result["passed"] and "saved_pose" not in result
+                if fault == "walk_measure_setup_unsteady":
+                    assert not any("setup_key" in t for t in tail)
+                return
+            assert result["passed"], result["errors"]
+            if fault == "walk_measure_setup_limit":
+                assert all("setup_key" not in t for t in tail[:-1])
+                assert any("exceeds joint" in m for m in progress)
+                return
+            assert [t["setup_key"] for t in tail if "setup_key" in t] == list("fFbBfs")
+            for i, offset in [(40, 3), (80, 8), (120, 5), (160, 0), (200, 3)]:
+                assert tail[i]["target_units"]["left_leg"][0] == 620 + offset
+                assert tail[i]["target_units"]["right_leg"][0] == 399 - offset
+            assert result["saved_pose"]["joint_rad"]["left_hip_pitch"] == pytest.approx(
+                -95 * contract.command_resolution_rad
+            )
+            saved = json.loads(json.dumps(result, default=json_value, allow_nan=False))
+            qualify_stand.assess(
+                saved, build, contract, measure_stand=True, setup_stand=True
+            )
+            saved["ticks"][active_start + 1]["setup_key"] = "B"
+            with pytest.raises(RuntimeError, match="Unexpected standing target"):
+                qualify_stand.assess(
+                    saved, build, contract, measure_stand=True, setup_stand=True
+                )
+            return
         if measure:
             if fault == "walk_measure_limit":
                 assert not result["all_torque_enabled"] and not result["ticks"]

@@ -14,6 +14,7 @@ import numpy as np
 from scipy.linalg import expm, solve_continuous_are
 
 from wr2.reference.walk_zmp import WR2ZMPReference, _LEG_JOINT_SUFFIXES
+from wr2.sim.standing_pose import grounded_qpos
 
 
 @lru_cache(maxsize=32)
@@ -220,6 +221,7 @@ class PaperWalkReference:
         control_dt,
         normalization_scale,
         command_vectors=None,
+        standing_pose_rad=None,
     ):
         self._dt = control_dt
         self._cycle = config.gait_cycle_s
@@ -265,6 +267,7 @@ class PaperWalkReference:
         key = (
             signature,
             home.tobytes(),
+            tuple(standing_pose_rad) if standing_pose_rad is not None else None,
             tuple(actuator_names),
             commands.tobytes(),
             self._cycle,
@@ -290,6 +293,9 @@ class PaperWalkReference:
                 root_height,
                 config,
                 scale,
+                grounded_qpos(model, keyframe_id, actuator_names, standing_pose_rad)
+                if standing_pose_rad is not None
+                else None,
             )
         self._host = _TABLE_CACHE[key]
         self._commands = jp.asarray(commands, dtype=jp.float32)
@@ -317,7 +323,16 @@ class PaperWalkReference:
             )
 
     def _build(
-        self, model, home, joint_ids, names, commands, root_height, config, scale
+        self,
+        model,
+        home,
+        joint_ids,
+        names,
+        commands,
+        root_height,
+        config,
+        scale,
+        saved_standing=None,
     ):
         data = mujoco.MjData(model)
         data.qpos[:] = home
@@ -472,6 +487,17 @@ class PaperWalkReference:
             desired_cops.append(desired[indices])
             ik_errors.append(command_errors)
         motors = np.asarray(motors)
+        if saved_standing is not None:
+            # Keep the moving IK trajectories independent of the saved stance,
+            # but measure first-step displacement from the actual start.
+            standing = saved_standing
+            data.qpos[:] = standing
+            mujoco.mj_forward(model, data)
+            initial_com = data.subtree_com[torso_id].copy()
+            for i in np.flatnonzero(np.linalg.norm(commands, axis=1) < 1e-6):
+                poses[i][:] = standing
+                motors[i][:] = standing[self._joint_indices]
+                cops[i][:] = desired_cops[i][:] = initial_com[:2]
         active = np.concatenate(legs)
         offsets = np.abs(motors[..., active] - standing[self._joint_indices[active]])
         diagnostics = PaperReferenceDiagnostics(

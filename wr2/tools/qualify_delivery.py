@@ -540,6 +540,7 @@ def run_check(
     stand=False,
     walk=False,
     measure_stand=False,
+    setup_stand=False,
     diagnose_timing=False,
     progress=None,
     **kwargs,
@@ -558,6 +559,8 @@ def run_check(
     restore_gc = False
     try:
         try:
+            if setup_stand and not measure_stand:
+                raise ValueError("Standing setup requires the supported pose sequence")
             if sum((stand, elbows, hold_42, walk, measure_stand)) > 1:
                 raise ValueError("Choose one powered qualification mode")
             if supported and diagnose_timing:
@@ -599,6 +602,7 @@ def run_check(
                     report,
                     walk_policy=policy if walk else None,
                     measure_stand=measure_stand,
+                    setup_stand=setup_stand,
                     stages=stages,
                     **kwargs,
                 )
@@ -706,6 +710,7 @@ def run_check(
                 backend.contract,
                 walk_policy=policy if walk else None,
                 measure_stand=measure_stand,
+                setup_stand=setup_stand,
             )
         elif not elbows:
             assess(backend, report)
@@ -785,6 +790,7 @@ def run_check(
                 and report["stability"]["passed"]
                 and (
                     not measure_stand
+                    or setup_stand
                     or (
                         report["pitch_in_range"]
                         and report["level_comparison"]["within_tolerance"]
@@ -796,14 +802,18 @@ def run_check(
     return report
 
 
-def main():
+def main(*, setup_stand=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--session", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--elbows", action="store_true")
     mode.add_argument("--hold-42", action="store_true")
     mode.add_argument("--stand", action="store_true")
-    mode.add_argument("--measure-stand", metavar="STAND_SHA256")
+    mode.add_argument(
+        "--stand-sha256" if setup_stand else "--measure-stand",
+        dest="measure_stand",
+        metavar="STAND_SHA256",
+    )
     mode.add_argument(
         "--walk",
         metavar="STAND_SHA256",
@@ -814,6 +824,8 @@ def main():
     parser.add_argument("--tempo", choices=("half", "normal"))
     parser.add_argument("--diagnose-timing", action="store_true")
     args = parser.parse_args()
+    if setup_stand and not args.measure_stand:
+        parser.error("Standing setup requires the reviewed stand digest")
     if args.reviewed_delivery is not None and not args.stand:
         parser.error("--reviewed-delivery requires --stand")
     if args.walk is None and (args.speed is not None or args.tempo is not None):
@@ -860,7 +872,9 @@ def main():
             "[Pi] Checking standing evidence and servo limits, then verifying torque OFF.",
             flush=True,
         )
-        options = qualify_walk.evidence(session.parent, build, bundle)
+        options = qualify_walk.evidence(
+            session.parent, build, bundle, measure_stand=measure_stand
+        )
         if options["stand_sha256"] != (args.walk if walk else args.measure_stand):
             parser.error(
                 "Pi standing evidence differs from the Mac. No torque enabled."
@@ -884,7 +898,9 @@ def main():
         ) as exc:
             parser.error(f"Standing preflight failed. No torque enabled. {exc}")
     path = session / (
-        "standing_orientation.json"
+        "standing_setup.json"
+        if setup_stand
+        else "standing_orientation.json"
         if measure_stand
         else "walk.json"
         if walk
@@ -956,12 +972,15 @@ def main():
             stand=args.stand,
             walk=walk,
             measure_stand=measure_stand,
+            setup_stand=setup_stand,
             **options,
         )
         result["initial_torque_reset"] = initialization
         json.dump(result, stream, default=json_value, allow_nan=False)
     label = "Elbow comparison" if args.elbows else "Delivery test"
-    if measure_stand:
+    if setup_stand:
+        label = "Standing setup and release checks"
+    elif measure_stand:
         label = "Standing measurement and stability checks"
     elif walk:
         label = "Walking execution and final stance checks"

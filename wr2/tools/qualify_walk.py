@@ -1,5 +1,6 @@
 """One attended, harness-supported forward policy trial. No change to general arming."""
 
+from copy import deepcopy
 import json
 import math
 import time
@@ -11,7 +12,7 @@ from wr2.policies.bundle import OnnxPolicy, file_sha256
 from wr2.policies.walk import WalkPolicy, torso_euler
 from wr2.sensing.icm45686_imu import STILL_RATE_RAD_S
 from wr2.sim.interface import RobotObservation
-from wr2.sim.real_world import ServoVoltageError
+from wr2.sim.real_world import HardwareBuild, ServoVoltageError
 from wr2.tools.qualify_delivery import (
     RIGHT_ELBOW,
     TOLERANCE,
@@ -46,6 +47,7 @@ class WalkStages:
         "verify": "Verify standing targets",
         "stand": "Hold standing and measure torso pitch and roll",
         "level": "Holding the standing pose for your digital level reading",
+        "tune": "Standing setup, torque ON",
         "walk": "Walking policy controls the 12 leg joints",
         "return_stand": "Ease the leg targets back to standing",
         "hold_stand": "Hold standing and measure stability before release",
@@ -231,7 +233,7 @@ def trial_step(policy, obs, phase, index):
         return target, dict(command=cmd, **values)
     # Freeze the last emitted target and smoothly reduce its offset from home.
     # Do not keep stepping the actor with a zero velocity command.
-    home = np.asarray(policy.contract.observation_home_rad, dtype=np.float32)
+    home = np.asarray(policy.standing_target, dtype=np.float32)
     if phase == "return_stand":
         u = (index + 1) / RETURN_TICKS
         home = policy.previous_target + u * u * (3 - 2 * u) * (
@@ -247,6 +249,7 @@ def mock_preview(policy):
 
     c = policy.contract
     io = MockBackend(c)
+    io.position = np.asarray(policy.standing_target, dtype=np.float32)
     io.arm()
     policy.reset()
     steps = []
@@ -258,7 +261,7 @@ def mock_preview(policy):
             previous = target
             io.write_joint_targets(target)
         if max(steps) > policy.max_target_step_rad + 1e-7 or not np.array_equal(
-            previous, policy.quantize(c.observation_home_rad)
+            previous, policy.quantize(policy.standing_target)
         ):
             raise RuntimeError(
                 "Walking preview exceeded slew limits or missed standing home"
@@ -274,7 +277,40 @@ def mock_preview(policy):
     )
 
 
-def evidence(root, build, bundle, *, host=None):
+def _pitch_retest(root, host, old, current):
+    """Only a verified replacement of the forward level may reuse the mechanical trial."""
+    from wr2.tools.calibrate_icm45686 import latest_verifications
+    from wr2.tools.icm45686_fit import level_correction
+
+    expected = deepcopy(old)
+    imu = expected.get("imu", {})
+    refs = imu.get("level_references", {})
+    new = current.get("imu", {})
+    forward = new.get("level_references", {}).get("forward")
+    if not forward or "left-right" not in refs or forward == refs.get("forward"):
+        return None
+    refs["forward"] = forward
+    trim = level_correction(forward, refs["left-right"])
+    if np.shape(new.get("level_quat_wxyz")) != (4,) or not np.allclose(
+        new["level_quat_wxyz"], trim, atol=1e-6, rtol=0
+    ):
+        return None
+    imu["level_quat_wxyz"] = new["level_quat_wxyz"]
+    # The wizard discards old motion-check metadata when the level changes.
+    if "axis_map_measurements" not in new:
+        imu.pop("axis_map_measurements", None)
+    if expected != current:
+        return None
+    calibration = root.parent.parent / "imu" / "icm45686_calibration"
+    check = latest_verifications(current, calibration, host=host).get("forward")
+    if not check or check[1].get("passed") is not True:
+        raise ValueError(
+            "Verify the new front-to-back level using calibration menu 3 → 2"
+        )
+    return file_sha256(check[0])
+
+
+def evidence(root, build, bundle, *, host=None, measure_stand=False):
     """Replay the latest stand independently on each machine before offering motion."""
     from wr2.tools.qualify_stand import assess
 
@@ -287,9 +323,12 @@ def evidence(root, build, bundle, *, host=None):
             if manifest["host"] != host:
                 continue
             prior = manifest["bundle"]
-        if (
-            prior["sha256"] != bundle.manifest["sha256"]
-            or yaml.safe_load((session / "motors.yml").read_text()) != build.config
+        old = yaml.safe_load((session / "motors.yml").read_text())
+        verification = None
+        if measure_stand and old != build.config:
+            verification = _pitch_retest(root, host, old, build.config)
+        if prior["sha256"] != bundle.manifest["sha256"] or (
+            old != build.config and not verification
         ):
             raise ValueError(
                 "Latest standing test used a different bundle or hardware configuration"
@@ -310,7 +349,12 @@ def evidence(root, build, bundle, *, host=None):
             raise ValueError(
                 f"Standing session {session.name} did not pass with verified release"
             )
-        assess(stand, build, bundle.contract)
+        recorded = HardwareBuild.load(session / "motors.yml", bundle.contract)
+        if not measure_stand and recorded.standing_pose_rad != build.standing_pose_rad:
+            raise ValueError(
+                "Repeat suspended standing with the saved stance before walking"
+            )
+        assess(stand, recorded, bundle.contract)
         if not stand["pose_verified"] or not stand["command_trace_verified"]:
             raise ValueError("Standing trace did not verify")
         result = dict(
@@ -318,6 +362,8 @@ def evidence(root, build, bundle, *, host=None):
             stand_sha256=file_sha256(path),
             delivery_session=stand["delivery_session"],
         )
+        if verification:
+            result["forward_verification_sha256"] = verification
         if "delivery_review" in stand:
             result["delivery_review"] = stand["delivery_review"]
         return result
@@ -328,7 +374,14 @@ def evidence(root, build, bundle, *, host=None):
 
 def preview(c, policy, report, rows, zero_steps, steps):
     measuring = policy is None
-    title = "STANDING MEASUREMENT ONLY" if measuring else "SUPPORTED WALK"
+    setup = report.get("setup_stand", False)
+    title = (
+        "STANDING SETUP"
+        if setup
+        else "STANDING MEASUREMENT ONLY"
+        if measuring
+        else "SUPPORTED WALK"
+    )
     lines = [
         f"{title}. Use an overhead harness that can take the full weight at any moment.",
         "Support the torso upright over a level, nonslip surface. Allow full knee extension and forward travel.",
@@ -352,7 +405,17 @@ def preview(c, policy, report, rows, zero_steps, steps):
             f"After zero is verified, move to standing over {steps * c.control_period_s:.2f}s, verify for 1s and hold for 5s.",
         ]
     )
-    if measuring:
+    if setup:
+        from wr2.tools.qualify_stand import TUNE_PROMPT
+
+        lines.extend(
+            [
+                "No steps. After 5 s, wait for READY.",
+                TUNE_PROMPT,
+                "Saving releases torque. The stable pose will be used for runtime and future training.",
+            ]
+        )
+    elif measuring:
         pose = report["forward_pose"]
         low, high = pose["pitch_range_deg"]
         lines.append(
@@ -386,7 +449,7 @@ def preview(c, policy, report, rows, zero_steps, steps):
             "After verified release on these faults, IMU recording continues for one second.",
             "A fault releases torque immediately. Keep the harness in place through release.",
             "Confirm the harness can catch WR2. Ctrl-C requests shutdown. Use the physical cutoff for an emergency.",
-            f"Type {'MEASURE' if measuring else 'WALK'} to authorize this one trial, or press Enter to cancel: ",
+            f"Type {'SETUP' if setup else 'MEASURE' if measuring else 'WALK'} to authorize this one trial, or press Enter to cancel: ",
         ]
     )
     return "\n".join(lines)
@@ -443,6 +506,7 @@ def active(
     report["action_delay_steps"] = policy.action_delay_steps
     period = c.control_period_s
     deadline = period + backend.build.config["timing"]["max_cycle_overrun_s"]
+    policy.standing_target = backend.build.standing_pose_rad or c.observation_home_rad
     policy.reset()
     ticks = report["ticks"]
     for phase, index in schedule():
@@ -586,6 +650,7 @@ def verify(report, build, policy):
         or report.get("tempo", DEFAULT_TEMPO) != policy.tempo
     ):
         raise RuntimeError("Incorrect walking profile")
+    policy.standing_target = build.standing_pose_rad or c.observation_home_rad
     policy.reset()
     for (phase, index), t in zip(schedule(), ticks, strict=True):
         if t["phase"] != phase or (

@@ -15,6 +15,7 @@ import yaml
 
 from wr2.actuation.servo_worker import DeliveryProgress
 from wr2.policies.walk import torso_euler
+from wr2.sim.standing_pose import pose_from_targets
 from wr2.sensing.icm45686_imu import (
     Icm45686Worker,
     MAX_HOLD_GAP_S,
@@ -49,6 +50,8 @@ STAND_SECONDS = 5.0
 # 22-count hip change adds 5.55° of loaded torso pitch. Verify on the IMU.
 FORWARD_HIP_COUNTS = 22
 FORWARD_PITCH_DEG = (2.0, 3.0)
+TUNE_STEPS = {"f": 3, "F": 5, "b": -3, "B": -5}
+TUNE_PROMPT = "Torque ON. f/F forward 3/5 units | b/B backward 3/5 | s save and release | q release without saving. Press Enter."
 LEVEL_PROMPT = (
     "Torque ON. Enter signed pitch in degrees, then press Enter.\n"
     "+0.8 forward (front lower) | -0.8 backward (front higher) | 0 level | q quit\n"
@@ -211,6 +214,8 @@ def review_return(delivery, build, c):
 
 def delivery_evidence(root, build, bundle, *, host=None, reviewed_delivery=None):
     """Default to a strict latest pass. A named review also requires the preceding pass."""
+    from wr2.tools.qualify_walk import _pitch_retest
+
     evidence = {}
     for path in sorted(root.glob("*/delivery.json"), reverse=True):
         previous = path.parent
@@ -241,8 +246,9 @@ def delivery_evidence(root, build, bundle, *, host=None, reviewed_delivery=None)
             raise ValueError(
                 f"Delivery {previous.name} did not pass with verified release"
             )
+        old = yaml.safe_load((previous / "motors.yml").read_text())
         if prior["sha256"] != bundle.manifest["sha256"] or (
-            yaml.safe_load((previous / "motors.yml").read_text()) != build.config
+            old != build.config and not _pitch_retest(root, host, old, build.config)
         ):
             raise ValueError(
                 "Policy or hardware configuration changed. Repeat supported delivery"
@@ -266,7 +272,11 @@ def forward_stance(build, c):
         resolution = c.command_resolution_rad
         low, high = motor.unit_limits(resolution, c.lower_rad[j], c.upper_rad[j])
         nominal = motor.units(c.observation_home_rad[j], resolution)
-        target = nominal + sign * motor.direction * FORWARD_HIP_COUNTS
+        target = (
+            motor.units(build.standing_pose_rad[j], resolution)
+            if build.standing_pose_rad is not None
+            else nominal + sign * motor.direction * FORWARD_HIP_COUNTS
+        )
         if not low <= target <= high:
             raise ValueError(f"Forward standing target outside model limits for {name}")
         hips[name] = dict(id=motor.servo_id, nominal_units=nominal, target_units=target)
@@ -279,7 +289,9 @@ def plan(
     """Check both endpoints of every ramp against installed electrical stops."""
     c = backend.contract
     initial, start_units = backend._start_pose(obs, zero_first=zero_first)
-    home = np.array(c.observation_home_rad, dtype=float)
+    home = np.array(
+        backend.build.standing_pose_rad or c.observation_home_rad, dtype=float
+    )
     home_units = backend._target_units(home)
     # Match servo_setup and IMU zeroing: zero_unit is the measured encoder
     # position for zero joint angle. It differs from the bent-knee policy home.
@@ -372,7 +384,8 @@ class StandSequence:
 
     def __init__(self, build, c, report, warn=None, *, prepare_only=False):
         self.build = build
-        self.rows = report["joints"]
+        # Keep the original preparation plan intact for replay.
+        self.rows = {key: row.copy() for key, row in report["joints"].items()}
         self.limits = report["limits"]
         self.timing = build.config["timing"]
         self.reviewed = report.get("delivery_review", {}).get("joint")
@@ -390,6 +403,13 @@ class StandSequence:
         self.settled = {}
         self.outliers = {}
         self.prepare_only = prepare_only
+        self.hip_signs = {
+            m.name: m.direction * (-1 if m.name == "left_hip_pitch" else 1)
+            for group in build.boards.values()
+            for m in group
+            if m.name in ("left_hip_pitch", "right_hip_pitch")
+        }
+        self.last_adjustment = None
         # "back" is the recorded calibrated zero for both walking and standing.
         self.phases = {}
         if prepare_only:
@@ -408,7 +428,7 @@ class StandSequence:
         for phase in self.phases:
             if phase in ("verify_zero", "verify", "settle"):
                 self.windows.clear()
-            # Only --measure-stand extends the final hold while awaiting input.
+            # The measurement and tuning commands extend the hold until input.
             index = 1
             while index <= self.phases[phase]:
                 yield phase, index
@@ -420,6 +440,50 @@ class StandSequence:
         if self.warn:
             self.warn(message)
         return event
+
+    def setup_ready(self, report, tick):
+        from wr2.tools.qualify_walk import assess_stability, HOLD_TICKS
+
+        if self.unverified or self.issues or self.adjusting():
+            return False
+        if (
+            self.last_adjustment is not None
+            and tick - self.last_adjustment <= HOLD_TICKS // 2
+        ):
+            return False
+        recent = report["ticks"][tick - HOLD_TICKS // 2 : tick]
+        return assess_stability(
+            dict(report, ticks=recent, joints=self.rows), self.build
+        )["passed"]
+
+    def adjusting(self):
+        return any(self.targets[n] != self.rows[n]["home"] for n in self.hip_signs)
+
+    def adjust(self, key, tick, c):
+        """Validate both destinations before changing either side."""
+        goals = {}
+        for name, sign in self.hip_signs.items():
+            motor = next(
+                m
+                for group in self.build.boards.values()
+                for m in group
+                if m.name == name
+            )
+            i = c.actuator_names.index(name)
+            low, high = motor.unit_limits(
+                c.command_resolution_rad, c.lower_rad[i], c.upper_rad[i]
+            )
+            lo, hi = self.limits[name]
+            goal = self.targets[name] + sign * TUNE_STEPS[key]
+            if not max(lo, low) <= goal <= min(hi, high):
+                raise ValueError(
+                    f"{name} target {goal} exceeds joint or installed travel"
+                )
+            goals[name] = goal
+        for name, goal in goals.items():
+            self.rows[name]["home"] = goal
+            self.windows[name].clear()
+        self.last_adjustment = tick
 
     def _hold_joint(self, motor, state, j, raw, pending, limit, phase, tick):
         """Log each issue once while keeping its peak age and recovery tick."""
@@ -609,6 +673,19 @@ class StandSequence:
                         resend.append(name)
                 if index == count and not moving:
                     self._endpoint(name, goal, phase, tick)
+        if (
+            phase == "stand"
+            and self.last_adjustment is not None
+            and self.adjusting()
+            and not self.issues
+            and not resend
+            and tick - self.last_adjustment >= TICKS_PER_STEP
+        ):
+            for name in self.hip_signs:
+                self.targets[name] += (
+                    1 if self.targets[name] < self.rows[name]["home"] else -1
+                )
+            self.last_adjustment = tick
         return resend
 
 
@@ -792,7 +869,7 @@ def poll_level_input():
     line = os.read(fd, 4096)
     if not line or not line.endswith(b"\n"):
         raise EOFError("Level terminal closed. Releasing torque.")
-    return line.decode(errors="replace").strip().lower()
+    return line.decode(errors="replace").strip()
 
 
 def parse_level(text):
@@ -916,9 +993,11 @@ def exercise(
     delivery_review=None,
     walk_policy=None,
     measure_stand=False,
+    setup_stand=False,
     voltage_limits=None,
     stand_session=None,
     stand_sha256=None,
+    forward_verification_sha256=None,
     stages=None,
     confirm=input,
     poll_level=poll_level_input,
@@ -968,6 +1047,13 @@ def exercise(
         )
         if measure_stand:
             report["measure_stand"] = True
+            if setup_stand:
+                report["setup_stand"] = True
+                report["scope"] = (
+                    "Harnessed standing setup. Hip pitch adjustment only, no steps."
+                )
+            if forward_verification_sha256:
+                report["forward_verification_sha256"] = forward_verification_sha256
             report["forward_pose"] = forward_stance(backend.build, c)
         else:
             report.update(
@@ -1005,7 +1091,15 @@ def exercise(
             hold,
             zero_home_steps,
         )
-    confirmation = "MEASURE" if measure_stand else "WALK" if walking else "ARM"
+    confirmation = (
+        "SETUP"
+        if setup_stand
+        else "MEASURE"
+        if measure_stand
+        else "WALK"
+        if walking
+        else "ARM"
+    )
     if confirm(prompt).strip() != confirmation:
         if walking:
             stages.finish("cancelled", "No torque enabled.")
@@ -1066,6 +1160,7 @@ def exercise(
     last_sample = None
     can_wait = False
     level_entry = None
+    setup_ready = False
     target = start.copy()
     joints = [
         (motor, c.actuator_names.index(motor.name))
@@ -1077,7 +1172,54 @@ def exercise(
         attempt = begin
         if walking and index == 1:
             stages.begin(phase, sequence.phases[phase])
-        if measure_stand:
+        key = None
+        if setup_stand:
+            if phase == "stand" and index == hold + 1:
+                stages.begin("tune", detail="Keep supporting WR2. Wait for READY.")
+                if sequence.unverified:
+                    raise RuntimeError(
+                        f"Standing targets did not verify: {sequence.unverified}"
+                    )
+            line = poll_level()
+            if line in ("q", "Q"):
+                stages.finish("cancelled", "Release without saving.")
+                raise RuntimeError("Standing setup cancelled. Releasing torque.")
+            if phase == "stand" and index > hold:
+                ready = sequence.setup_ready(report, len(ticks))
+                if ready and not setup_ready and stages.send:
+                    last = ticks[-1]
+                    stages.send(
+                        f"READY  pitch {last['pitch_deg']:+.2f}°, roll {last['roll_deg']:+.2f}°, "
+                        f"hips L/R {sequence.targets['left_hip_pitch']}/{sequence.targets['right_hip_pitch']}. "
+                        + TUNE_PROMPT
+                    )
+                setup_ready = ready
+                if line is not None and ready:
+                    if line == "s":
+                        key = line
+                    elif line in TUNE_STEPS:
+                        try:
+                            sequence.adjust(line, len(ticks), c)
+                        except ValueError as exc:
+                            if stages.send:
+                                stages.send(
+                                    f"WARNING {exc}. No movement. " + TUNE_PROMPT
+                                )
+                        else:
+                            key, setup_ready, can_wait = line, False, False
+                            if isinstance(backend.imu, Icm45686Worker):
+                                backend.imu.stationary_hold = False
+                    elif stages.send:
+                        stages.send(TUNE_PROMPT)
+                elif (
+                    not ready
+                    and stages.send
+                    and (line is not None or index % HOLD == 0)
+                ):
+                    stages.send(
+                        "Waiting for stable feedback. Input ignored until READY. q releases torque."
+                    )
+        elif measure_stand:
             if phase == "stand" and index == hold + 1:
                 stages.begin("level", detail=LEVEL_PROMPT)
             level_entry = _level_input(
@@ -1132,10 +1274,13 @@ def exercise(
             and phase == "stand"
             and index == sequence.phases[phase]
             and level_entry is None
+            and key != "s"
         ):
             sequence.phases[phase] += 1
             report["hold_ticks"] = sequence.phases[phase]
         diag = backend.last_diagnostics
+        if key is not None:
+            diag["setup_key"] = key
         if (
             walking
             and diag["imu"].get("hold_gap")
@@ -1170,6 +1315,7 @@ def exercise(
                 and not sequence.unverified
                 and not sequence.issues
                 and not resend
+                and (not setup_stand or index <= hold or setup_ready)
                 and "imu_hold_recovery" not in report
                 and np.linalg.norm(obs.angular_velocity_torso_rad_s) <= STILL_RATE_RAD_S
             )
@@ -1223,17 +1369,23 @@ def exercise(
         )
 
 
-def assess(report, build, c, *, walk_policy=None, measure_stand=False):
+def assess(
+    report, build, c, *, walk_policy=None, measure_stand=False, setup_stand=False
+):
     """Replay the fixed, bounded schedule. Completion and verification are distinct."""
     ticks = report["ticks"]
     timing = build.config["timing"]
-    if report.get("measure_stand", False) != measure_stand:
+    if (
+        report.get("measure_stand", False) != measure_stand
+        or report.get("setup_stand", False) != setup_stand
+    ):
         raise RuntimeError("Standing measurement mode mismatch")
     pose = forward_stance(build, c) if measure_stand else None
     if report.get("forward_pose") != pose:
         raise RuntimeError("Forward standing targets differ from the configured pose")
     walking = walk_policy is not None or measure_stand
     sequence = StandSequence(build, c, report, prepare_only=walking)
+    initial_hold = sequence.phases["stand"]
     if measure_stand:
         count = report["hold_ticks"]
         if type(count) is not int or count <= sequence.phases["stand"]:
@@ -1247,6 +1399,8 @@ def assess(report, build, c, *, walk_policy=None, measure_stand=False):
         sum(qualify_walk.PHASE_TICKS.values()) if walk_policy is not None else 0
     ):
         raise RuntimeError("Incomplete motion sequence")
+    if setup_stand and ticks[-1].get("setup_key") != "s":
+        raise RuntimeError("No stable standing save request")
     for event in report["encoder_events"]:
         if event["decision"] == "hold_joint":
             continue
@@ -1260,7 +1414,7 @@ def assess(report, build, c, *, walk_policy=None, measure_stand=False):
             row = report["joints"][name]
             j = c.actuator_names.index(name)
             home = motor.safe_units(
-                c.observation_home_rad[j],
+                (build.standing_pose_rad or c.observation_home_rad)[j],
                 c.command_resolution_rad,
                 c.lower_rad[j],
                 c.upper_rad[j],
@@ -1286,6 +1440,18 @@ def assess(report, build, c, *, walk_policy=None, measure_stand=False):
             and any(key in t for key in ("action", "actor_input", "command"))
         ):
             raise RuntimeError("Incorrect suspended standing sequence")
+        if "setup_key" in t:
+            key = t["setup_key"]
+            if (
+                not setup_stand
+                or phase != "stand"
+                or index <= initial_hold
+                or not sequence.setup_ready(report, i)
+                or (key not in TUNE_STEPS and not (key == "s" and i == len(ticks) - 1))
+            ):
+                raise RuntimeError("Unexpected or unstable standing adjustment")
+            if key != "s":
+                sequence.adjust(key, i, c)
         resend = sequence.step(phase, index, i, t["buses"])
         for role, motors in build.boards.items():
             if list(t["target_units"][role]) != [
@@ -1341,7 +1507,16 @@ def assess(report, build, c, *, walk_policy=None, measure_stand=False):
             )
         elif "imu_hold_wait" in report or ticks[prep_ticks - 1]["imu"].get("hold_gap"):
             raise RuntimeError("Missing IMU recovery in standing trace")
-        if measure_stand:
+        if setup_stand:
+            report["standing_orientation"] = standing_orientation(ticks)
+            report["stability"] = qualify_walk.assess_stability(
+                dict(report, joints=sequence.rows), build
+            )
+            saved = pose_from_targets(build, c, ticks[-1]["target_units"])
+            if report.get("saved_pose", saved) != saved:
+                raise RuntimeError("Saved pose differs from the final standing targets")
+            report["saved_pose"] = saved
+        elif measure_stand:
             comparison = level_comparison(
                 report["level_input"], ticks[-1], c.control_period_s
             )

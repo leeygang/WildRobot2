@@ -72,6 +72,7 @@ def load_wr2_reference(config_path: Path, command_tb: np.ndarray) -> ReferenceRe
     print("Generating WR2's selected training lookup...", flush=True)
     reference = PaperWalkReference(
         model,
+        standing_pose_rad=robot.standing_pose_rad,
         keyframe_id=model.key("walk_home").id,
         actuator_names=robot.actuator_names,
         config=config,

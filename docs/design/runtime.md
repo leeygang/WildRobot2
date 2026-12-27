@@ -672,10 +672,64 @@ The test records both sessions in `stand.json` under `delivery_session`
 and `delivery_review`. It never repeats the powered delivery stroke or
 changes authorization for walking.
 
+### Tune and save the standing pose
+
+From the Mac repository root, use the standalone command
+
+```bash
+uv run --extra dev --extra runtime python -m wr2.tools.setup_standing \
+  --host wrdev.local --diagnose-timing
+```
+
+Add `--dry-run` to preview the initial hip targets without SSH.
+**Fit a full-weight overhead harness before starting.** Put both feet
+flat on a level, nonslip floor. Leave room for full knee extension and
+keep the power cutoff within reach. Initialization can release residual
+torque before the motion prompt. Keep hands clear throughout.
+
+1. After read-only diagnostics and torque-off initialization, inspect the
+   starting pose and type **SETUP**. WR2 moves to each servo's calibrated
+   zero, verifies it, then moves to the saved standing pose. On first use
+   it starts from the same hip targets as `--measure-stand`.
+2. Let WR2 settle for five seconds. At **READY**, read the IMU pitch, roll
+   and left/right hip targets. Positive pitch means forward. Type one key
+   and press **Enter**. Wait for the next **READY** before another change.
+
+   | Key | Action |
+   |---|---|
+   | `f` or `F` | Lean forward by adjusting each hip 3 or 5 encoder units |
+   | `b` or `B` | Lean backward by adjusting each hip 3 or 5 encoder units |
+   | `s` | Accept the stable targets, release torque, verify and save |
+   | `q` | Release torque without changing the saved pose |
+
+   The joints are mirrored. For the current wiring `f` adds 3 units to
+   ID 10 and subtracts 3 from ID 20. Each change ramps at one count per
+   40 ms. Both limits are checked before either hip moves. The increments
+   correspond to 0.72° or 1.20° of **joint travel**. Read the resulting
+   torso angle from the IMU. No walking policy runs during motion.
+3. The stability check uses the last half-second of feedback, including
+   tilt at most 5°, gyro RMS at most 0.05 rad/s and verified joint targets.
+   The setup lets you choose a stable pitch. Use `--measure-stand` separately
+   for a digital-level comparison and the +2° to +3° goal.
+
+The Mac replays the Pi's `standing_setup.json` before installing a saved
+pose. Both machines store `wr2/descriptions/wr2/standing_pose.json` with
+the model fingerprint and absolute joint targets in radians. Servo zeros,
+IMU calibration and existing policy artifacts are unchanged. Each trial
+keeps a snapshot of its starting pose. After saving, include the new JSON
+file in the checkout used for Linux training.
+
+New training runs use the saved stance for the grounded reset, standing
+reference, observation home and action center. Existing actors keep the
+input normalization and action center recorded in their bundles. Runtime
+starts and returns at the saved targets and limits the first policy step
+from that pose. Repeat suspended standing with the saved pose before
+supported walking. Saving alone does not qualify a walking trial.
+
 ### Measure the standing pose before taking a step
 
-`--measure-stand` tests a forward stance with a **+2° to +3° torso pitch**
-goal. It changes only the two hip pitch targets during the ramp from
+`--measure-stand` tests the saved stance with a **+2° to +3° torso pitch**
+goal. With no saved stance it changes only the two hip pitch targets during the ramp from
 calibrated zero to standing. The pose remains fixed during the hold.
 Check the targets on the Pi confirmation screen before enabling torque.
 
@@ -684,7 +738,14 @@ Check the targets on the Pi confirmation screen before enabling torque.
 | Left hip pitch, ID 10 | 598 | 620 | 528 |
 | Right hip pitch, ID 20 | 421 | 399 | 491 |
 
-The script computes targets from the bundle and installed servo mapping.
+The initial targets come from the bundle and installed servo mapping.
+The saved pose replaces these targets without applying another offset.
+After a front-to-back recalibration, setup and measurement can reuse the
+previous mechanical standing check if the latest matching forward check
+passed. Both machines still verify the original trace and torque release.
+The model, motor mapping, lateral reference, sensor axes, sensor calibration
+and timing settings must match. The walking trial requires a matching
+standing test with the current configuration.
 The mirrored axes follow the joint signs used for hip pitch in
 [ToddlerBot's balance controller](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/policies/balance_pd.py).
 WR2 uses a fixed offset so we can measure the response without chasing

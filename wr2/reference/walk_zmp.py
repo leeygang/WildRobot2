@@ -577,6 +577,10 @@ class WR2ZMPReference:
         )
         return command_grid, lookup, diagnostics
 
+    def set_standing_pose(self, qpos, motors):
+        self._home_joint_position = motors
+        self._home_root_height_m = float(qpos[2])
+
     def sample(
         self, gait_phase: float, command_forward_m_s: float,
         command_lateral_m_s: float = 0.0,

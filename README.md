@@ -18,6 +18,8 @@ After a read-only pass, use the [operator-attended command delivery test](docs/d
 with WR2 secured on a fixture. Use the [dedicated elbow comparison](docs/design/runtime.md#dedicated-elbow-comparison)
 to compare the response of servos 32 and 42 under matched loading.
 After a verified [standing test](docs/design/runtime.md#4-suspended-standing-from-the-mac-stage-a),
+you can [tune and save the standing pose](docs/design/runtime.md#tune-and-save-the-standing-pose)
+with `python -m wr2.tools.setup_standing` or
 preview the [supported walking and stopping test](docs/design/runtime.md#5-supported-walking-policy-test-from-the-mac)
 from the Mac. Use a full-weight safety harness for the powered trial.
 Use [servo setup](docs/hardware/servo_setup.md) to discover a USB board, program

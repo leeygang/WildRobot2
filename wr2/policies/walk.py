@@ -27,6 +27,9 @@ class WalkPolicy:
         self.contract, self.actor = contract, actor
         self.action_delay_steps = action_delay_steps
         self.tempo_divisor = tempo_divisor
+        # A saved physical start pose must not change a trained actor's input
+        # normalization or residual action center.
+        self.standing_target = contract.observation_home_rad
         self.gait_cycle_s = contract.gait_cycle_s * tempo_divisor
         self.history_length = 1 + (contract.history_frames - 1) * tempo_divisor
         self.max_target_step_rad = contract.max_target_step_rad
@@ -50,7 +53,7 @@ class WalkPolicy:
             for _ in range(c.training_action_delay_steps + 2)
         ]
         self.pending_action = np.zeros(len(c.active_indices), dtype=np.float32)
-        self.previous_target = self.quantize(c.observation_home_rad)
+        self.previous_target = self.quantize(self.standing_target)
 
     def quantize(self, target):
         c = self.contract
