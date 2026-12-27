@@ -693,7 +693,7 @@ torque before the motion prompt. Keep hands clear throughout.
    it starts from the same hip targets as `--measure-stand`.
 2. Let WR2 settle for five seconds. At **READY**, read the IMU pitch, roll
    and left/right hip targets. Positive pitch means forward. Type one key
-   and press **Enter**. Wait for the next **READY** or **CORRECT** before another change.
+   and press **Enter**. Wait for the next **READY** before another change.
 
    | Key | Action |
    |---|---|
@@ -707,17 +707,14 @@ torque before the motion prompt. Keep hands clear throughout.
    40 ms. Both limits are checked before either hip moves. The increments
    correspond to 0.72° or 1.20° of **joint travel**. Read the resulting
    torso angle from the IMU. No walking policy runs during motion.
-3. **CORRECT** means WR2 is still, but the combined tilt from pitch and
-   roll exceeded 5° during the past half-second. Torque stays on. For
-   excessive forward lean use `b` or `B`. For excessive backward lean use
-   `f` or `F`. Only the displayed steps toward upright are accepted.
-   Press Enter after each key. Saving is blocked until **READY** returns.
-   If no corrective step is available, use `q` to release without saving.
-   Rejected commands are discarded. They never run later.
-4. The stability check uses the last half-second of feedback, including
-   tilt at most 5°, gyro RMS at most 0.05 rad/s and verified joint targets.
-   The setup lets you choose a stable pitch. Use `--measure-stand` separately
-   for a digital-level comparison and the +2° to +3° goal.
+3. Setup uses the last half-second of feedback to check for verified joint
+   targets and gyro RMS at most 0.05 rad/s. Pitch, roll and combined tilt
+   are diagnostic. A steady lean above 5° allows both adjustment directions
+   and saving. Inputs during movement or settling are discarded. Press
+   `q` and Enter at any time to release without saving.
+   Servo travel limits and the independent fall cutoff (`timing.max_tilt_rad`)
+   still apply. The 5° qualification check remains in `--measure-stand` and
+   the walking trial's final hold.
 
 The Mac replays the Pi's `standing_setup.json` before installing a saved
 pose. Both machines store `wr2/descriptions/wr2/standing_pose.json` with

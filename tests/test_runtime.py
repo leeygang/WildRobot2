@@ -3400,8 +3400,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             if fault == "walk_measure_setup_unsteady":
                 unsteady = tick >= active_start - 25
             if tilt_setup:
-                # The 20261227_201029_808118 run tipped beyond the 5° save
-                # limit on a small, otherwise stable adjustment.
+                # 20261227_201029_808118 held a steady 5.59° pitch after a nudge.
                 over = (
                     tick > active_start
                     and workers["left_leg"].delivery_trace[-1]["units"][0] != 620
@@ -3497,7 +3496,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                     if fault == "walk_measure_setup_forward_tilt"
                     else ("B", "F")
                 )
-                return {1: outward, 45: outward, 50: "s", 78: back, 130: "s"}.get(i)
+                return {1: outward, 70: outward, 75: "s", 115: back, 170: "s"}.get(i)
             if fault == "walk_measure_setup_limit":
                 return {1: "F", 5: "s"}.get(i)
             if fault == "walk_measure_setup_unsteady":
@@ -3590,24 +3589,29 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 ]
                 assert accepted == [
                     (1, "f" if forward else "B"),
-                    (78, "b" if forward else "F"),
-                    (130, "s"),
+                    (70, "f" if forward else "B"),
+                    (115, "b" if forward else "F"),
+                    (170, "s"),
                 ]
-                assert tail[-1]["target_units"] == tail[0]["target_units"]
-                assert any(
-                    "5°" in msg and ("b/B" if forward else "f/F") in msg
-                    for msg in progress
-                )
+                assert tail[-1]["target_units"] == tail[59]["target_units"]
+                assert result["stability"]["max_tilt_deg"] > 5
+                assert result["stability"]["tilt_limit_deg"] is None
+                assert result["stability"]["passed"]
+                assert not qualify_walk.assess_stability(result, build)["passed"]
                 assert any("Not saved" in msg for msg in progress)
-                assert sum(msg.startswith("CORRECT") for msg in progress) == 1
+                assert any(
+                    msg.startswith("READY") and "5.59°" in msg for msg in progress
+                )
                 saved = json.loads(
                     json.dumps(result, default=json_value, allow_nan=False)
                 )
                 qualify_stand.assess(
                     saved, build, contract, measure_stand=True, setup_stand=True
                 )
-                saved["ticks"][active_start + 78]["setup_key"] = "f" if forward else "b"
-                with pytest.raises(RuntimeError, match="Unexpected or unstable"):
+                saved["ticks"][active_start + 115]["setup_key"] = (
+                    "f" if forward else "b"
+                )
+                with pytest.raises(RuntimeError, match="Unexpected standing target"):
                     qualify_stand.assess(
                         saved, build, contract, measure_stand=True, setup_stand=True
                     )

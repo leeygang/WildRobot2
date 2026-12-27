@@ -410,7 +410,6 @@ class StandSequence:
             if m.name in ("left_hip_pitch", "right_hip_pitch")
         }
         self.last_adjustment = None
-        self.unit_deg = math.degrees(c.command_resolution_rad)
         # "back" is the recorded calibrated zero for both walking and standing.
         self.phases = {}
         if prepare_only:
@@ -459,7 +458,9 @@ class StandSequence:
             return (), "Settling for 0.5 s"
         recent = report["ticks"][tick - HOLD_TICKS // 2 : tick]
         stability = assess_stability(
-            dict(report, ticks=recent, joints=self.rows), self.build
+            dict(report, ticks=recent, joints=self.rows),
+            self.build,
+            tilt_limit_deg=None,
         )
         if stability["passed"]:
             return (*TUNE_STEPS, "s"), ""
@@ -467,22 +468,7 @@ class StandSequence:
             return (), "Waiting for joint targets on " + ", ".join(
                 stability["unverified_joints"]
             )
-        if not stability["gyro_rms_rad_s"] <= stability["gyro_limit_rad_s"]:
-            return (), "Torso moving. Let WR2 settle"
-        # Tilt alone can prevent saving even while perfectly still. Permit
-        # only a correction toward zero that cannot nominally cross upright.
-        pitches = [t["pitch_deg"] for t in recent]
-        low, high = min(pitches), max(pitches)
-        allowed = tuple(
-            key
-            for key, units in TUNE_STEPS.items()
-            if (units < 0 and low + units * self.unit_deg >= 0)
-            or (units > 0 and high + units * self.unit_deg <= 0)
-        )
-        return (
-            allowed,
-            f"Combined tilt exceeded the {stability['tilt_limit_deg']:g}° save limit in the last 0.5 s",
-        )
+        return (), "Torso moving. Let WR2 settle"
 
     def adjusting(self):
         return any(self.targets[n] != self.rows[n]["home"] for n in self.hip_signs)
@@ -1205,7 +1191,7 @@ def exercise(
             if phase == "stand" and index == hold + 1:
                 stages.begin(
                     "tune",
-                    detail="Keep supporting WR2. Aim for +2° to +3° pitch. Wait for READY or CORRECT.",
+                    detail="Keep supporting WR2. Wait for READY before adjusting or saving.",
                 )
                 if sequence.unverified:
                     raise RuntimeError(
@@ -1226,13 +1212,8 @@ def exercise(
                         f"tilt {math.degrees(last['tilt_rad']):.2f}°, hips L/R "
                         f"{sequence.targets['left_hip_pitch']}/{sequence.targets['right_hip_pitch']}."
                     )
-                    if "s" in allowed:
+                    if allowed:
                         message = f"READY  {pose} {TUNE_PROMPT}"
-                    elif allowed:
-                        message = (
-                            f"CORRECT  {pose} {reason}. Torque ON. Type {'/'.join(allowed)} "
-                            "toward upright or q to release. Press Enter."
-                        )
                     else:
                         message = (
                             f"{reason}. {pose} Torque ON. q releases without saving."
@@ -1549,7 +1530,7 @@ def assess(
         if setup_stand:
             report["standing_orientation"] = standing_orientation(ticks)
             report["stability"] = qualify_walk.assess_stability(
-                dict(report, joints=sequence.rows), build
+                dict(report, joints=sequence.rows), build, tilt_limit_deg=None
             )
             saved = pose_from_targets(build, c, ticks[-1]["target_units"])
             if report.get("saved_pose", saved) != saved:

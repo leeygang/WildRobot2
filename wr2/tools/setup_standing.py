@@ -18,7 +18,7 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog="Support WR2 before starting. Type SETUP. At READY use f/F or b/B "
-        "for 3/5 units, or s to save. At CORRECT use the displayed keys to reduce tilt. "
+        "for 3/5 units, or s to save once the pose is steady. "
         "Use q to cancel. Press Enter after each key.",
     )
     parser.add_argument("--host", default="wrdev.local")

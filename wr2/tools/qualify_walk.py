@@ -410,7 +410,7 @@ def preview(c, policy, report, rows, zero_steps, steps):
 
         lines.extend(
             [
-                "No steps. After 5 s, wait for READY or CORRECT. At CORRECT only the displayed corrections are available.",
+                "No steps. After 5 s, wait for READY. Pitch, roll and tilt are displayed for reference.",
                 TUNE_PROMPT,
                 "Saving releases torque. The stable pose will be used for runtime and future training.",
             ]
@@ -565,8 +565,8 @@ def active(
         finish_tick(start, period, deadline, clock, sleep)
 
 
-def assess_stability(report, build):
-    """Screen the final half-second of the standing hold, before unloading."""
+def assess_stability(report, build, *, tilt_limit_deg=5.0):
+    """Check stillness and tracking, plus upright posture for qualification trials."""
     tail = report["ticks"][-HOLD_TICKS // 2 :]
     tilt = math.degrees(max(t["tilt_rad"] for t in tail))
     speeds = np.linalg.norm([t["gyro_rad_s"] for t in tail], axis=1)
@@ -585,11 +585,14 @@ def assess_stability(report, build):
                 abs(v - goal) > TOLERANCE for v in recent
             ) > int(m.name not in protected):
                 missed.append(m.name)
+    posture_ok = math.isfinite(tilt) and (
+        tilt_limit_deg is None or tilt <= tilt_limit_deg
+    )
     return dict(
-        passed=bool(tilt <= 5 and rms <= STILL_RATE_RAD_S and not missed),
+        passed=bool(posture_ok and rms <= STILL_RATE_RAD_S and not missed),
         window_ticks=len(tail),
         max_tilt_deg=tilt,
-        tilt_limit_deg=5.0,
+        tilt_limit_deg=tilt_limit_deg,
         gyro_rms_rad_s=rms,
         gyro_limit_rad_s=STILL_RATE_RAD_S,
         unverified_joints=missed,
