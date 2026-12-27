@@ -1968,7 +1968,7 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
             "wr2.tools.qualify_stand.delivery_evidence", lambda *a, **kw: evidence
         )
         mode = dict(stand=True, reviewed_delivery="latest")
-    trace = request_motion is None
+    trace = request_motion in (None, "walk")
     assert runtime.run("fixture", tmp_path, diagnose_timing=trace, **mode) == int(
         not passed
     )
@@ -1994,6 +1994,7 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
         assert ("--hold-42" in calls[1][-1]) == (request_motion == "hold_42")
         assert ("--stand" in calls[1][-1]) == mode.get("stand", False)
         assert ("--walk matching" in calls[1][-1]) == (request_motion == "walk")
+        assert ("--diagnose-timing" in calls[1][-1]) == (request_motion == "walk")
         if request_motion == "walk":
             assert "--speed 0.045 --tempo normal" in calls[1][-1]
         assert ("--reviewed-delivery latest" in calls[1][-1]) == (
@@ -2478,6 +2479,15 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "walk_tilt",
         "walk_return_tilt",
         "walk_unstable_exit",
+        "walk_imu_recover",
+        "walk_imu_between",
+        "walk_imu_stalled",
+        "walk_imu_twice",
+        "walk_imu_moving",
+        "walk_imu_old_count",
+        "walk_imu_ramp",
+        "walk_imu_active",
+        "walk_imu_handoff",
         "walk_limit",
         "walk_late",
         "walk_stale",
@@ -2521,6 +2531,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     config["motors"]["right_knee_pitch"]["zero_unit"] = 525
     if walk:
         config["motors"]["left_hip_roll"]["zero_unit"] = 508
+        config["timing"]["max_imu_age_s"] = 0.05
     for m in config["motors"].values():
         m["zero_unit"] = round(m["zero_unit"])
     path = tmp_path / "motors.yml"
@@ -2812,21 +2823,54 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             w.closed for w in workers.values()
         ):
             raise RuntimeError("IMU offline after release")
+        # One host pause at hold tick 247, matching the rejected 53.89 ms age
+        # from session 20261227_015307_252764. No command is sent while waiting.
+        tick = len(workers["left_leg"].delivery_trace or [])
+        stale_at = {"walk_imu_ramp": 25, "walk_imu_active": active_start + 2}.get(
+            fault, active_start - 3
+        )
+        gap = walk and fault.startswith("walk_imu_") and tick == stale_at
+        if gap and fault == "walk_imu_between":
+            clock.now += 0.04
+            now = clock.now
+            imu.hold_gap = dict(gap_s=0.06, sample_s=now, sample_count=round(200 * now))
+        elif gap and not hasattr(imu, "frozen"):
+            imu.frozen = now - 0.02
+            clock.now += 0.03389
+        if (
+            gap
+            and fault != "walk_imu_between"
+            and (clock.now - imu.frozen < 0.057 or fault == "walk_imu_stalled")
+        ):
+            now = imu.frozen
+        elif fault == "walk_imu_twice" and tick == stale_at + 1:
+            now -= 0.054
+        elif fault == "walk_imu_handoff" and tick == active_start:
+            now -= 0.025
         imu.diagnostics = dict(
             sensor="icm45686",
             sample_count=round(200 * now)
             - (4 if fault == "imu_repeat" and round(200 * now) == 2100 else 0),
         )
+        if gap and fault == "walk_imu_old_count":
+            imu.diagnostics["sample_count"] = round(200 * imu.frozen)
+        if hasattr(imu, "hold_gap"):
+            imu.diagnostics["hold_gap"] = imu.hold_gap
         tilted = (
             (fault == "tilt" and now > 10.2)
             or (fault == "walk_tilt" and now > 10.0 + (active_start + 5) * 0.02)
             or (fault == "walk_return_tilt" and now > 10 + (active_start + 58) * 0.02)
         )
-        unsteady = (
+        unsteady = (gap and fault == "walk_imu_moving") or (
             fault == "walk_unstable_exit" and now > 10 + (active_start + 100) * 0.02
         )
+        quat = np.array([0.0, 1.0, 0.0, 0.0] if tilted else [1.0, 0.0, 0.0, 0.0])
+        if fault == "walk_imu_stalled":
+            quat = np.array(
+                [np.cos(np.deg2rad(1.5)), 0.0, -np.sin(np.deg2rad(1.5)), 0.0]
+            )
         return ImuReading(
-            np.array([0.0, 1.0, 0.0, 0.0] if tilted else [1.0, 0.0, 0.0, 0.0]),
+            quat,
             np.array([0.0, 0.2, 0.0]) if unsteady else np.zeros(3),
             now,
             now,
@@ -2886,6 +2930,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         limits,
         stand=not walk,
         walk=walk,
+        diagnose_timing=walk,
         progress=progress.append,
         voltage_limits={name: (9.0, 13.0) for name in limits} if walk else None,
         stand_session="verified" if walk else None,
@@ -2903,6 +2948,38 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     if not walk:
         assert not progress and "stages" not in result
     if walk:
+        assert "imu_timing_events" in result
+        if fault.startswith("walk_imu_"):
+            assert result["release_verified"], result["errors"]
+            if fault in ("walk_imu_active", "walk_imu_ramp"):
+                assert not result["passed"] and "imu_hold_wait" not in result
+                assert "Stale IMU" in result["errors"][0]
+                return
+            if fault == "walk_imu_between":
+                assert result["passed"], result["errors"]
+                assert "imu_hold_wait" not in result
+                assert result["imu_hold_recovery"]["acquisition_gap"] == imu.hold_gap
+                assert result["imu_hold_recovery"]["tick"] == active_start - 3
+                return
+            assert result["imu_hold_wait"]["age_s"][0] == pytest.approx(0.05389)
+            if fault != "walk_imu_recover":
+                assert not result["passed"]
+                assert not any(t["phase"] == "walk" for t in result["ticks"])
+                if fault == "walk_imu_stalled":
+                    assert result["shutdown_requested_s"] - imu.frozen <= 0.070001
+                    assert "imu_fault" in result
+                    assert result["standing_orientation"][
+                        "mean_pitch_deg"
+                    ] == pytest.approx(-3)
+                return
+            assert result["imu_hold_recovery"]["tick"] == active_start - 3
+            assert (
+                result["imu_hold_recovery"]["sample_count"]
+                > result["imu_hold_wait"]["sample_count"]
+            )
+            assert result["max_imu_age_s"] <= 0.05
+            assert result["standing_orientation"]["mean_pitch_deg"] == 0
+            assert sum(w["kind"] == "imu_recovered" for w in result["warnings"]) == 1
         stages = {stage["stage"]: stage for stage in result["stages"]}
         for name, stage in stages.items():
             assert stage["elapsed_s"] == pytest.approx(
@@ -3068,6 +3145,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             return
         elif fault not in (
             "walk",
+            "walk_imu_recover",
             "walk_displaced",
             "walk_zero_retry",
             "walk_custom",
@@ -3128,6 +3206,9 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         for name, count in result["phase_ticks"].items():
             stage = stages[name]
             assert stage["completed_ticks"] == stage["planned_ticks"] == count
+            if fault == "walk_imu_recover" and name == "stand":
+                assert stage["elapsed_s"] == pytest.approx(5.03789)
+                continue
             assert stage["elapsed_s"] == pytest.approx(
                 count * contract.control_period_s
             )
@@ -3177,6 +3258,11 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         assert active[0]["target_units"]["left_leg"][3] > 660
         saved = json.loads(json.dumps(result, default=json_value, allow_nan=False))
         qualify_stand.assess(saved, build, contract, walk_policy=policy)
+        if fault == "walk_imu_recover":
+            saved["imu_hold_wait"]["age_s"] = [0.09, 0.09]
+            with pytest.raises(RuntimeError, match="IMU recovery"):
+                qualify_stand.assess(saved, build, contract, walk_policy=policy)
+            return
         if fault == "walk_delivery_jitter":
             saved["warnings"].pop()
             with pytest.raises(RuntimeError, match="late delivery warnings"):

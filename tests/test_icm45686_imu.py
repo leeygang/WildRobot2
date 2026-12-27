@@ -167,6 +167,55 @@ def test_runtime_timing_trace_records_slow_empty_poll_and_restores_sensor(
     assert sensor.read is read and gc.callbacks == callbacks
 
 
+def test_worker_reports_one_stationary_gap_even_between_control_ticks(
+    fusion, monkeypatch
+):
+    now = [0.0]
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
+    sensor = SimpleNamespace(open=lambda: None, close=lambda: None)
+    worker = Icm45686Worker(sensor, [1, 0, 0, 0], calibrated())
+    monkeypatch.setattr(worker.stop_event, "wait", lambda _: False)
+    rows = iter([raw(i / 200) for i in range(801)] + [None, raw(4.060), raw(4.065)])
+
+    def sample():
+        item = next(rows)
+        if item is None:
+            worker.stationary_hold = True
+            now[0] = 4.05389
+        else:
+            now[0] = item.received_s
+            if now[0] == 4.065:
+                worker.stop_event.set()
+        return item
+
+    sensor.sample = sample
+    worker.run()
+    reading, diag = worker.read(with_diagnostics=True)
+    assert reading.gyro_time_s == reading.quaternion_time_s == 4.065
+    assert diag["sample_count"] == 803
+    assert diag["hold_gap"] == dict(
+        sample_s=4.060, sample_count=802, gap_s=pytest.approx(0.060)
+    )
+
+
+@pytest.mark.parametrize(
+    "fault", ["active", "stalled", "rotation", "freefall", "twice"]
+)
+def test_icm_gap_exception_requires_one_bounded_stationary_hold(fusion, fault):
+    estimator = IcmEstimator([1, 0, 0, 0], calibrated())
+    for i in range(801):
+        estimator.update(raw(i / 200))
+    if fault == "twice":
+        estimator.update(raw(4.054), stationary_hold=True)
+    item = raw(
+        {"stalled": 4.071, "twice": 4.108}.get(fault, 4.054),
+        accel=(0, 0, 0 if fault == "freefall" else GRAVITY),
+        gyro=(0.2 if fault == "rotation" else 0, 0, 0),
+    )
+    with pytest.raises(RuntimeError, match="gap|Motion"):
+        estimator.update(item, stationary_hold=fault != "active")
+
+
 @pytest.mark.parametrize("close_failure", [False, True])
 def test_worker_faults_on_acquisition_gap_and_releases_sensor(fusion, close_failure):
     rows = iter([raw(0), raw(0.368)])
