@@ -900,13 +900,33 @@ fields mean no such completion was recorded. The Mac and Pi replay every
 sequence and compare the timings and warnings. Missing or partial batches
 cannot pass verification.
 
-This applies only to `--walk`. The standalone delivery test keeps its
+These delivery deadlines apply to `--walk` and `--measure-stand`.
+The standalone delivery test keeps its
 20 ms acceptance criterion. The walking control loop retains its 25 ms
 deadline, the separate command watchdog and the existing feedback,
 hardware, tilt and release checks. WR2 follows WildRobot's per-board
 workers and separate queue/write timing. [ToddlerBot's Dynamixel
 client](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_control/dynamixel_client.cpp)
 uses a grouped position write. WR2 still sends individual HTD commands.
+
+#### Serial timeouts while polling feedback
+
+Even when the target stays fixed, the Pi writes a request packet to read
+an encoder, temperature, voltage or torque state. The serial port's 20 ms
+write timeout can interrupt that request before the worker receives a
+reply. A `late_write` warning requires a completed motor batch, so it cannot
+describe this failure.
+
+During `--stand`, `--measure-stand` and `--walk`, a periodic query timeout
+produces a yellow `feedback_timeout` warning. The report records the bus,
+servo ID, field, attempt number, time and whether a command was pending.
+The worker keeps the last valid value and its original timestamp. It
+services any queued command before retrying the interrupted query, with
+up to three retries total. Unchanged targets still skip the motor write.
+The observation must still satisfy the applicable feedback age checks.
+Move writes, torque changes and their confirmation reads retain the
+existing verification rules. Disconnects and expired safety deadlines
+remain faults.
 
 #### Exit criteria
 
