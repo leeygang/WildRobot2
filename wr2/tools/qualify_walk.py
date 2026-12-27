@@ -410,7 +410,7 @@ def preview(c, policy, report, rows, zero_steps, steps):
 
         lines.extend(
             [
-                "No steps. After 5 s, wait for READY.",
+                "No steps. After 5 s, wait for READY or CORRECT. At CORRECT only the displayed corrections are available.",
                 TUNE_PROMPT,
                 "Saving releases torque. The stable pose will be used for runtime and future training.",
             ]

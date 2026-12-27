@@ -2899,6 +2899,8 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "walk_measure_setup_quit",
         "walk_measure_setup_limit",
         "walk_measure_setup_unsteady",
+        "walk_measure_setup_forward_tilt",
+        "walk_measure_setup_backward_tilt",
         "walk_measure_gc",
         "walk_measure_encoder_delay",
         "walk_measure_ramp_delay",
@@ -2945,6 +2947,10 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     walk = bool(fault and fault.startswith("walk"))
     measure = walk and fault.startswith("walk_measure")
     setup = measure and fault.startswith("walk_measure_setup")
+    tilt_setup = fault in (
+        "walk_measure_setup_forward_tilt",
+        "walk_measure_setup_backward_tilt",
+    )
 
     # The deployed bundle uses a deeper knee bend than the generic test model.
     home = list(contract.observation_home_rad)
@@ -3017,6 +3023,17 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 )
             )
             stamps = np.full(n, now - int(stale))
+            if (
+                tilt_setup
+                and self.armed
+                and len(self.delivery_trace) == active_start + 60
+                and self.motors[0].name == "left_hip_pitch"
+            ):
+                # The same run later lost a hip report while waiting above 5°.
+                if not hasattr(self, "gap_start"):
+                    self.gap_start = now
+                if now - self.gap_start < 0.006:
+                    stamps[0] = self.gap_start - 0.10887
             # 20261227_050343_969012: ID 11 was late 14 ticks into preparation.
             if (
                 fault
@@ -3382,6 +3399,17 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             unsteady = fault == "walk_measure_unsteady" and tick >= active_start - 25
             if fault == "walk_measure_setup_unsteady":
                 unsteady = tick >= active_start - 25
+            if tilt_setup:
+                # The 20261227_201029_808118 run tipped beyond the 5° save
+                # limit on a small, otherwise stable adjustment.
+                over = (
+                    tick > active_start
+                    and workers["left_leg"].delivery_trace[-1]["units"][0] != 620
+                )
+                angle = 5.59 if over else 4.54
+                if fault == "walk_measure_setup_backward_tilt":
+                    angle = -angle
+                pitch, roll = np.deg2rad([angle, 1.42]) / 2
             quat = np.array(
                 [
                     np.cos(pitch) * np.cos(roll),
@@ -3463,6 +3491,13 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         i = len(workers["left_leg"].delivery_trace) - active_start
         if setup:
             assert i < 240, "Setup failed to accept a stable save"
+            if tilt_setup:
+                outward, back = (
+                    ("f", "b")
+                    if fault == "walk_measure_setup_forward_tilt"
+                    else ("B", "F")
+                )
+                return {1: outward, 45: outward, 50: "s", 78: back, 130: "s"}.get(i)
             if fault == "walk_measure_setup_limit":
                 return {1: "F", 5: "s"}.get(i)
             if fault == "walk_measure_setup_unsteady":
@@ -3546,6 +3581,36 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             if fault == "walk_measure_setup_limit":
                 assert all("setup_key" not in t for t in tail[:-1])
                 assert any("exceeds joint" in m for m in progress)
+                return
+            if tilt_setup:
+                forward = fault == "walk_measure_setup_forward_tilt"
+                assert any(w["kind"] == "encoder_recovered" for w in result["warnings"])
+                accepted = [
+                    (i, t["setup_key"]) for i, t in enumerate(tail) if "setup_key" in t
+                ]
+                assert accepted == [
+                    (1, "f" if forward else "B"),
+                    (78, "b" if forward else "F"),
+                    (130, "s"),
+                ]
+                assert tail[-1]["target_units"] == tail[0]["target_units"]
+                assert any(
+                    "5°" in msg and ("b/B" if forward else "f/F") in msg
+                    for msg in progress
+                )
+                assert any("Not saved" in msg for msg in progress)
+                assert sum(msg.startswith("CORRECT") for msg in progress) == 1
+                saved = json.loads(
+                    json.dumps(result, default=json_value, allow_nan=False)
+                )
+                qualify_stand.assess(
+                    saved, build, contract, measure_stand=True, setup_stand=True
+                )
+                saved["ticks"][active_start + 78]["setup_key"] = "f" if forward else "b"
+                with pytest.raises(RuntimeError, match="Unexpected or unstable"):
+                    qualify_stand.assess(
+                        saved, build, contract, measure_stand=True, setup_stand=True
+                    )
                 return
             assert [t["setup_key"] for t in tail if "setup_key" in t] == list("fFbBfs")
             for i, offset in [(40, 3), (80, 8), (120, 5), (160, 0), (200, 3)]:

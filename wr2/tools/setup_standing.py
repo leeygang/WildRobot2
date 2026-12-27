@@ -17,8 +17,9 @@ def main():
 
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Support WR2 before starting. Type SETUP and wait for READY. "
-        "Use f/F or b/B for 3/5 units, s to save or q to cancel. Press Enter after each key.",
+        epilog="Support WR2 before starting. Type SETUP. At READY use f/F or b/B "
+        "for 3/5 units, or s to save. At CORRECT use the displayed keys to reduce tilt. "
+        "Use q to cancel. Press Enter after each key.",
     )
     parser.add_argument("--host", default="wrdev.local")
     parser.add_argument("--bundle", type=Path, default=qualify_runtime.DEFAULT_BUNDLE)

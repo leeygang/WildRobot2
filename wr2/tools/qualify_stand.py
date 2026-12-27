@@ -410,6 +410,7 @@ class StandSequence:
             if m.name in ("left_hip_pitch", "right_hip_pitch")
         }
         self.last_adjustment = None
+        self.unit_deg = math.degrees(c.command_resolution_rad)
         # "back" is the recorded calibrated zero for both walking and standing.
         self.phases = {}
         if prepare_only:
@@ -441,20 +442,47 @@ class StandSequence:
             self.warn(message)
         return event
 
-    def setup_ready(self, report, tick):
+    def setup_controls(self, report, tick):
+        """Use the same permitted keys for the live controller and trace replay."""
         from wr2.tools.qualify_walk import assess_stability, HOLD_TICKS
 
-        if self.unverified or self.issues or self.adjusting():
-            return False
+        if self.unverified:
+            return (), "Standing targets unverified"
+        if self.issues:
+            return (), "Waiting for feedback on " + ", ".join(self.issues)
+        if self.adjusting():
+            return (), "Adjusting hips"
         if (
             self.last_adjustment is not None
             and tick - self.last_adjustment <= HOLD_TICKS // 2
         ):
-            return False
+            return (), "Settling for 0.5 s"
         recent = report["ticks"][tick - HOLD_TICKS // 2 : tick]
-        return assess_stability(
+        stability = assess_stability(
             dict(report, ticks=recent, joints=self.rows), self.build
-        )["passed"]
+        )
+        if stability["passed"]:
+            return (*TUNE_STEPS, "s"), ""
+        if stability["unverified_joints"]:
+            return (), "Waiting for joint targets on " + ", ".join(
+                stability["unverified_joints"]
+            )
+        if not stability["gyro_rms_rad_s"] <= stability["gyro_limit_rad_s"]:
+            return (), "Torso moving. Let WR2 settle"
+        # Tilt alone can prevent saving even while perfectly still. Permit
+        # only a correction toward zero that cannot nominally cross upright.
+        pitches = [t["pitch_deg"] for t in recent]
+        low, high = min(pitches), max(pitches)
+        allowed = tuple(
+            key
+            for key, units in TUNE_STEPS.items()
+            if (units < 0 and low + units * self.unit_deg >= 0)
+            or (units > 0 and high + units * self.unit_deg <= 0)
+        )
+        return (
+            allowed,
+            f"Combined tilt exceeded the {stability['tilt_limit_deg']:g}° save limit in the last 0.5 s",
+        )
 
     def adjusting(self):
         return any(self.targets[n] != self.rows[n]["home"] for n in self.hip_signs)
@@ -1160,7 +1188,7 @@ def exercise(
     last_sample = None
     can_wait = False
     level_entry = None
-    setup_ready = False
+    controls = None
     target = start.copy()
     joints = [
         (motor, c.actuator_names.index(motor.name))
@@ -1175,7 +1203,10 @@ def exercise(
         key = None
         if setup_stand:
             if phase == "stand" and index == hold + 1:
-                stages.begin("tune", detail="Keep supporting WR2. Wait for READY.")
+                stages.begin(
+                    "tune",
+                    detail="Keep supporting WR2. Aim for +2° to +3° pitch. Wait for READY or CORRECT.",
+                )
                 if sequence.unverified:
                     raise RuntimeError(
                         f"Standing targets did not verify: {sequence.unverified}"
@@ -1185,40 +1216,48 @@ def exercise(
                 stages.finish("cancelled", "Release without saving.")
                 raise RuntimeError("Standing setup cancelled. Releasing torque.")
             if phase == "stand" and index > hold:
-                ready = sequence.setup_ready(report, len(ticks))
-                if ready and not setup_ready and stages.send:
+                current = sequence.setup_controls(report, len(ticks))
+                allowed, reason = current
+                rejected = line is not None and line not in allowed
+                if stages.send and (current != controls or rejected):
                     last = ticks[-1]
-                    stages.send(
-                        f"READY  pitch {last['pitch_deg']:+.2f}°, roll {last['roll_deg']:+.2f}°, "
-                        f"hips L/R {sequence.targets['left_hip_pitch']}/{sequence.targets['right_hip_pitch']}. "
-                        + TUNE_PROMPT
+                    pose = (
+                        f"pitch {last['pitch_deg']:+.2f}°, roll {last['roll_deg']:+.2f}°, "
+                        f"tilt {math.degrees(last['tilt_rad']):.2f}°, hips L/R "
+                        f"{sequence.targets['left_hip_pitch']}/{sequence.targets['right_hip_pitch']}."
                     )
-                setup_ready = ready
-                if line is not None and ready:
+                    if "s" in allowed:
+                        message = f"READY  {pose} {TUNE_PROMPT}"
+                    elif allowed:
+                        message = (
+                            f"CORRECT  {pose} {reason}. Torque ON. Type {'/'.join(allowed)} "
+                            "toward upright or q to release. Press Enter."
+                        )
+                    else:
+                        message = (
+                            f"{reason}. {pose} Torque ON. q releases without saving."
+                        )
+                    if rejected:
+                        message = (
+                            "Not saved. " if line == "s" else "Input ignored. "
+                        ) + message
+                    stages.send(message)
+                controls = current
+                if line in allowed:
                     if line == "s":
                         key = line
-                    elif line in TUNE_STEPS:
+                    else:
                         try:
                             sequence.adjust(line, len(ticks), c)
                         except ValueError as exc:
                             if stages.send:
                                 stages.send(
-                                    f"WARNING {exc}. No movement. " + TUNE_PROMPT
+                                    f"WARNING {exc}. No movement. q releases torque."
                                 )
                         else:
-                            key, setup_ready, can_wait = line, False, False
+                            key, controls, can_wait = line, None, False
                             if isinstance(backend.imu, Icm45686Worker):
                                 backend.imu.stationary_hold = False
-                    elif stages.send:
-                        stages.send(TUNE_PROMPT)
-                elif (
-                    not ready
-                    and stages.send
-                    and (line is not None or index % HOLD == 0)
-                ):
-                    stages.send(
-                        "Waiting for stable feedback. Input ignored until READY. q releases torque."
-                    )
         elif measure_stand:
             if phase == "stand" and index == hold + 1:
                 stages.begin("level", detail=LEVEL_PROMPT)
@@ -1315,7 +1354,7 @@ def exercise(
                 and not sequence.unverified
                 and not sequence.issues
                 and not resend
-                and (not setup_stand or index <= hold or setup_ready)
+                and (not setup_stand or index <= hold or bool(controls and controls[0]))
                 and "imu_hold_recovery" not in report
                 and np.linalg.norm(obs.angular_velocity_torso_rad_s) <= STILL_RATE_RAD_S
             )
@@ -1446,7 +1485,7 @@ def assess(
                 not setup_stand
                 or phase != "stand"
                 or index <= initial_hold
-                or not sequence.setup_ready(report, i)
+                or key not in sequence.setup_controls(report, i)[0]
                 or (key not in TUNE_STEPS and not (key == "s" and i == len(ticks) - 1))
             ):
                 raise RuntimeError("Unexpected or unstable standing adjustment")
