@@ -265,15 +265,28 @@ startup). It returns the configuration snapshot, manifest, raw ticks and
 `summary.json` under `results/runtime/qualification/<session>/` on the Mac.
 The report checks the 19 encoder ages, health ages, torque states, IMU sample rate and
 freshness, inference and loop timing, zero servo target submissions and
-clean shutdown. With the current settings a tick interval over 25 ms fails.
+clean shutdown. In standalone diagnostics, `--stand` and `--measure-stand`,
+all sensor readings and timing findings are warnings. This includes a
+tick interval over 25 ms, stale feedback, repeated samples and an early
+sensor fault with a clean shutdown. `diagnostic_only` in `summary.json`
+indicates this mode. A completed diagnostic never authorizes motion.
+Interrupts, unexpected commands, invalid session evidence or unconfirmed
+shutdown still block the handoff to the next process.
 
-Read-only operation leaves the existing torque state unchanged. The review
-requires every servo to report torque off. If a servo reports ON, support
-WR2 and switch off servo power. Check that servo and its connections with
-power off before another attempt. `torque_on_samples` in `summary.json` counts
-distinct feedback timestamps per affected joint. Repeated snapshots of the
-same sample count once. A clean read-only shutdown only confirms that the
-workers closed.
+Read-only operation leaves existing torque unchanged. `torque_on_samples`
+counts distinct feedback timestamps per affected joint. Repeated snapshots
+of the same sample count once. A clean read-only shutdown only confirms
+that the workers closed.
+
+**Support the full weight of WR2 before starting any powered test.** After
+the read-only stage, the Pi initializes every powered attempt with torque
+off, including retries. This can release a joint **before the motion
+prompt**. The Pi checks the configured IDs, modes and travel limits, then
+sends torque-off to servos still on or missing a torque reply. It verifies
+release with up to three retries and records the attempts under
+`initial_torque_reset`. Already-off servos need no write. Unconfirmed
+release blocks arming. The reset leaves servo zeros, EEPROM and policy
+targets unchanged. The Pi measures the starting pose again before motion.
 
 Runtime and alignment share [ServoIO](../../wr2/actuation/servo_io.py).
 Each read or write gets one attempt and **up to three retries**. Stop requests,
@@ -301,7 +314,7 @@ the Mac.
 uv run --extra dev python -m wr2.tools.qualify_runtime --host wrdev.local --diagnose-timing
 ```
 
-Read-only IMU age and sample gap limits remain 50 ms. General qualification,
+The read-only IMU age and sample gap thresholds remain 50 ms. Walking,
 delivery and the elbow comparison require a new sample every tick.
 `max_imu_age_s` covers completed ticks. `imu_fault.age_s` records the
 ages rejected by the runtime. `imu_stalled_ticks` lists zero-based indices
@@ -359,7 +372,7 @@ uv run --extra dev python -m wr2.tools.qualify_runtime --host wrdev.local --deli
 ```
 
 Add `--dry-run` for a local preview with no SSH or hardware access. Without
-`--delivery`, `--elbows`, `--stand` or `--walk` the command stays read-only.
+`--delivery`, `--elbows`, `--stand`, `--measure-stand` or `--walk` the command stays read-only.
 
 1. The Mac collects a fresh 1,500-tick read-only run using the same pinned
    code, bundle and hardware snapshot as the delivery test. Failure stops
@@ -569,12 +582,9 @@ uv run --extra dev python -m wr2.tools.qualify_runtime \
 
 #### Suspended standing warnings and stops
 
-- **One repeated IMU sample in the read-only check.** For `--stand`, both
-  the Mac and Pi warn if the sample counter and both IMU timestamps repeat
-  together and advance on the next tick. The sample age, gap and rate must
-  still pass. Consecutive repeats, an unresolved final repeat, inconsistent
-  timestamps or a counter going backwards fail the check. See `warnings`
-  and `imu_stalled_ticks` in `summary.json`. This follows the latest-state
+- **Repeated IMU samples during read-only diagnostics.** Review `warnings`
+  and `imu_stalled_ticks` in `summary.json`. The Pi checks live freshness
+  again before and during motion. This follows the latest-state
   read in [ToddlerBot](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/sim/real_world.py)
   with WR2's additional freshness and recovery checks.
 - **One or more joints silent.** Hold only their previous targets and
@@ -762,8 +772,8 @@ the Mac launcher, Pi control loop and both replays for `--measure-stand`.
 
 | Stage | What happens |
 |---|---|
-| Launch and read-only preflight | The launcher withholds the powered test on a deployment, connection, configuration, calibration, evidence, policy, timing, feedback, logging or shutdown failure. The read-only stage must finish all 1,500 ticks with no servo commands. |
-| Startup and confirmation | A busy port, invalid EEPROM limits, missing initial feedback, torque already on, an unreachable target, a changed starting pose or missing `MEASURE` confirmation blocks arming. A partial arm or failed torque verification invokes cleanup. |
+| Launch and read-only diagnostics | All sensor and timing findings produce warnings. The launcher still requires a valid session, matching policy and calibration, no servo commands, and clean shutdown. |
+| Startup and confirmation | The Pi resets residual torque to off. A busy port, invalid EEPROM limits, missing live feedback, unconfirmed torque-off, unreachable target, changed starting pose or missing `MEASURE` confirmation blocks arming. A partial arm or failed torque verification invokes cleanup. |
 | Zero and standing ramps | Isolated tracking problems and interrupted queries generate warnings and bounded retries. A partial encoder delay can recover within one ramp increment (40 ms). No targets advance until the complete feedback check passes. The controller withholds standing if zero cannot be verified. Travel outside installed limits stops the trial. An unverified standing endpoint prevents a pass even if angles were recorded. |
 | Fixed standing pose | One short IMU interruption can recover under the [stationary hold rules](#standing-orientation-and-imu-recovery-before-walking). For a partial encoder delay, the Pi can wait one 20 ms period for all encoders to meet their original age limits. No target advances during the wait. Success logs `encoder_recovered`. Entire-bus staleness, invalid timestamps and persistent staleness still stop the trial. |
 | Level entry | Early or malformed input prompts again. A valid reading needs a new IMU sample within 20 ms. A late, fresh reading can trigger a new prompt. Failure to advance, loss of reliable feedback or motion during recovery triggers release. |
