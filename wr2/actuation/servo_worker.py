@@ -189,6 +189,7 @@ class ServoWorker:
         self.arm_done = threading.Event()
         self.error = None
         self.shutdown_errors = []
+        self.release_checks = {}
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
         self.delivery_deadline_s = None
@@ -523,15 +524,28 @@ class ServoWorker:
             # Read-only sessions never change torque state. After arming, unload
             # through the bus owner even if the policy or another worker failed.
             if self.armed:
-                # Stopping cancels motion retries, but must still allow release.
-                self.bus.retry_allowed = None
-                for motor in self.motors:
-                    try:
-                        self.bus.set_loaded(motor.servo_id, False)
-                    except Exception as exc:
-                        self.shutdown_errors.append(
-                            f"Unload unverified: {motor.name}: {exc}"
-                        )
+                try:
+                    self.release_checks = self.bus.release_all(
+                        (m.servo_id for m in self.motors),
+                        retry_delay_s=self.move_time_ms / 1000,
+                    )
+                    for motor in self.motors:
+                        checks = self.release_checks[motor.servo_id]
+                        loaded = checks[-1]["loaded"]
+                        if loaded is not False:
+                            reason = (
+                                "torque still on"
+                                if loaded is True
+                                else "no valid reply"
+                            )
+                            self.shutdown_errors.append(
+                                f"Unload unverified: {motor.name} (ID {motor.servo_id}), "
+                                f"{reason} after {len(checks)} attempts"
+                            )
+                except Exception as exc:
+                    self.shutdown_errors.append(
+                        f"Unload unverified on {self.name}: {exc}"
+                    )
             try:
                 self.bus.close()
             except Exception as exc:

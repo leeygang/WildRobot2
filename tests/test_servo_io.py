@@ -180,6 +180,38 @@ def test_missing_torque_confirmation_does_not_repeat_torque_write():
     assert raw.set_loaded.call_count == 1 and raw.read_loaded.call_count == 4
 
 
+@pytest.mark.parametrize("final", [False, True, None])
+def test_release_all_prioritizes_peers_and_retries_only_unconfirmed_servos(final):
+    raw = Mock()
+    raw.read_loaded.side_effect = [
+        False,
+        None,
+        False,
+        TimeoutError("missing"),
+        True,
+        final,
+    ]
+    bus = ServoIO(raw)
+    checks = bus.release_all([10, 11, 12], retry_delay_s=0)
+    assert [call.args for call in raw.mock_calls[:3]] == [
+        (10, False),
+        (11, False),
+        (12, False),
+    ]
+    assert [call.args for call in raw.set_loaded.call_args_list] == [
+        (10, False),
+        (11, False),
+        (12, False),
+        (11, False),
+        (11, False),
+        (11, False),
+    ]
+    assert checks[10] == checks[12] == [{"loaded": False}]
+    assert checks[11][1]["read_error"] == "missing"
+    assert checks[11][-1]["loaded"] is final
+    assert bus.read_retries == bus.write_retries == 3
+
+
 def test_no_retry_for_safety_signal():
     from wr2.actuation.servo_io import SafetyTimeout
 

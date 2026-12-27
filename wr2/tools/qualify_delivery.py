@@ -583,6 +583,8 @@ def run_check(
             else:
                 exercise(backend, policy, limits, report, hold_42=hold_42, **kwargs)
         except (Exception, KeyboardInterrupt) as exc:
+            # Keep the initiating fault even when cleanup raises a second one.
+            report["errors"].append(str(exc) or type(exc).__name__)
             if supported:
                 report["fault"] = dict(
                     stage=stages.current["stage"]
@@ -634,10 +636,14 @@ def run_check(
                 finally:
                     # A logging error must never prevent torque release.
                     report["shutdown_requested_s"] = time.monotonic()
-                    if after_release is None:
-                        backend.close()
-                    else:
-                        backend.close(after_release=after_release)
+                    try:
+                        if after_release is None:
+                            backend.close()
+                        else:
+                            backend.close(after_release=after_release)
+                    except Exception as exc:
+                        report["shutdown_error"] = str(exc)
+                        raise
                     report["shutdown_complete_s"] = time.monotonic()
                     report["shutdown_complete"] = True
                 if stages:
@@ -649,6 +655,11 @@ def run_check(
                     report["imu_timing_events"] = list(backend.imu.timing_events)
                 report["delivery_trace"] = {
                     role: w.delivery_trace for role, w in backend.workers.items()
+                }
+                report["release_checks"] = {
+                    role: worker.release_checks
+                    for role, worker in backend.workers.items()
+                    if getattr(worker, "release_checks", None)
                 }
                 if supported:
                     report["delivery_progress"] = {}
@@ -673,9 +684,11 @@ def run_check(
         elif not elbows:
             assess(backend, report)
     except (Exception, KeyboardInterrupt) as exc:
-        report["errors"].append(str(exc) or type(exc).__name__)
+        reason = str(exc) or type(exc).__name__
+        if reason not in report["errors"]:
+            report["errors"].append(reason)
         if stages:
-            stages.finish("failed", report["errors"][-1])
+            stages.finish("failed", reason)
     report["release_verified"] = (
         report["all_torque_enabled"] and report["shutdown_complete"]
     )
@@ -691,6 +704,17 @@ def run_check(
         if isinstance(getattr(w, "bus", None), ServoIO)
     }
     if (stand or supported) and "warnings" in report:
+        for role, checks in report.get("release_checks", {}).items():
+            for sid, attempts in checks.items():
+                if len(attempts) > 1 and attempts[-1]["loaded"] is False:
+                    report["warnings"].append(
+                        dict(
+                            kind="release_recovered",
+                            bus=role,
+                            id=sid,
+                            attempts=len(attempts),
+                        )
+                    )
         for role, counts in report["io_retries"].items():
             if counts["read"] or counts["write"]:
                 report["warnings"].append(dict(kind="io_retries", bus=role, **counts))

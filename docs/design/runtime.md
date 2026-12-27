@@ -756,12 +756,30 @@ the Mac launcher, Pi control loop and both replays for `--measure-stand`.
 |---|---|
 | Launch and read-only preflight | The launcher withholds the powered test on a deployment, connection, configuration, calibration, evidence, policy, timing, feedback, logging or shutdown failure. The read-only stage must finish all 1,500 ticks with no servo commands. |
 | Startup and confirmation | A busy port, invalid EEPROM limits, missing initial feedback, torque already on, an unreachable target, a changed starting pose or missing `MEASURE` confirmation blocks arming. A partial arm or failed torque verification invokes cleanup. |
-| Zero and standing ramps | Isolated tracking problems and interrupted queries generate warnings and bounded retries. The controller withholds standing if zero cannot be verified. Travel outside installed limits stops the trial. An unverified standing endpoint prevents a pass even if angles were recorded. |
+| Zero and standing ramps | Isolated tracking problems and interrupted queries generate warnings and bounded retries. A partial encoder delay can recover within one ramp increment (40 ms). No targets advance until the complete feedback check passes. The controller withholds standing if zero cannot be verified. Travel outside installed limits stops the trial. An unverified standing endpoint prevents a pass even if angles were recorded. |
 | Fixed standing pose | One short IMU interruption can recover under the [stationary hold rules](#standing-orientation-and-imu-recovery-before-walking). For a partial encoder delay, the Pi can wait one 20 ms period for all encoders to meet their original age limits. No target advances during the wait. Success logs `encoder_recovered`. Entire-bus staleness, invalid timestamps and persistent staleness still stop the trial. |
 | Level entry | Early or malformed input prompts again. A valid reading needs a new IMU sample within 20 ms. A late, fresh reading can trigger a new prompt. Failure to advance, loss of reliable feedback or motion during recovery triggers release. |
 | All powered stages | An ordinary operating-voltage excursion warns. EEPROM voltage violations, overtemperature, unexpected torque loss, missing health data, invalid observations, excessive tilt and worker faults trigger release. Delivery and command watchdogs, queue integrity checks and movement verification still apply. |
 | Operator and connection | Successful capture, `q` and Enter, Ctrl-C, terminal EOF, hangup or termination request end the powered run. Disconnect detection depends on SSH and the OS. Keep the harness and physical cutoff ready. |
 | Release and result review | The Pi stops workers and verifies unload before replay. If release is unconfirmed, secure WR2 and cut power. Report transfer, evidence, schedule, command trace, stability, pitch or digital agreement failures can prevent qualification after release. |
+
+For a failed `--measure-stand` result the Mac stays at a retry prompt.
+Use `r` for a new read-only preflight and a separate `MEASURE` confirmation,
+or `q` to quit. Check the fault and verify that torque is off before retrying.
+A retry starts a new session. It never resumes midway through a movement.
+
+In session `20261227_050343_969012`, left hip roll feedback reached
+103.87 ms during preparation. The same servo failed to confirm torque-off
+during cleanup. The report now preserves the initial `fault` and any
+`shutdown_error` separately, with both messages in `errors`.
+
+Each bus worker sends torque-off to all its configured servos before it
+waits for responses. Like [ToddlerBot's torque control](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_control/dynamixel_client.cpp),
+it retries only unresolved IDs. WR2 checks the actual load state after
+each round. There are up to three further torque-off and readback rounds
+spaced one control period apart. `release_checks` records each attempt.
+Only an explicit off reply verifies release. A later success produces a
+`release_recovered` warning. Missing confirmation leaves release unverified.
 
 Two Pi traces showed generation-2 Python garbage collection interrupting
 control. Session `20261227_043401_059255` recorded a 112.77 ms pause and a
