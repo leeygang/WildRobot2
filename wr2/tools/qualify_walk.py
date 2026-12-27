@@ -23,11 +23,20 @@ from wr2.tools.qualify_delivery import (
 from wr2.tools.servo_setup import STABLE_READINGS
 from wr2.tools.stand_feedback import MAX_TRACKING_UNITS
 
-WALK_TICKS = 50
+CONTROL_HZ = 50
+WALK_TICKS = 240  # Four nominal 1.2 s phase periods at half tempo.
 TEMPO_DIVISORS = {"half": 2, "normal": 1}
 DEFAULT_TEMPO = "half"
 RETURN_TICKS = 25
-HOLD_TICKS = 50
+HOLD_TICKS = 100
+STABILITY_TICKS = 25
+# Allow up to ~2.9 degrees of angular travel in the final half-second.
+WALK_EXIT_RATE_RAD_S = 0.10
+TRIAL_TIMING = (
+    f"Walk for {WALK_TICKS / CONTROL_HZ:g} s ({WALK_TICKS} ticks at {CONTROL_HZ} Hz), "
+    f"return to standing over {RETURN_TICKS / CONTROL_HZ:g} s, "
+    f"then hold for {HOLD_TICKS / CONTROL_HZ:g} s before torque release."
+)
 PHASE_TICKS = {
     "walk": WALK_TICKS,
     "return_stand": RETURN_TICKS,
@@ -112,7 +121,7 @@ def command(c, speed=None):
         forward = float(np.nextafter(np.float32(forward), np.float32(0)))
     cmd = [forward, 0.0, 0.0]
     if (
-        not math.isclose(c.control_period_s, 0.02)
+        not math.isclose(c.control_period_s, 1 / CONTROL_HZ)
         or np.any(np.asarray(cmd) < c.command_lower)
         or np.any(np.asarray(cmd) > c.command_upper)
     ):
@@ -214,7 +223,7 @@ def record_after_release(imu, report, *, clock, sleep):
     report["motors_released_s"] = start
     samples = report["post_release_imu"] = []
     try:
-        for _ in range(WALK_TICKS):
+        for _ in range(CONTROL_HZ):
             if clock() - start >= 1.0:
                 break
             reading = imu.read()
@@ -233,7 +242,7 @@ def record_after_release(imu, report, *, clock, sleep):
                             pitch_rate_deg_s=float(rate),
                         )
                     )
-            sleep(min(1 / WALK_TICKS, max(0, start + 1 - clock())))
+            sleep(min(1 / CONTROL_HZ, max(0, start + 1 - clock())))
         if not samples:
             report["post_release_imu_error"] = "No fresh IMU samples after release"
     except (RuntimeError, ValueError, OSError) as exc:
@@ -489,8 +498,8 @@ def preview(c, policy, report, rows, zero_steps, steps):
     else:
         lines.extend(
             [
-                f"Then {WALK_TICKS} policy ticks at 50 Hz. {policy.description}",
-                "Ease back to standing over 0.5 s and hold for 1 s before torque release.",
+                policy.description,
+                TRIAL_TIMING,
                 "The policy controls 12 leg joints. Waist and arms including ID 42 hold home.",
             ]
         )
@@ -617,12 +626,16 @@ def active(
         finish_tick(start, period, deadline, clock, sleep)
 
 
-def assess_stability(report, build):
-    """Check stillness and joint tracking. Torso tilt is diagnostic."""
-    tail = report["ticks"][-HOLD_TICKS // 2 :]
+def _gyro_rms(ticks):
+    speeds = np.linalg.norm([t["gyro_rad_s"] for t in ticks], axis=1)
+    return float(np.sqrt(np.mean(speeds**2)))
+
+
+def assess_stability(report, build, *, gyro_limit_rad_s=STILL_RATE_RAD_S):
+    """Score the final half-second. Standing setup keeps its stationary limit."""
+    tail = report["ticks"][-STABILITY_TICKS:]
     tilt = math.degrees(max(t["tilt_rad"] for t in tail))
-    speeds = np.linalg.norm([t["gyro_rad_s"] for t in tail], axis=1)
-    rms = float(np.sqrt(np.mean(speeds**2)))
+    rms = _gyro_rms(tail)
     missed = []
     protected = {report.get("delivery_review", {}).get("joint"), RIGHT_ELBOW}
     for role, motors in build.boards.items():
@@ -638,12 +651,12 @@ def assess_stability(report, build):
             ) > int(m.name not in protected):
                 missed.append(m.name)
     return dict(
-        passed=bool(math.isfinite(tilt) and rms <= STILL_RATE_RAD_S and not missed),
+        passed=bool(math.isfinite(tilt) and rms <= gyro_limit_rad_s and not missed),
         window_ticks=len(tail),
         max_tilt_deg=tilt,
         tilt_limit_deg=None,
         gyro_rms_rad_s=rms,
-        gyro_limit_rad_s=STILL_RATE_RAD_S,
+        gyro_limit_rad_s=gyro_limit_rad_s,
         unverified_joints=missed,
     )
 
@@ -755,11 +768,16 @@ def verify(report, build, policy):
                     or t["target_units"][role][j] != expected
                 ):
                     raise RuntimeError(f"Walking target differs for {m.name}")
-    report["stability"] = assess_stability(report, build)
+    report["stability"] = assess_stability(
+        report, build, gyro_limit_rad_s=WALK_EXIT_RATE_RAD_S
+    )
+    settling = ticks[-HOLD_TICKS:-STABILITY_TICKS]
+    report["stability"]["settling_ticks"] = len(settling)
+    report["stability"]["settling_gyro_rms_rad_s"] = _gyro_rms(settling)
     # Report the return relative to the actual hold, independent of the
     # absolute safety cutoff and the operator's physical balance check.
-    before = report["ticks"][: -len(ticks)][-HOLD_TICKS // 2 :]
-    after = ticks[-HOLD_TICKS // 2 :]
+    before = report["ticks"][: -len(ticks)][-STABILITY_TICKS:]
+    after = ticks[-STABILITY_TICKS:]
     if all("pitch_deg" in t for t in before):
         start_pitch = float(np.mean([t["pitch_deg"] for t in before]))
         end_pitch = float(

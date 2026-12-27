@@ -911,14 +911,14 @@ until release, so stay at the terminal and finish or quit promptly.
 ### 5. Supported walking policy test from the Mac
 
 **Fit an overhead harness that can take WR2's full weight immediately.**
-The goal is one short forward start followed by a controlled return to
-standing. A fault still releases torque immediately, possibly mid-step.
+The goal is to observe several steps during 4.8 seconds of forward walking
+and a controlled return to standing. A fault still releases torque immediately, possibly mid-step.
 There is no automatic fall recovery or return to zero. Leave room for
 the torso to travel forward and for either foot to lift. Keep people and
 cables out of the leg path. Keep the physical motor cutoff within reach.
 
 Preview from the Mac repository root. This checks the local standing record
-and runs the actual ONNX actor for 50 ticks followed by 75 ticks of
+and runs the actual ONNX actor for 240 ticks followed by 125 ticks of
 return and hold, with ideal joint following.
 It opens no SSH connection or hardware. It cannot establish balance.
 
@@ -948,7 +948,9 @@ on the robot and floor, and the full range has not been tested on WR2.
 | `half` (default) | 1.20 s | 40 ms | 3.12° |
 | `normal` | 0.60 s | 20 ms | 6.48° |
 
-Both run the feedback and inference loop at 50 Hz. The same speed and
+Both run the feedback and inference loop at 50 Hz. The walking window spans
+four nominal phase periods at half tempo or eight at normal tempo.
+Actual foot contacts can differ from the policy phase. The same speed and
 tempo apply to the preview, read-only workload, powered trial and replay.
 Check them in the prompt before confirming. The Mac records the selection
 in `manifest.json` and the Pi records `walk_command` and `tempo` in `walk.json`.
@@ -993,12 +995,12 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
    moves from zero to standing at the same speed, checks home for one
    second and holds for five. All phases proceed automatically.
 4. The Pi resets the policy history and runs the twelve leg outputs,
-   including left hip roll, for 50 ticks at 50 Hz. The seven upper-body
+   including left hip roll, for 240 ticks at 50 Hz. The seven upper-body
    servos including ID 42 hold home. The selected forward speed is applied
    with zero lateral and yaw commands.
 5. On a normal finish, the Pi ends network control and eases the last
    joint targets back to the bent-knee standing pose over 25 ticks
-   (0.5 s) using a cubic smoothstep. It holds home for 50 ticks (1 s)
+   (0.5 s) using a cubic smoothstep. It holds home for 100 ticks (2 s)
    and releases torque. This is a position transition without active
    balance correction. Keep the harness in place through verified release.
    Ctrl-C requests shutdown. Use the physical cutoff for emergencies.
@@ -1110,8 +1112,17 @@ does not authorize general walking or change `timing.qualified`.
 | Check | Requirement | Record |
 |---|---|---|
 | Execution | Fresh preflight, verified starting poses, all commands replayed, no safety stop, torque release verified | `walk.json` → `execution_passed` |
-| Final stance | Last 25 ticks of hold with RMS gyro magnitude ≤0.05 rad/s and verified standing targets | `walk.json` → `stability` |
+| Final stance | Last 25 ticks of hold with RMS gyro magnitude ≤0.10 rad/s and verified standing targets | `walk.json` → `stability` |
 | Physical walking | Operator saw alternating steps, net forward progress and a stable finish without slipping, falling or harness support before release | `walk_review.json` → `operator_confirmed` |
+
+The saved hip targets can cause a large torso motion at the handoff to
+walking and again on return. The first 75 ticks (1.5 s) of the final hold
+allow this motion to settle. The report records `settling_gyro_rms_rad_s`
+for diagnosis. Only the last 25 ticks (0.5 s) contribute to `gyro_rms_rad_s`
+for the final stance verdict. The provisional WR2 limit of 0.10 rad/s
+allows roughly 2.9° of angular travel over that interval at 50 Hz.
+Standing setup, level measurements and stationary IMU recovery retain
+their 0.05 rad/s limit.
 
 The report compares the mean torso pitch over the last 25 ticks of each
 standing hold. Pitch and tilt are diagnostic. The independent fall cutoff
@@ -1137,12 +1148,12 @@ The Pi streams stage changes through a queue to keep SSH output off the
 
 ```text
 [stand] DONE  250/250 ticks, 5.04 s
-[walk] START  Walking policy controls the 12 leg joints. 50 ticks, 1.00 s. Forward 0.04984 m/s, half tempo.
-[walk] DONE  50/50 ticks, 1.01 s
+[walk] START  Walking policy controls the 12 leg joints. 240 ticks, 4.80 s. Forward 0.04984 m/s, half tempo.
+[walk] DONE  240/240 ticks, 4.84 s
 [return_stand] START  Ease the leg targets back to standing. 25 ticks, 0.50 s.
 [return_stand] DONE  25/25 ticks, 0.50 s
-[hold_stand] START  Hold standing and measure stability before release. 50 ticks, 1.00 s.
-[hold_stand] DONE  50/50 ticks, 1.00 s
+[hold_stand] START  Hold standing and measure stability before release. 100 ticks, 2.00 s.
+[hold_stand] DONE  100/100 ticks, 2.02 s
 [release] START  Release torque and verify all buses.
 ```
 
@@ -1178,10 +1189,11 @@ The [MJX regression test](../../tests/test_supported_walk_sim.py) uses the
 local 40M bundle and training dynamics. In three-second simulation-only
 runs, same-foot landing intervals were 0.38 s originally, 0.36 s with the
 lower speed alone and 0.64 s with the slower trial profile. Torso travel
-was 25.5 cm, 12.6 cm and 8.8 cm respectively. In the actual one-second
-trial schedule with return and hold, the slower profile finished only
-0.76–0.92 cm ahead in four simulated delay conditions. Mark the floor
-and use side video to check small movements. Physical speed remains to be verified.
+was 25.5 cm, 12.6 cm and 8.8 cm respectively. In a 4.8-second simulation
+from the saved 655/364 pose at half tempo, WR2 finished 12.3–13.4 cm
+ahead after return and hold across four simulated delay conditions.
+Mark the floor and use side video to check actual movement. Physical
+speed remains to be verified.
 
 In session `20261226_211657_618344`, 220 distinct leg encoder samples
 arrived during the 50 walking ticks. The median observed per-joint
@@ -1198,7 +1210,7 @@ the checks before torque enable still require 9.6–12.6 V. Before arming,
 the Pi also reads each servo's EEPROM voltage protection limits and records
 them in `voltage_limits_v`. Missing or invalid settings block arming.
 
-After torque enable, during preparation, hold and the 50 walking ticks,
+After torque enable, during preparation, walking, return and hold,
 a reading outside 9.6–12.6 V but inside that servo's programmed limits
 produces a live warning and a `servo_voltage` entry in `walk.json` under
 `warnings`. The trial continues on schedule. Cached copies of the same

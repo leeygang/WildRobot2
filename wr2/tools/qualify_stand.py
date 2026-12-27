@@ -448,7 +448,7 @@ class StandSequence:
 
     def setup_controls(self, report, tick):
         """Use the same permitted keys for the live controller and trace replay."""
-        from wr2.tools.qualify_walk import assess_stability, HOLD_TICKS
+        from wr2.tools.qualify_walk import assess_stability, STABILITY_TICKS
 
         if self.unverified:
             return (), "Standing targets unverified"
@@ -458,10 +458,10 @@ class StandSequence:
             return (), "Adjusting hips"
         if (
             self.last_adjustment is not None
-            and tick - self.last_adjustment <= HOLD_TICKS // 2
+            and tick - self.last_adjustment <= STABILITY_TICKS
         ):
             return (), "Settling for 0.5 s"
-        recent = report["ticks"][tick - HOLD_TICKS // 2 : tick]
+        recent = report["ticks"][tick - STABILITY_TICKS : tick]
         stability = assess_stability(
             dict(report, ticks=recent, joints=self.rows),
             self.build,

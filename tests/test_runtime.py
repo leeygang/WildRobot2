@@ -3372,10 +3372,14 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         tilted = (
             (fault == "tilt" and now > 10.2)
             or (fault == "walk_tilt" and now > 10.0 + (active_start + 5) * 0.02)
-            or (fault == "walk_return_tilt" and now > 10 + (active_start + 58) * 0.02)
+            or (
+                fault == "walk_return_tilt"
+                and tick >= active_start + qualify_walk.WALK_TICKS + 8
+            )
         )
+        hold_start = active_start + qualify_walk.WALK_TICKS + qualify_walk.RETURN_TICKS
         unsteady = (gap and fault == "walk_imu_moving") or (
-            fault == "walk_unstable_exit" and now > 10 + (active_start + 100) * 0.02
+            fault == "walk_unstable_exit" and tick >= hold_start
         )
         quat = np.array([0.0, 1.0, 0.0, 0.0] if tilted else [1.0, 0.0, 0.0, 0.0])
         if fault == "walk_imu_stalled":
@@ -3417,12 +3421,11 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                     -np.sin(pitch) * np.sin(roll),
                 ]
             )
-        return ImuReading(
-            quat,
-            np.array([0.0, 0.2, 0.0]) if unsteady else np.zeros(3),
-            now,
-            now,
-        )
+        rate = 0.2 if unsteady else 0.0
+        if fault == "walk" and tick >= hold_start:
+            # Large rebound during settling, then modest residual motion.
+            rate = 0.49 if tick < hold_start + 75 else 0.08
+        return ImuReading(quat, np.array([0.0, rate, 0.0]), now, now)
 
     imu.read = read
     backend = RealWorld(contract, build, workers=workers, imu=imu)
@@ -3884,7 +3887,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             assert len(result["ticks"]) == count
             assert stages["walk"]["status"] == "failed"
             assert stages["walk"]["completed_ticks"] == count - active_start
-            assert stages["walk"]["planned_ticks"] == 50
+            assert stages["walk"]["planned_ticks"] == 240
             assert "left_hip_roll" in stages["walk"]["reason"]
             assert "replay" not in stages
             assert all(
@@ -3981,7 +3984,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         elif fault == "walk_unstable_exit":
             assert result["execution_passed"] and not result["passed"]
             assert not result["stability"]["passed"]
-            assert result["stability"]["gyro_rms_rad_s"] > 0.05
+            assert result["stability"]["gyro_rms_rad_s"] > 0.10
             return
         elif fault == "walk_return_tilt":
             assert not result["passed"] and result["release_verified"]
@@ -4060,16 +4063,16 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 count * contract.control_period_s
             )
             assert result["ticks"][stage["start_tick"]]["phase"] == name
-        assert any("[walk] DONE  50/50 ticks, 1.00 s" in msg for msg in progress)
+        assert any("[walk] DONE  240/240 ticks, 4.80 s" in msg for msg in progress)
         assert result["phase_ticks"] == {
             "zero": zero_ticks,
             "verify_zero": 50,
             "prepare": 330,
             "verify": 50,
             "stand": 250,
-            "walk": 50,
+            "walk": 240,
             "return_stand": 25,
-            "hold_stand": 50,
+            "hold_stand": 100,
         }
         if fault == "walk_zero_retry":
             assert [r["joint"] for r in result["position_retries"]] == ["left_hip_roll"]
@@ -4091,11 +4094,19 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         assert result["walk_metrics"]["command"][0] == pytest.approx(speed)
         assert result["tempo"] == ("normal" if fault == "walk_custom" else "half")
         assert result["stability"]["passed"] and result["execution_passed"]
-        active = result["ticks"][-125:-75]
-        assert all("action" not in t for t in result["ticks"][-75:])
+        assert result["stability"]["window_ticks"] == 25
+        assert result["stability"]["gyro_limit_rad_s"] == 0.10
+        if fault == "walk":
+            assert result["stability"]["settling_ticks"] == 75
+            assert result["stability"]["settling_gyro_rms_rad_s"] == pytest.approx(0.49)
+            assert result["stability"]["gyro_rms_rad_s"] == pytest.approx(0.08)
+            assert not qualify_walk.assess_stability(result, build)["passed"]
+        stop = active_start + qualify_walk.WALK_TICKS
+        active = result["ticks"][active_start:stop]
+        assert all("action" not in t for t in result["ticks"][stop:])
         assert all(
             t["target_units"] == result["ticks"][active_start - 1]["target_units"]
-            for t in result["ticks"][-50:]
+            for t in result["ticks"][-qualify_walk.HOLD_TICKS :]
         )
         assert all(t["target_units"]["upper_body"][-1] == 503 for t in active)
         assert all(t["phase"] == "walk" for t in active)
@@ -4137,10 +4148,11 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 )
                 <= 13
             )
-            active_trace[63]["target_rad"][4] += 0.02
+            returning = active_trace[qualify_walk.WALK_TICKS + 13]
+            returning["target_rad"][4] += 0.02
             with pytest.raises(RuntimeError, match="Policy replay"):
                 qualify_stand.assess(saved, build, contract, walk_policy=policy)
-            active_trace[63]["target_rad"][4] -= 0.02
+            returning["target_rad"][4] -= 0.02
         if fault == "walk_displaced":
             saved["ticks"][zero_ticks - 1]["target_units"]["left_leg"][1] += 1
             with pytest.raises(RuntimeError, match="Unexpected standing target"):
@@ -4158,7 +4170,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             with pytest.raises(RuntimeError, match="EEPROM protection"):
                 qualify_stand.assess(saved, build, contract, walk_policy=policy)
             return
-        saved["ticks"][-77]["action"][2] += 0.1
+        saved["ticks"][stop - 2]["action"][2] += 0.1
         with pytest.raises(RuntimeError, match="Policy replay"):
             qualify_stand.assess(saved, build, contract, walk_policy=policy)
         return

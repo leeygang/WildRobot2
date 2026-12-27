@@ -132,7 +132,7 @@ def test_slower_supported_gait_and_stop():
 
     for delay, lag in ((0, 0), (1, 1), (2, 2), (3, 2)):
         trace = rollout(trial, qualify_walk.schedule(), delay, lag)
-        tail = trace[-qualify_walk.HOLD_TICKS // 2 :]
+        tail = trace[-qualify_walk.STABILITY_TICKS :]
         rms = np.sqrt(np.mean(tail[:, 2] ** 2))
         print(
             "delay/lag",
@@ -162,6 +162,6 @@ def test_slower_supported_gait_and_stop():
             initial = step(initial, home)
         for delay, lag in ((0, 0), (1, 1), (2, 2), (3, 2)):
             trace = rollout(trial, qualify_walk.schedule(), delay, lag)
-            tail = trace[-qualify_walk.HOLD_TICKS // 2 :]
+            tail = trace[-qualify_walk.STABILITY_TICKS :]
             assert np.isfinite(trace).all() and tail[:, 3:].all()
             assert np.sqrt(np.mean(tail[:, 2] ** 2)) <= 0.05

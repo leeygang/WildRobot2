@@ -461,6 +461,9 @@ def run(
                 action_delay_steps=0,
                 ticks=qualify_walk.WALK_TICKS,
                 phase_ticks=qualify_walk.PHASE_TICKS,
+                timing=qualify_walk.TRIAL_TIMING,
+                stability_ticks=qualify_walk.STABILITY_TICKS,
+                gyro_limit_rad_s=qualify_walk.WALK_EXIT_RATE_RAD_S,
                 phase_period_s=policy.gait_cycle_s,
                 tempo_divisor=policy.tempo_divisor,
                 max_target_step_deg=float(np.degrees(policy.max_target_step_rad)),
@@ -664,7 +667,7 @@ def run(
         print(
             f"Matched standing test {evidence['stand_session']}. Fit the overhead harness before confirming. "
             "WR2 will straighten its legs to calibrated zero before moving to standing. "
-            f"{policy.description} After one second of walking, WR2 will return to standing, hold for one second and release torque. Faults release torque immediately.",
+            f"{policy.description} {qualify_walk.TRIAL_TIMING} Faults release torque immediately.",
             flush=True,
         )
     if stand:
@@ -944,7 +947,7 @@ def main():
     motion.add_argument(
         "--walk",
         action="store_true",
-        help="After preflight, zero all 19 servos, verify standing and run 50 supported forward policy ticks",
+        help="After preflight, zero all 19 servos, verify standing and walk forward for 4.8 s with support",
     )
     parser.add_argument(
         "--speed",
