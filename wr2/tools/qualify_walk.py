@@ -21,7 +21,8 @@ from wr2.tools.servo_setup import STABLE_READINGS
 from wr2.tools.stand_feedback import MAX_TRACKING_UNITS
 
 WALK_TICKS = 50
-TEMPO_DIVISOR = 2
+TEMPO_DIVISORS = {"half": 2, "normal": 1}
+DEFAULT_TEMPO = "half"
 RETURN_TICKS = 25
 HOLD_TICKS = 50
 PHASE_TICKS = {
@@ -92,9 +93,19 @@ class WalkStages:
             )
 
 
-def command(c):
-    # Keep the command above the trained 0.05 TB m/s active threshold.
-    cmd = [0.06 * c.normalization_scale, 0.0, 0.0]
+def command(c, speed=None):
+    # Only the default is specified in ToddlerBot units. CLI values are physical.
+    forward = 0.06 * c.normalization_scale if speed is None else speed
+    # The Paper environment treats commands up to 1e-6 as stationary.
+    if not 1e-6 < forward <= c.command_upper[0]:
+        raise ValueError(
+            f"--speed must be above 0.000001 and at most {c.command_upper[0]:.8f} m/s"
+        )
+    # The actor receives float32. At the exact upper bound the nearest
+    # float32 can round outside the contract, so use its in-range neighbor.
+    if float(np.float32(forward)) > c.command_upper[0]:
+        forward = float(np.nextafter(np.float32(forward), np.float32(0)))
+    cmd = [forward, 0.0, 0.0]
     if (
         not math.isclose(c.control_period_s, 0.02)
         or np.any(np.asarray(cmd) < c.command_lower)
@@ -104,7 +115,34 @@ def command(c):
     return cmd
 
 
-def load_policy(bundle):
+class TrialPolicy(WalkPolicy):
+    """Keep the selected forward command and timing together across resets."""
+
+    def __init__(self, contract, actor, *, speed=None, tempo=DEFAULT_TEMPO):
+        if tempo not in TEMPO_DIVISORS:
+            raise ValueError("--tempo must be half or normal")
+        self.tempo = tempo
+        self.walk_command = command(contract, speed)
+        super().__init__(
+            contract, actor, action_delay_steps=0, tempo_divisor=TEMPO_DIVISORS[tempo]
+        )
+
+    @property
+    def description(self):
+        return (
+            f"Forward {self.walk_command[0]:.5f} m/s, {self.tempo} tempo, "
+            f"{self.gait_cycle_s:.2f} s phase period, "
+            f"up to {math.degrees(self.max_target_step_rad):.2f}° per tick."
+        )
+
+    @property
+    def speed_warning(self):
+        if self.walk_command[0] < 0.05 * self.contract.normalization_scale:
+            return "Below the forward training range for active walking. WR2 may step in place."
+        return None
+
+
+def load_policy(bundle, *, speed=None, tempo=DEFAULT_TEMPO):
     # ToddlerBot MJXPolicy uses the current action on real hardware. WalkPolicy
     # still builds the historical action features at the trained delay.
     try:
@@ -113,9 +151,7 @@ def load_policy(bundle):
         raise RuntimeError(
             "Run --walk with uv run --extra runtime for ONNX inference and replay"
         ) from exc
-    return WalkPolicy(
-        bundle.contract, actor, action_delay_steps=0, tempo_divisor=TEMPO_DIVISOR
-    )
+    return TrialPolicy(bundle.contract, actor, speed=speed, tempo=tempo)
 
 
 def protection_warning(exc, report, warn):
@@ -188,7 +224,7 @@ def schedule():
 def trial_step(policy, obs, phase, index):
     """One bounded step shared by the device, replay, mock and simulation."""
     if phase == "walk":
-        cmd = command(policy.contract)
+        cmd = policy.walk_command
         target, values = policy.step(obs, cmd)
         return target, dict(command=cmd, **values)
     # Freeze the last emitted target and smoothly reduce its offset from home.
@@ -288,7 +324,8 @@ def evidence(root, build, bundle, *, host=None):
     )
 
 
-def preview(c, report, rows, zero_steps, steps):
+def preview(policy, report, rows, zero_steps, steps):
+    c = policy.contract
     lines = [
         "SUPPORTED WALK. Use an overhead harness that can take the full weight at any moment.",
         "Support the torso upright over a level, nonslip surface. Allow full knee extension and forward travel.",
@@ -310,7 +347,7 @@ def preview(c, report, rows, zero_steps, steps):
         [
             f"Move all 19 servos to calibrated zero over {zero_steps * c.control_period_s:.2f}s, then verify for 1s.",
             f"After zero is verified, move to standing over {steps * c.control_period_s:.2f}s, verify for 1s and hold for 5s.",
-            f"Then {WALK_TICKS} policy ticks at 50 Hz, forward {command(c)[0]:.5f} m/s, experimental half tempo.",
+            f"Then {WALK_TICKS} policy ticks at 50 Hz. {policy.description}",
             "Ease back to standing over 0.5 s and hold for 1 s before torque release.",
             "The policy controls 12 leg joints. Waist and arms including ID 42 hold home.",
             f"While powered, readings outside {c.voltage_range_v[0]:g}–{c.voltage_range_v[1]:g} V warn.",
@@ -354,8 +391,6 @@ def active(
             f"Walking withheld. Unverified standing joints {report['unverified_joints']}"
         )
     c = backend.contract
-    report["walk_command"] = command(c)
-    report["tempo_divisor"] = policy.tempo_divisor
     report["action_delay_steps"] = policy.action_delay_steps
     period = c.control_period_s
     deadline = period + backend.build.config["timing"]["max_cycle_overrun_s"]
@@ -363,11 +398,7 @@ def active(
     ticks = report["ticks"]
     for phase, index in schedule():
         if index == 0:
-            detail = (
-                f"Forward {report['walk_command'][0]:.5f} m/s, half tempo."
-                if phase == "walk"
-                else ""
-            )
+            detail = policy.description if phase == "walk" else ""
             stages.begin(phase, PHASE_TICKS[phase], detail)
         start = clock()
         if start - ticks[-1]["tick_s"] > deadline:
@@ -495,7 +526,7 @@ def physical_review(report, status):
 def verify(report, build, policy):
     """Recompute the policy and servo mapping from recorded feedback after release."""
     c = policy.contract
-    cmd = command(c)
+    cmd = policy.walk_command
     ticks = report["ticks"][-sum(PHASE_TICKS.values()) :]
     timing = build.config["timing"]
     deadline = c.control_period_s + timing["max_cycle_overrun_s"]
@@ -503,8 +534,8 @@ def verify(report, build, policy):
     if (
         report["walk_command"] != cmd
         or report["action_delay_steps"] != 0
-        or report["tempo_divisor"] != TEMPO_DIVISOR
-        or policy.tempo_divisor != TEMPO_DIVISOR
+        or report["tempo_divisor"] != policy.tempo_divisor
+        or report.get("tempo", DEFAULT_TEMPO) != policy.tempo
     ):
         raise RuntimeError("Incorrect walking profile")
     policy.reset()

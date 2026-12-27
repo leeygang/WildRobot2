@@ -359,7 +359,9 @@ def main():
     parser.add_argument("--log", type=Path)
     parser.add_argument(
         "--walk-preflight",
-        action="store_true",
+        nargs="?",
+        const="half",
+        choices=("half", "normal"),
         help="Use the supported walk profile for read-only timing",
     )
     parser.add_argument(
@@ -387,7 +389,9 @@ def main():
             )
         from wr2.tools.qualify_walk import load_policy
 
-        policy = load_policy(bundle)
+        if any(args.command[1:]):
+            parser.error("--walk-preflight requires a forward-only command")
+        policy = load_policy(bundle, speed=args.command[0], tempo=args.walk_preflight)
     else:
         policy = WalkPolicy(
             bundle.contract, OnnxPolicy(bundle), action_delay_steps=delay

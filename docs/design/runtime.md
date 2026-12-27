@@ -671,6 +671,32 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
   --host wrdev.local --walk --dry-run
 ```
 
+Use `--speed` for forward travel in **physical m/s** and `--tempo` for
+stepping rhythm. Both are optional and only apply to `--walk`. This
+preview requests 4.5 cm/s at half tempo.
+
+```bash
+uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
+  --host wrdev.local --walk --speed 0.045 --tempo half --dry-run
+```
+
+Omitting `--speed` keeps the scaled 0.06 ToddlerBot m/s default, about
+0.04984 m/s on WR2. Explicit speeds need no scaling. The restored 40M
+bundle accepts forward walking commands above 0.000001 m/s up to
+approximately 0.16612 m/s. Below 0.04153 m/s, the launcher warns that
+WR2 may step in place. These are policy inputs. Actual travel depends
+on the robot and floor, and the full range has not been tested on WR2.
+
+| Tempo | Phase period | History spacing | Maximum joint target change per tick |
+|---|---:|---:|---:|
+| `half` (default) | 1.20 s | 40 ms | 3.12° |
+| `normal` | 0.60 s | 20 ms | 6.48° |
+
+Both run the feedback and inference loop at 50 Hz. The same speed and
+tempo apply to the preview, read-only workload, powered trial and replay.
+Check them in the prompt before confirming. The Mac records the selection
+in `manifest.json` and the Pi records `walk_command` and `tempo` in `walk.json`.
+
 For the attended trial, use a clear, level, nonslip floor. Secure the head
 and neck at home. Support the torso upright, stop other controllers,
 power the servo buses and leave torque off. You do not need to position
@@ -711,9 +737,8 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
    second and holds for five. All phases proceed automatically.
 4. The Pi resets the policy history and runs the twelve leg outputs,
    including left hip roll, for 50 ticks at 50 Hz. The seven upper-body
-   servos including ID 42 hold home. The new command is **0.04984 m/s**
-   forward, zero lateral and zero yaw. Each target can change by at most
-   13 encoder units (3.12°) per tick.
+   servos including ID 42 hold home. The selected forward speed is applied
+   with zero lateral and yaw commands.
 5. On a normal finish, the Pi ends network control and eases the last
    joint targets back to the bent-knee standing pose over 25 ticks
    (0.5 s) using a cubic smoothstep. It holds home for 50 ticks (1 s)
@@ -786,7 +811,7 @@ motion starts at the measured pose. WR2 also verifies calibrated zero.
 [ToddlerBot checks recent commands before switching away from walking](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/policies/walk.py).
 WR2 checks the measured stance and asks about the physical result as well.
 
-The supported trial scales a 0.06 m/s ToddlerBot command by 0.8306.
+By default the supported trial scales a 0.06 m/s ToddlerBot command by 0.8306.
 This stays above the training command threshold of 0.05 ToddlerBot m/s.
 Reducing the command alone shortened steps without reducing their frequency
 in simulation. The experimental trial keeps the latest feedback and 50 Hz
