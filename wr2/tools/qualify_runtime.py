@@ -531,7 +531,7 @@ def run(
         print(
             "Fit the overhead harness. WR2 will move to calibrated zero, then bend at both hips to test a forward stance. "
             "No steps. After 5 s, torque stays ON for your digital level entry. "
-            "The harness must catch WR2 on entry, q or any fault.",
+            "Torque stays ON for a requested retry. The harness must catch WR2 on capture, q or any fault.",
             flush=True,
         )
     if walk:

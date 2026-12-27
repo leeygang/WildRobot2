@@ -1922,6 +1922,27 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         assert not yaml.safe_load(path.read_text())["timing"]["qualified"]
 
 
+def test_stand_keeps_an_existing_gc_pause_on_error(monkeypatch):
+    import gc
+    from wr2.tools import qualify_delivery, qualify_stand
+
+    def fail(*args, **kwargs):
+        assert not gc.isenabled()
+        raise RuntimeError("startup failure")
+
+    monkeypatch.setattr(qualify_stand, "exercise", fail)
+    backend = SimpleNamespace(workers={}, close=lambda: None)
+    enabled = gc.isenabled()
+    try:
+        gc.disable()
+        report = qualify_delivery.run_check(backend, None, {}, stand=True)
+        assert report["errors"] == ["startup failure"]
+        assert not gc.isenabled()
+    finally:
+        if enabled:
+            gc.enable()
+
+
 @pytest.mark.parametrize(
     "request_motion, passed, launch",
     [
@@ -2662,6 +2683,10 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "walk_imu_active",
         "walk_imu_handoff",
         "walk_measure",
+        "walk_measure_gc",
+        "walk_measure_encoder_delay",
+        "walk_measure_encoder_stalled",
+        "walk_measure_late_level",
         "walk_measure_backward",
         "walk_measure_too_far",
         "walk_measure_unsteady",
@@ -2694,6 +2719,7 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
     ],
 )
 def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
+    import gc
     import yaml
     from wr2.tools import qualify_delivery, qualify_stand, qualify_walk
     from wr2.policies.run_policy import json_value
@@ -2754,7 +2780,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                         self.pos[i] = 659
 
         def start(self):
-            pass
+            self.gc_at_start = gc.isenabled()
 
         def snapshot(self):
             n = len(self.pos)
@@ -2772,6 +2798,19 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 )
             )
             stamps = np.full(n, now - int(stale))
+            if (
+                fault in ("walk_measure_encoder_delay", "walk_measure_encoder_stalled")
+                and self.armed
+                and len(self.delivery_trace) == active_start + 11
+                and self.motors[0].name == "right_hip_pitch"
+            ):
+                if not hasattr(self, "gap_start"):
+                    self.gap_start = now
+                if (
+                    now - self.gap_start < 0.005
+                    or fault == "walk_measure_encoder_stalled"
+                ):
+                    stamps[2] = self.gap_start - 0.11266
             health = np.tile([28.0, 12.0, float(self.armed)], (n, 1))
             # ID 10 in run 20261226_022025_678405 had a cached reading
             # 103.39 ms old during the hold. Keep that timestamp as it ages.
@@ -2983,6 +3022,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
 
         def join(self):
             self.closed = True
+            self.gc_at_join = gc.isenabled()
             if fault in ("unload", "walk_torque_unverified_release"):
                 raise RuntimeError("Unload unverified")
             if fault == "missing_command":
@@ -3021,6 +3061,24 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         # One host pause at hold tick 247, matching the rejected 53.89 ms age
         # from session 20261227_015307_252764. No command is sent while waiting.
         tick = len(workers["left_leg"].delivery_trace or [])
+        if fault == "walk_measure_gc" and tick == active_start + 10:
+            # 20261227_044204_775272: after a 46.7 ms GC pause a buffered
+            # report passed the 50 ms check but was still older than 20 ms.
+            if not hasattr(imu, "before_gc"):
+                imu.before_gc = now - 0.010
+                now = imu.before_gc
+                clock.now = now + 0.051358
+            elif now - imu.before_gc < 0.055:
+                now = imu.before_gc + 0.005
+            elif not hasattr(imu, "hold_gap"):
+                imu.hold_gap = dict(
+                    gap_s=now - imu.before_gc - 0.005,
+                    sample_s=now,
+                    sample_count=round(200 * now),
+                )
+        if fault == "walk_measure_late_level" and tick == active_start + 80:
+            clock.now += 0.022
+            now = clock.now
         stale_at = {"walk_imu_ramp": 25, "walk_imu_active": active_start + 2}.get(
             fault, active_start - 3
         )
@@ -3161,19 +3219,24 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         i = len(workers["left_leg"].delivery_trace) - active_start
         if i == 2:
             return "0.8"  # Missing sign. Must keep holding.
-        if i < 80:
+        # Outlast the previous 66.7 s level wait that tripped the command watchdog.
+        ready_at = 4500 if fault == "walk_measure_gc" else 80
+        if i < ready_at:
             return None
-        assert i == 80
+        assert i == ready_at or (fault == "walk_measure_late_level" and i == 81)
         if fault == "walk_measure_quit":
             return "q"
         if fault == "walk_measure_disconnect":
             raise EOFError("Level terminal closed")
         imu.entered = clock.now
+        if fault == "walk_measure_late_level" and i == 80:
+            return "-3.0"
         if fault in ("walk_measure_mismatch", "walk_measure_backward"):
             return "-3.0"
         return "+2.7"
 
     progress = []
+    gc_before = gc.isenabled()
     result = qualify_delivery.run_check(
         backend,
         policy if walk and not measure else None,
@@ -3195,6 +3258,12 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         sleep=lambda dt: setattr(clock, "now", clock.now + dt),
     )
     assert all(w.closed and not w.armed for w in workers.values())
+    assert gc.isenabled() == gc_before
+    if "cyclic_gc_deferred" in result:
+        assert all(
+            not getattr(w, "gc_at_start", False) and not w.gc_at_join
+            for w in workers.values()
+        )
     assert not backend.armed and not build.timing_qualified
     assert yaml.safe_load(path.read_text()) == config
     if not walk:
@@ -3225,19 +3294,56 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 "walk_measure_disconnect",
                 "walk_measure_stuck",
                 "walk_measure_stale",
+                "walk_measure_encoder_stalled",
             ):
                 assert not result["passed"] and "level_comparison" not in result
+                if fault != "walk_measure_quit":
+                    assert result["fault"]["stage"] == "level"
+                if fault == "walk_measure_encoder_stalled":
+                    assert (
+                        result["shutdown_requested_s"] - workers["right_leg"].gap_start
+                        <= 0.0211
+                    )
                 assert {
                     "walk_measure_quit": "cancelled",
                     "walk_measure_disconnect": "terminal closed",
                     "walk_measure_stuck": "IMU did not advance",
                     "walk_measure_stale": "Stale encoder feedback",
+                    "walk_measure_encoder_stalled": "Stale encoder feedback",
                 }[fault] in result["errors"][0]
                 return
             assert result["execution_passed"] and result["release_verified"], result[
                 "errors"
             ]
-            assert result["passed"] == (fault == "walk_measure")
+            assert result["passed"] == (
+                fault
+                in (
+                    "walk_measure",
+                    "walk_measure_gc",
+                    "walk_measure_late_level",
+                    "walk_measure_encoder_delay",
+                )
+            )
+            if fault == "walk_measure_gc":
+                wait = result["imu_hold_wait"]
+                assert result["hold_ticks"] == 250 + 4500 + 1
+                assert (
+                    result["level_comparison"]["submitted_s"] - wait["checked_s"] > 89
+                )
+                assert wait["age_s"][0] == pytest.approx(0.051358)
+                assert wait["skipped_polls"] >= 1
+                assert 0.020 < wait["last_skipped_age_s"] < 0.050
+                assert (
+                    wait["sample_count"]
+                    < wait["last_skipped_count"]
+                    < result["imu_hold_recovery"]["sample_count"]
+                )
+                assert result["imu_hold_recovery"]["recovered_s"] - imu.before_gc < 0.07
+            if fault == "walk_measure_encoder_delay":
+                assert any(w["kind"] == "encoder_recovered" for w in result["warnings"])
+            if fault == "walk_measure_late_level":
+                assert any(w["kind"] == "level_retry" for w in result["warnings"])
+                assert result["level_comparison"]["level_pitch_deg"] == 2.7
             assert result["stability"]["passed"] == (fault != "walk_measure_unsteady")
             pair = result["level_comparison"]
             assert pair["within_tolerance"] == (fault != "walk_measure_mismatch")

@@ -366,7 +366,8 @@ def preview(c, policy, report, rows, zero_steps, steps):
             [
                 "Keep both soles flat. Avoid pulling the torso forward, backward or sideways.",
                 "Secure the digital level on a fixed shoulder pad before motion, front to back, in absolute mode.",
-                "No steps. After 5 s, torque stays ON until you enter the reading or q and press Enter.",
+                "No steps. After 5 s, torque stays ON for your reading and any requested retry.",
+                "Successful capture releases torque. Type q and press Enter to release without measuring.",
                 "Keep hands clear. The harness must catch WR2 immediately after entry or on any fault.",
             ]
         )

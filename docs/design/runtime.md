@@ -710,7 +710,10 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
    | Backward, front higher than back | `-0.8` |
    | Horizontal | `0` |
 
-   Invalid input keeps torque on and prompts again. **Torque releases
+   Invalid input keeps torque on and prompts again. A `level_retry` warning
+   means the Pi discarded a late pairing while fresh feedback confirmed
+   the pose was still stationary. **Torque remains on.** Enter a new reading
+   or type `q` and press Enter. **Torque releases
    after capture, on `q` followed by Enter, or on a fault.** The Pi
    continues checking feedback at 50 Hz throughout the wait. Use the
    physical cutoff for emergencies.
@@ -741,6 +744,34 @@ targets under `forward_pose`. Keep harness loading consistent between trials.
 `--stand`, `--walk`, servo zeros and IMU calibration stay unchanged. The
 walking policy still starts from its trained home. Its first command from
 the new pose needs separate testing against the step limits.
+
+#### How to diagnose an interrupted standing measurement
+
+Check `stages`, `fault`, `warnings`, `shutdown_complete` and
+`release_verified`. A failed qualification can mean the pose was outside
+the target band even when motion ran to completion. These paths cover
+the Mac launcher, Pi control loop and both replays for `--measure-stand`.
+
+| Stage | What happens |
+|---|---|
+| Launch and read-only preflight | The launcher withholds the powered test on a deployment, connection, configuration, calibration, evidence, policy, timing, feedback, logging or shutdown failure. The read-only stage must finish all 1,500 ticks with no servo commands. |
+| Startup and confirmation | A busy port, invalid EEPROM limits, missing initial feedback, torque already on, an unreachable target, a changed starting pose or missing `MEASURE` confirmation blocks arming. A partial arm or failed torque verification invokes cleanup. |
+| Zero and standing ramps | Isolated tracking problems and interrupted queries generate warnings and bounded retries. The controller withholds standing if zero cannot be verified. Travel outside installed limits stops the trial. An unverified standing endpoint prevents a pass even if angles were recorded. |
+| Fixed standing pose | One short IMU interruption can recover under the [stationary hold rules](#standing-orientation-and-imu-recovery-before-walking). For a partial encoder delay, the Pi can wait one 20 ms period for all encoders to meet their original age limits. No target advances during the wait. Success logs `encoder_recovered`. Entire-bus staleness, invalid timestamps and persistent staleness still stop the trial. |
+| Level entry | Early or malformed input prompts again. A valid reading needs a new IMU sample within 20 ms. A late, fresh reading can trigger a new prompt. Failure to advance, loss of reliable feedback or motion during recovery triggers release. |
+| All powered stages | An ordinary operating-voltage excursion warns. EEPROM voltage violations, overtemperature, unexpected torque loss, missing health data, invalid observations, excessive tilt and worker faults trigger release. Delivery and command watchdogs, queue integrity checks and movement verification still apply. |
+| Operator and connection | Successful capture, `q` and Enter, Ctrl-C, terminal EOF, hangup or termination request end the powered run. Disconnect detection depends on SSH and the OS. Keep the harness and physical cutoff ready. |
+| Release and result review | The Pi stops workers and verifies unload before replay. If release is unconfirmed, secure WR2 and cut power. Report transfer, evidence, schedule, command trace, stability, pitch or digital agreement failures can prevent qualification after release. |
+
+Two Pi traces showed generation-2 Python garbage collection interrupting
+control. Session `20261227_043401_059255` recorded a 112.77 ms pause and a
+100 ms command watchdog fault. Session `20261227_044204_775272` recorded a
+46.72 ms pause, a 51.36 ms IMU age and an early exit during recovery.
+The Pi now [defers automatic cyclic collection](https://docs.python.org/3/library/gc.html#gc.disable)
+from before worker startup through hardware cleanup for `--stand`,
+`--measure-stand` and `--walk`. It restores the previous setting even on
+failure. Normal reference counting continues. The trace remains in memory
+until release, so stay at the terminal and finish or quit promptly.
 
 ### 5. Supported walking policy test from the Mac
 
@@ -862,6 +893,10 @@ on the first sample after an acquisition gap. A second gap, motion during
 recovery, or an expired deadline ends the trial.
 
 `imu_hold_wait` records the rejected reading when the controller had to wait.
+An intermediate reading older than 20 ms but within 50 ms can pass the
+normal freshness check while still being too old for recovery. The controller
+skips it and checks again within the original deadline. `skipped_polls`
+counts retries that returned data which failed the recovery freshness check.
 `imu_hold_recovery` records the new reading even if the worker recovered
 between control ticks. Both the Pi and Mac check the recorded recovery.
 The first walking command requires another new sample at most 20 ms old.
