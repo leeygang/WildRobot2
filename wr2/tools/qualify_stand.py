@@ -45,10 +45,9 @@ STAND_SECONDS = 5.0
 FORWARD_HIP_COUNTS = 22
 FORWARD_PITCH_DEG = (2.0, 3.0)
 LEVEL_PROMPT = (
-    "Torque ON. Read the absolute level along the fixed shoulder pad, front to back.\n"
-    "FRONT LOWER = 3.0 forward or +3.0. FRONT HIGHER = 3.0 backward or -3.0. "
-    "Use 0 for level. Check the physical slope, since some arrows show which end to raise.\n"
-    "Enter the current reading while steady, or q to quit. Torque releases after capture or quit."
+    "Torque ON. Enter signed pitch in degrees, then press Enter.\n"
+    "+0.8 forward (front lower) | -0.8 backward (front higher) | 0 level | q quit\n"
+    "Torque releases after capture or quit."
 )
 
 
@@ -735,17 +734,10 @@ def poll_level_input():
 
 
 def parse_level(text):
-    fields = text.lower().split()
-    if len(fields) not in (1, 2):
-        raise ValueError
-    number = fields[0].removesuffix("°")
+    number = text.strip().removesuffix("°")
     value = float(number)
     if not -90 <= value <= 90:
         raise ValueError
-    if len(fields) == 2:
-        if number.startswith(("+", "-")) or fields[1] not in ("forward", "backward"):
-            raise ValueError
-        return value if fields[1] == "forward" else -value
     if value and not number.startswith(("+", "-")):
         raise ValueError
     return value
@@ -767,7 +759,9 @@ def _level_input(poll, ready, stages, clock):
         return dict(pitch_deg=parse_level(line), submitted_s=submitted)
     except ValueError:
         if stages.send:
-            stages.send("Invalid reading. " + LEVEL_PROMPT)
+            stages.send(
+                "Invalid reading. Use + for forward or - for backward.\n" + LEVEL_PROMPT
+            )
         return None
 
 

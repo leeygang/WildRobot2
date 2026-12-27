@@ -701,14 +701,14 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
 3. WR2 moves to calibrated zero, verifies it, moves to the forward stance
    and verifies it. **Torque stays on after five seconds.** Keep hands clear
    and stay at the terminal. The powered test never takes a step.
-4. Wait for **[level]**. Watch the steady display while typing the angle
-   and direction on one line, then press Enter. Use the physical slope.
+4. Wait for **[level]**. Enter the signed angle in degrees and press Enter.
+   Include the sign for every nonzero reading. Omit direction words.
 
-   | Shoulder pad slope | Example entry | Signed alternative |
-   |---|---|---|
-   | Front lower than back | `3.0 forward` | `+3.0` |
-   | Front higher than back | `3.0 backward` | `-3.0` |
-   | Horizontal | `0` | `0` |
+   | Shoulder pad slope | Type |
+   |---|---|
+   | Forward, front lower than back | `+0.8` |
+   | Backward, front higher than back | `-0.8` |
+   | Horizontal | `0` |
 
    Invalid input keeps torque on and prompts again. **Torque releases
    after capture, on `q` followed by Enter, or on a fault.** The Pi

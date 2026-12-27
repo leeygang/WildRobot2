@@ -2187,19 +2187,27 @@ def test_level_input_is_nonblocking_and_requires_direction(monkeypatch):
         os.fdopen(master, "wb", buffering=0) as remote,
     ):
         monkeypatch.setattr(sys, "stdin", terminal)
-        remote.write(b"3.0 back")
+        remote.write(b"-0.")
         assert poll_level_input() is None
-        remote.write(b"ward\n")
-        assert parse_level(poll_level_input()) == -3
+        remote.write(b"8\n")
+        assert parse_level(poll_level_input()) == -0.8
         remote.write(b"Q\n")
         assert poll_level_input() == "q"
         remote.write(b"\x04")
         with pytest.raises(EOFError):
             poll_level_input()
-    for text in ("+2.5", "2.5 forward", "2.5° FORWARD"):
-        assert parse_level(text) == 2.5
+    assert parse_level("+0.8") == 0.8 and parse_level("+2.5°") == 2.5
     assert parse_level("-3.1") == -3.1 and parse_level("0") == 0
-    for text in ("", "2.5", "nan", "+inf", "3 right", "-3 forward", "+99"):
+    for text in (
+        "",
+        "0.8",
+        "nan",
+        "+inf",
+        "3 backward",
+        "2.5 forward",
+        "-3 forward",
+        "+99",
+    ):
         with pytest.raises(ValueError):
             parse_level(text)
 
@@ -3152,7 +3160,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         assert measure and all(worker.armed for worker in workers.values())
         i = len(workers["left_leg"].delivery_trace) - active_start
         if i == 2:
-            return "3"  # Missing direction. Must keep holding.
+            return "0.8"  # Missing sign. Must keep holding.
         if i < 80:
             return None
         assert i == 80
@@ -3162,8 +3170,8 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             raise EOFError("Level terminal closed")
         imu.entered = clock.now
         if fault in ("walk_measure_mismatch", "walk_measure_backward"):
-            return "3.0 backward"
-        return "2.7 forward"
+            return "-3.0"
+        return "+2.7"
 
     progress = []
     result = qualify_delivery.run_check(
@@ -3208,7 +3216,10 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             assert result["release_verified"] and any(
                 "[level] START" in msg for msg in progress
             )
-            assert any("Invalid reading" in msg for msg in progress)
+            assert any(
+                "Invalid reading" in msg and "+0.8" in msg and "-0.8" in msg
+                for msg in progress
+            )
             if fault in (
                 "walk_measure_quit",
                 "walk_measure_disconnect",
