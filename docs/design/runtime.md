@@ -654,6 +654,45 @@ The test records both sessions in `stand.json` under `delivery_session`
 and `delivery_review`. It never repeats the powered delivery stroke or
 changes authorization for walking.
 
+### Measure the standing pose before taking a step
+
+Use the walking trial's overhead harness and level, nonslip floor. The
+suspended `--stand` test leaves the feet clear of the floor, so its angles
+can reflect the support. For a comparable loaded measurement, place both
+soles flat and keep the harness from pulling WR2 in any direction. It must
+be able to catch the robot's full weight immediately. Keep the power cutoff
+in reach and resolve any power or wiring faults first.
+
+From the Mac, run
+
+```bash
+uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
+  --host wrdev.local --measure-stand --diagnose-timing
+```
+
+1. The Mac and Pi check the latest passing suspended stand and run the same
+   1,500 read-only ticks as walking. The Pi discards the policy outputs.
+2. Review the positions and clear the limb path through full knee extension.
+   Type **MEASURE** to authorize this one trial. Press Enter to cancel.
+3. WR2 moves to calibrated zero, verifies it, moves to the walking start
+   pose and verifies it. Keep hands clear. The Pi measures the torso during
+   the five-second hold. **Torque releases immediately after the hold or on
+   a fault.** The powered test never takes a step.
+
+The Mac saves `results/runtime/qualification/<session>/standing_orientation.json`.
+The `standing_orientation` section reports the mean and standard deviation
+of pitch and roll over the last 50 hold ticks. Each distinct IMU sample
+counts once. The signed change is the last second's mean minus the first
+second's mean. Negative pitch means backward, positive pitch forward.
+Positive roll means right, negative roll left. A negative pitch change
+means WR2 leaned farther back over the hold.
+
+The existing final half-second stability check still applies. A steady
+lean can pass that check. Compare the angles across trials with similar
+harness loading. Record any visible contact or pull from the harness.
+The IMU alone cannot tell whether that lean caused a fall. This measurement
+leaves the walking qualification and IMU calibration unchanged.
+
 ### 5. Supported walking policy test from the Mac
 
 **Fit an overhead harness that can take WR2's full weight immediately.**
