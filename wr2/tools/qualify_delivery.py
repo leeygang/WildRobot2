@@ -792,7 +792,7 @@ def run_check(
                     not measure_stand
                     or setup_stand
                     or (
-                        report["pitch_in_range"]
+                        report["pitch_in_range"] is not False
                         and report["level_comparison"]["within_tolerance"]
                     )
                 )

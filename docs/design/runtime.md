@@ -713,8 +713,8 @@ torque before the motion prompt. Keep hands clear throughout.
    and saving. Inputs during movement or settling are discarded. Press
    `q` and Enter at any time to release without saving.
    Servo travel limits and the independent fall cutoff (`timing.max_tilt_rad`)
-   still apply. The 5° qualification check remains in `--measure-stand` and
-   the walking trial's final hold.
+   still apply. The walking trial reports torso tilt separately from
+   stillness and joint tracking.
 
 The Mac replays the Pi's `standing_setup.json` before installing a saved
 pose. Both machines store `wr2/descriptions/wr2/standing_pose.json` with
@@ -727,13 +727,45 @@ New training runs use the saved stance for the grounded reset, standing
 reference, observation home and action center. Existing actors keep the
 input normalization and action center recorded in their bundles. Runtime
 starts and returns at the saved targets and limits the first policy step
-from that pose. Repeat suspended standing with the saved pose before
-supported walking. Saving alone does not qualify a walking trial.
+from that pose. The launcher replays the latest matching setup and its
+original suspended stand before offering a supported walk. A changed
+or unverified setup cannot authorize a walk.
+
+### Compare standing poses in MuJoCo
+
+On the Mac, run these commands from the repository root. They use the
+local restored 40M bundle, the servo calibration and `standing_pose.json`.
+No SSH or hardware is used.
+
+```bash
+uv run --extra sim python -m wr2.tools.compare_standing
+open results/runtime/standing_comparison/comparison.png
+uv run --extra sim mjpython -m wr2.tools.compare_standing --view
+```
+
+The [one-time macOS setup](wr2_stance_diagnostic_20261018.md#one-time-macos-library-setup-for-uvs-standalone-python)
+applies if a fresh uv environment cannot load libpython. In the viewer, press
+**1** for the original policy home, **2** for the untuned forward stance,
+or **3** for the saved pose. The camera stays fixed when switching poses.
+The PNG compares all three at the same scale. The adjacent `metrics.json`
+contains the numeric results.
+
+Each simulation holds the position targets in `scene.xml` with a free base
+on level ground for five seconds. The measurements average the last
+second. The torso angle comes from the torso quaternion. The whole-body
+center of mass includes every body under the torso. Its forward offset is
+relative to the midpoint of the two foot-center sites. Rear and front
+margins are horizontal distances to the rearmost and foremost loaded
+contact points. These static margins do not measure dynamic balance.
+
+See [the saved-pose evaluation](wr2_stance_655_364.md) before using this
+pose for training or interpreting a first-step warning.
 
 ### Measure the standing pose before taking a step
 
-`--measure-stand` tests the saved stance with a **+2° to +3° torso pitch**
-goal. With no saved stance it changes only the two hip pitch targets during the ramp from
+`--measure-stand` checks the saved stance against the digital level.
+The +2° to +3° pitch goal applies only to the fallback pose when there
+is no saved stance. That pose changes only the two hip pitch targets during the ramp from
 calibrated zero to standing. The pose remains fixed during the hold.
 Check the targets on the Pi confirmation screen before enabling torque.
 
@@ -819,14 +851,12 @@ Positive roll means right, negative roll left. A negative pitch change
 means WR2 leaned farther back over the hold.
 
 For a verified stance the level comparison must agree within 1°,
-the final 50-tick mean pitch must be in range
-(`pitch_in_range`), the final half-second must pass the stability check,
+the final half-second must pass the stability check,
 and the full motion, replay and torque release must pass. A partial recording
 can show the lean without qualifying the pose. The report saves the tested
 targets under `forward_pose`. Keep harness loading consistent between trials.
-`--stand`, `--walk`, servo zeros and IMU calibration stay unchanged. The
-walking policy still starts from its trained home. Its first command from
-the new pose needs separate testing against the step limits.
+The measurement leaves the saved pose, servo zeros and IMU calibration
+unchanged. A saved pose has no required pitch band (`pitch_in_range` is null).
 
 #### How to diagnose an interrupted standing measurement
 
@@ -936,9 +966,10 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
   --host wrdev.local --walk --diagnose-timing
 ```
 
-1. The Mac and Pi independently replay the latest passing stand for this
-   robot. A newer failed stand blocks the test. They check the same
-   `stand.json` digest, policy artifacts, hardware configuration,
+1. The Mac and Pi independently replay the latest standing record for this
+   robot. A newer failed record blocks the test. A saved setup must match
+   the installed joint targets and its underlying suspended stand. Both
+   hosts check the same evidence digest, policy artifacts, hardware configuration,
    verified endpoints, command trace and torque release. The
    launcher publishes the committed revision and repeats 1,500 read-only
    ticks at the forward command with the strict walking checks. All IMU
@@ -977,8 +1008,9 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
 
 #### Standing orientation and IMU recovery before walking
 
-WR2 holds the trained joint positions for five seconds. There is no active
-torso balance correction during this hold. A level torso is the nominal pose.
+WR2 holds the saved standing targets for five seconds, falling back to the
+trained home if no pose is saved. There is no active torso balance correction
+during this hold.
 The final 50 available standing ticks contribute to `standing_orientation`
 in `walk.json`, including when a trial stops early. Negative pitch means
 backward lean. Compare it with the [front-to-back digital level
@@ -1078,10 +1110,12 @@ does not authorize general walking or change `timing.qualified`.
 | Check | Requirement | Record |
 |---|---|---|
 | Execution | Fresh preflight, verified starting poses, all commands replayed, no safety stop, torque release verified | `walk.json` → `execution_passed` |
-| Final stance | Last 25 ticks of hold within 5° of upright, RMS gyro magnitude ≤0.05 rad/s and verified home positions | `walk.json` → `stability` |
+| Final stance | Last 25 ticks of hold with RMS gyro magnitude ≤0.05 rad/s and verified standing targets | `walk.json` → `stability` |
 | Physical walking | Operator saw alternating steps, net forward progress and a stable finish without slipping, falling or harness support before release | `walk_review.json` → `operator_confirmed` |
 
-The final stance thresholds are provisional commissioning criteria.
+The report compares the mean torso pitch over the last 25 ticks of each
+standing hold. Pitch and tilt are diagnostic. The independent fall cutoff
+remains active throughout the trial.
 At the endpoint, each joint needs three distinct encoder readings.
 At least two must be within five units of home. ID 42 and the reviewed
 joint require all three. These checks score the recorded hold after release.

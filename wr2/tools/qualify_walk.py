@@ -13,6 +13,7 @@ from wr2.policies.walk import WalkPolicy, torso_euler
 from wr2.sensing.icm45686_imu import STILL_RATE_RAD_S
 from wr2.sim.interface import RobotObservation
 from wr2.sim.real_world import HardwareBuild, ServoVoltageError
+from wr2.sim.standing_pose import validate_pose
 from wr2.tools.qualify_delivery import (
     RIGHT_ELBOW,
     TOLERANCE,
@@ -143,6 +144,26 @@ class TrialPolicy(WalkPolicy):
     def speed_warning(self):
         if self.walk_command[0] < 0.05 * self.contract.normalization_scale:
             return "Below the forward training range for active walking. WR2 may step in place."
+        return None
+
+    @property
+    def stance_warning(self):
+        c = self.contract
+        center = np.asarray(c.action_center_rad)
+        low = self.quantize(center - c.action_scale_rad)
+        high = self.quantize(center + c.action_scale_rad)
+        target = self.quantize(self.standing_target)
+        outside = [
+            c.actuator_names[i]
+            for i in c.active_indices
+            if not low[i] <= target[i] <= high[i]
+        ]
+        if outside:
+            return (
+                "The saved stance is outside this actor's target range for "
+                + ", ".join(outside)
+                + ". Expect a change in posture at the first step."
+            )
         return None
 
 
@@ -314,8 +335,12 @@ def evidence(root, build, bundle, *, host=None, measure_stand=False):
     """Replay the latest stand independently on each machine before offering motion."""
     from wr2.tools.qualify_stand import assess
 
-    for path in sorted(root.glob("*/stand.json"), reverse=True):
+    records = list(root.glob("*/stand.json"))
+    if not measure_stand and build.standing_pose_rad is not None:
+        records.extend(root.glob("*/standing_setup.json"))
+    for path in sorted(records, reverse=True):
         session = path.parent
+        setup = path.name == "standing_setup.json"
         if host is None:
             prior = json.loads((session / "bundle/manifest.json").read_text())
         else:
@@ -350,11 +375,33 @@ def evidence(root, build, bundle, *, host=None, measure_stand=False):
                 f"Standing session {session.name} did not pass with verified release"
             )
         recorded = HardwareBuild.load(session / "motors.yml", bundle.contract)
-        if not measure_stand and recorded.standing_pose_rad != build.standing_pose_rad:
+        if setup:
+            # A tuning run must trace back to the current mechanical check.
+            # Replay it from its original pose, before the tuned file existed.
+            parent = evidence(root, build, bundle, host=host, measure_stand=True)
+            if any(stand.get(k) != v for k, v in parent.items()):
+                raise ValueError("Saved setup does not match its standing evidence")
+            assess(
+                stand, recorded, bundle.contract, measure_stand=True, setup_stand=True
+            )
+            c = bundle.contract
+            pose = validate_pose(
+                stand["saved_pose"],
+                c.actuator_names,
+                c.lower_rad,
+                c.upper_rad,
+                c.model_sha256,
+            )
+            if pose != build.standing_pose_rad or not stand["stability"]["passed"]:
+                raise ValueError("Saved stance does not match the stable setup targets")
+        elif (
+            not measure_stand and recorded.standing_pose_rad != build.standing_pose_rad
+        ):
             raise ValueError(
                 "Repeat suspended standing with the saved stance before walking"
             )
-        assess(stand, recorded, bundle.contract)
+        else:
+            assess(stand, recorded, bundle.contract)
         if not stand["pose_verified"] or not stand["command_trace_verified"]:
             raise ValueError("Standing trace did not verify")
         result = dict(
@@ -417,10 +464,15 @@ def preview(c, policy, report, rows, zero_steps, steps):
         )
     elif measuring:
         pose = report["forward_pose"]
-        low, high = pose["pitch_range_deg"]
-        lines.append(
-            f"Forward stance trial. Target torso pitch +{low:g}° to +{high:g}°."
-        )
+        if pose["pitch_range_deg"] is None:
+            lines.append(
+                "Saved stance. Check stability and agreement with the digital level."
+            )
+        else:
+            low, high = pose["pitch_range_deg"]
+            lines.append(
+                f"Forward stance trial. Target torso pitch +{low:g}° to +{high:g}°."
+            )
         for name, hip in pose["hips"].items():
             lines.append(
                 f"  {name} (ID {hip['id']})  policy home {hip['nominal_units']} → standing {hip['target_units']} units"
@@ -565,8 +617,8 @@ def active(
         finish_tick(start, period, deadline, clock, sleep)
 
 
-def assess_stability(report, build, *, tilt_limit_deg=5.0):
-    """Check stillness and tracking, plus upright posture for qualification trials."""
+def assess_stability(report, build):
+    """Check stillness and joint tracking. Torso tilt is diagnostic."""
     tail = report["ticks"][-HOLD_TICKS // 2 :]
     tilt = math.degrees(max(t["tilt_rad"] for t in tail))
     speeds = np.linalg.norm([t["gyro_rad_s"] for t in tail], axis=1)
@@ -585,14 +637,11 @@ def assess_stability(report, build, *, tilt_limit_deg=5.0):
                 abs(v - goal) > TOLERANCE for v in recent
             ) > int(m.name not in protected):
                 missed.append(m.name)
-    posture_ok = math.isfinite(tilt) and (
-        tilt_limit_deg is None or tilt <= tilt_limit_deg
-    )
     return dict(
-        passed=bool(posture_ok and rms <= STILL_RATE_RAD_S and not missed),
+        passed=bool(math.isfinite(tilt) and rms <= STILL_RATE_RAD_S and not missed),
         window_ticks=len(tail),
         max_tilt_deg=tilt,
-        tilt_limit_deg=tilt_limit_deg,
+        tilt_limit_deg=None,
         gyro_rms_rad_s=rms,
         gyro_limit_rad_s=STILL_RATE_RAD_S,
         unverified_joints=missed,
@@ -707,6 +756,20 @@ def verify(report, build, policy):
                 ):
                     raise RuntimeError(f"Walking target differs for {m.name}")
     report["stability"] = assess_stability(report, build)
+    # Report the return relative to the actual hold, independent of the
+    # absolute safety cutoff and the operator's physical balance check.
+    before = report["ticks"][: -len(ticks)][-HOLD_TICKS // 2 :]
+    after = ticks[-HOLD_TICKS // 2 :]
+    if all("pitch_deg" in t for t in before):
+        start_pitch = float(np.mean([t["pitch_deg"] for t in before]))
+        end_pitch = float(
+            np.mean([math.degrees(torso_euler(t["torso_quat_wxyz"])[1]) for t in after])
+        )
+        report["stability"].update(
+            start_pitch_deg=start_pitch,
+            end_pitch_deg=end_pitch,
+            pitch_change_deg=end_pitch - start_pitch,
+        )
     ticks = ticks[:WALK_TICKS]
     # A cached encoder value can span several control ticks. Count new
     # timestamps only, so this measures the feedback seen by the policy.

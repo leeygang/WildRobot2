@@ -60,9 +60,13 @@ def grounded_qpos(model, key_id, names, pose):
     up /= np.linalg.norm(up)
     if not np.isfinite(up).all() or up[2] <= 0:
         raise ValueError("Invalid sole orientation for standing pose")
-    # Shortest rotation from the average sole normal to world +Z.
-    quat = np.array([1 + up[2], up[1], -up[0], 0])
-    data.qpos[3:7] = quat / np.linalg.norm(quat)
+    # R_y(pitch) R_x(roll) levels the soles and keeps the same zero yaw as
+    # the runtime heading reset, including when both roll and pitch are nonzero.
+    roll = np.arctan2(up[1], up[2])
+    pitch = np.arctan2(-up[0], np.hypot(up[1], up[2]))
+    cr, sr = np.cos(roll / 2), np.sin(roll / 2)
+    cp, sp = np.cos(pitch / 2), np.sin(pitch / 2)
+    data.qpos[3:7] = [cp * cr, cp * sr, sp * cr, -sp * sr]
     mujoco.mj_forward(model, data)
     data.qpos[2] -= min(data.site_xpos[sites, 2])
     return data.qpos.copy()

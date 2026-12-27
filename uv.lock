@@ -4865,6 +4865,7 @@ runtime = [
 ]
 sim = [
     { name = "mujoco" },
+    { name = "pillow" },
 ]
 sysid = [
     { name = "mujoco" },
@@ -4922,6 +4923,7 @@ requires-dist = [
     { name = "onnxruntime", marker = "python_full_version >= '3.11' and extra == 'runtime'", specifier = ">=1.18,<2" },
     { name = "onnxruntime", marker = "python_full_version < '3.11' and extra == 'export'", specifier = ">=1.18,<1.24" },
     { name = "onnxruntime", marker = "python_full_version < '3.11' and extra == 'runtime'", specifier = ">=1.18,<1.24" },
+    { name = "pillow", marker = "extra == 'sim'", specifier = ">=10" },
     { name = "pyserial", marker = "extra == 'hardware'" },
     { name = "pyserial", marker = "extra == 'runtime'", specifier = ">=3.5" },
     { name = "pyserial", marker = "extra == 'sysid'", specifier = ">=3.5" },

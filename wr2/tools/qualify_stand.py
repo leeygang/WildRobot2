@@ -280,7 +280,12 @@ def forward_stance(build, c):
         if not low <= target <= high:
             raise ValueError(f"Forward standing target outside model limits for {name}")
         hips[name] = dict(id=motor.servo_id, nominal_units=nominal, target_units=target)
-    return dict(hips=hips, pitch_range_deg=list(FORWARD_PITCH_DEG))
+    return dict(
+        hips=hips,
+        pitch_range_deg=list(FORWARD_PITCH_DEG)
+        if build.standing_pose_rad is None
+        else None,
+    )
 
 
 def plan(
@@ -460,7 +465,6 @@ class StandSequence:
         stability = assess_stability(
             dict(report, ticks=recent, joints=self.rows),
             self.build,
-            tilt_limit_deg=None,
         )
         if stability["passed"]:
             return (*TUNE_STEPS, "s"), ""
@@ -1530,7 +1534,7 @@ def assess(
         if setup_stand:
             report["standing_orientation"] = standing_orientation(ticks)
             report["stability"] = qualify_walk.assess_stability(
-                dict(report, joints=sequence.rows), build, tilt_limit_deg=None
+                dict(report, joints=sequence.rows), build
             )
             saved = pose_from_targets(build, c, ticks[-1]["target_units"])
             if report.get("saved_pose", saved) != saved:
@@ -1550,8 +1554,10 @@ def assess(
             report["standing_orientation"] = standing_orientation(ticks)
             report["stability"] = qualify_walk.assess_stability(report, build)
             pitch = report["standing_orientation"]["mean_pitch_deg"]
-            low, high = FORWARD_PITCH_DEG
-            report["pitch_in_range"] = low <= pitch <= high
+            limits = pose["pitch_range_deg"]
+            report["pitch_in_range"] = (
+                None if limits is None else limits[0] <= pitch <= limits[1]
+            )
         else:
             qualify_walk.verify(report, build, walk_policy)
             report["phase_ticks"].update(qualify_walk.PHASE_TICKS)

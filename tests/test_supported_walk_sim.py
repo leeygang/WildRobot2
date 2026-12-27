@@ -9,6 +9,8 @@ import pytest
 from wr2.policies.bundle import PolicyBundle
 from wr2.policies.walk import WalkPolicy
 from wr2.sim.interface import RobotObservation
+from wr2.sim.robot import RobotDescription
+from wr2.sim.standing_pose import grounded_qpos
 from wr2.tools import qualify_walk
 from wr2.tools.qualify_runtime import DEFAULT_BUNDLE
 
@@ -32,7 +34,17 @@ def test_slower_supported_gait_and_stop():
     def reference(model, **kwargs):
         return PaperWalkReference(model, command_vectors=[[0, 0, 0]], **kwargs)
 
-    with patch("wr2.locomotion.walking_env.PaperWalkReference", reference):
+    # The existing 40M actor was trained before the saved setup. Keep the
+    # baseline independent of any later hardware calibration.
+    robot = RobotDescription.load(include_local_calibration=False)
+    with (
+        patch("wr2.locomotion.walking_env.PaperWalkReference", reference),
+        patch.object(
+            RobotDescription,
+            "load",
+            return_value=replace(robot, standing_pose_rad=None),
+        ),
+    ):
         env = WR2WalkingEnv(cfg, add_observation_noise=False)
     state = jax.jit(env.reset)(jax.random.PRNGKey(3), jp.zeros(3))
     np.testing.assert_allclose(c.observation_home_rad, env._home_ctrl, atol=1e-6)
@@ -86,6 +98,8 @@ def test_slower_supported_gait_and_stop():
                 ]
             )
             pipeline = step(pipeline, targets[max(0, len(targets) - 1 - delay)])
+        if out and phase == "hold_stand":
+            np.testing.assert_allclose(targets[-1], home, atol=1e-6)
         return np.array(out)
 
     # A longer simulation-only observation window measures actual same-foot
@@ -133,3 +147,21 @@ def test_slower_supported_gait_and_stop():
         )
         assert trace[-1, 0] > 0 and np.isfinite(trace).all()
         assert tail[:, 3:].all() and max(tail[:, 1]) <= 5 and rms <= 0.05
+
+    if robot.standing_pose_rad is not None:
+        model = env.sys.mj_model
+        pose = grounded_qpos(
+            model, model.key("walk_home").id, c.actuator_names, robot.standing_pose_rad
+        )
+        initial = jax.jit(env.pipeline_init)(
+            jp.asarray(pose), jp.zeros_like(initial.qd)
+        )
+        trial.standing_target = robot.standing_pose_rad
+        home = trial.quantize(trial.standing_target)
+        for _ in range(250):
+            initial = step(initial, home)
+        for delay, lag in ((0, 0), (1, 1), (2, 2), (3, 2)):
+            trace = rollout(trial, qualify_walk.schedule(), delay, lag)
+            tail = trace[-qualify_walk.HOLD_TICKS // 2 :]
+            assert np.isfinite(trace).all() and tail[:, 3:].all()
+            assert np.sqrt(np.mean(tail[:, 2] ** 2)) <= 0.05

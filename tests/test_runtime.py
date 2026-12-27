@@ -3597,7 +3597,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 assert result["stability"]["max_tilt_deg"] > 5
                 assert result["stability"]["tilt_limit_deg"] is None
                 assert result["stability"]["passed"]
-                assert not qualify_walk.assess_stability(result, build)["passed"]
+                assert qualify_walk.assess_stability(result, build)["passed"]
                 assert any("Not saved" in msg for msg in progress)
                 assert any(
                     msg.startswith("READY") and "5.59°" in msg for msg in progress

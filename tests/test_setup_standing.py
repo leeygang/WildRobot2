@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+import yaml
 
 from wr2.policies.bundle import PolicyBundle, file_sha256
 from wr2.sim.real_world import HardwareBuild
@@ -15,6 +16,91 @@ from wr2.sim.standing_pose import FILENAME, pose_from_targets
 from wr2.tools import qualify_stand, qualify_walk
 from wr2.tools.icm45686_fit import level_correction
 from wr2.tools.qualify_runtime import DEFAULT_BUNDLE
+
+
+@pytest.mark.skipif(not DEFAULT_BUNDLE.exists(), reason="Local walking bundle required")
+def test_compare_standing_uses_distinct_targets_and_whole_body_com():
+    from wr2.tools.compare_standing import compare
+
+    robot = RobotDescription.load(include_local_calibration=False)
+    if robot.standing_pose_rad is None:
+        pytest.skip("No saved pose")
+    bundle = PolicyBundle.load(DEFAULT_BUNDLE)
+    build = HardwareBuild.load(robot.directory / "motors.yml", bundle.contract)
+    model, frames, rows = compare(bundle)
+    assert [r["pose"] for r in rows] == ["Policy home", "Before tuning", "Saved stance"]
+    for i, side in enumerate(("left", "right")):
+        motor = next(
+            m for m in build.boards[side + "_leg"] if m.name == side + "_hip_pitch"
+        )
+        j = bundle.contract.actuator_names.index(motor.name)
+        unit = bundle.contract.command_resolution_rad
+        assert rows[0]["hip_units"][i] == motor.units(
+            bundle.contract.observation_home_rad[j], unit
+        )
+        assert rows[2]["hip_units"][i] == motor.units(robot.standing_pose_rad[j], unit)
+        assert abs(rows[1]["hip_units"][i] - rows[0]["hip_units"][i]) == 22
+    for data, row in zip(frames, rows, strict=True):
+        assert row["left_N"] + row["right_N"] == pytest.approx(
+            -model.opt.gravity[2] * model.body_mass.sum(), rel=0.01
+        )
+        assert row["com_x_mm"] == pytest.approx(1000 * data.subtree_com[0, 0], abs=0.2)
+        assert row["rear_margin_mm"] + row["front_margin_mm"] == pytest.approx(
+            120, abs=1
+        )
+        assert row["pitch_std_deg"] < 0.1
+
+
+@pytest.mark.skipif(not DEFAULT_BUNDLE.exists(), reason="Local walking bundle required")
+def test_walk_requires_verified_setup_matching_pose_and_parent(tmp_path):
+    bundle = PolicyBundle.load(DEFAULT_BUNDLE)
+    robot = RobotDescription.load(include_local_calibration=False)
+    build = HardwareBuild.load(robot.directory / "motors.yml", bundle.contract)
+    if build.standing_pose_rad is None:
+        pytest.skip("No saved pose")
+    first, setup = tmp_path / "01", tmp_path / "02"
+    for folder in (first, setup):
+        (folder / "bundle").mkdir(parents=True)
+        (folder / "bundle/manifest.json").write_text(json.dumps(bundle.manifest))
+        (folder / "motors.yml").write_text(yaml.safe_dump(build.config))
+    base = dict(
+        passed=True,
+        completed=True,
+        errors=[],
+        pose_verified=True,
+        command_trace_verified=True,
+        all_torque_enabled=True,
+        shutdown_complete=True,
+        release_verified=True,
+        delivery_session="prior",
+    )
+    stand = first / "stand.json"
+    stand.write_text(json.dumps(base))
+    report = dict(
+        base,
+        setup_stand=True,
+        stand_session="01",
+        stand_sha256=file_sha256(stand),
+        stability={"passed": True},
+        saved_pose=json.loads((robot.directory / FILENAME).read_text()),
+    )
+    path = setup / "standing_setup.json"
+    path.write_text(json.dumps(report))
+    with patch.object(qualify_stand, "assess") as assess:
+        proof = qualify_walk.evidence(tmp_path, build, bundle)
+        assert proof["stand_sha256"] == file_sha256(path)
+        assert assess.call_count == 2 and assess.call_args.kwargs["setup_stand"]
+        changed = replace(
+            build, standing_pose_rad=(0.0,) * len(build.standing_pose_rad)
+        )
+        with pytest.raises(ValueError, match="stable setup"):
+            qualify_walk.evidence(tmp_path, changed, bundle)
+        path.write_text(json.dumps(dict(report, stand_sha256="wrong")))
+        with pytest.raises(ValueError, match="standing evidence"):
+            qualify_walk.evidence(tmp_path, build, bundle)
+        path.write_text(json.dumps(dict(report, release_verified=False)))
+        with pytest.raises(ValueError, match="verified release"):
+            qualify_walk.evidence(tmp_path, build, bundle)
 
 
 def test_pitch_only_retest_requires_current_verification_for_this_pi(tmp_path):

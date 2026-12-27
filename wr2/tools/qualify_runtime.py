@@ -465,8 +465,15 @@ def run(
                 tempo_divisor=policy.tempo_divisor,
                 max_target_step_deg=float(np.degrees(policy.max_target_step_rad)),
                 speed_warning=policy.speed_warning,
+                stance_warning=policy.stance_warning,
                 torque_release="immediate at trial end or fault",
             )
+            if getattr(build, "standing_pose_rad", None) is not None:
+                from wr2.tools.qualify_stand import forward_stance
+
+                manifest["supported_walk"]["standing_hips"] = forward_stance(
+                    build, bundle.contract
+                )["hips"]
         if stand:
             manifest["delivery_command"].append("--stand")
             if reviewed_delivery is not None:
@@ -507,6 +514,8 @@ def run(
         )
     if walk and policy.speed_warning:
         print_warning(policy.speed_warning)
+    if walk and policy.stance_warning:
+        print_warning(policy.stance_warning)
     print(
         f"Read-only run on {remote.target}. Support WR2, power the servos and stop other controllers.",
         flush=True,
@@ -783,7 +792,7 @@ def run(
                     not measure_stand
                     or setup_stand
                     or (
-                        report["pitch_in_range"]
+                        report["pitch_in_range"] is not False
                         and report["level_comparison"]["within_tolerance"]
                     )
                 )
@@ -889,11 +898,15 @@ def run(
                     "Pitch disagreement exceeds 1°. Check level placement and direction."
                 )
         if "forward_pose" in report:
-            low, high = report["forward_pose"]["pitch_range_deg"]
+            limits = report["forward_pose"]["pitch_range_deg"]
+            goal = (
+                "Saved stance"
+                if limits is None
+                else f"Target +{limits[0]:g}° to +{limits[1]:g}°"
+            )
             accepted = status == 0 and report["passed"] and report["release_verified"]
             print(
-                f"Forward stance {'VERIFIED' if accepted else 'UNVERIFIED'}  "
-                f"Target +{low:g}° to +{high:g}° with stable, verified standing. Walking targets unchanged."
+                f"{goal} {'VERIFIED' if accepted else 'UNVERIFIED'}. Walking targets unchanged."
             )
         return (
             0 if status == 0 and report["passed"] and report["release_verified"] else 1
