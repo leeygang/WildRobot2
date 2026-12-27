@@ -693,14 +693,38 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
 
 1. The Mac and Pi check the latest passing suspended stand and run the same
    1,500 read-only ticks as walking. The Pi discards the policy outputs.
-2. Review the positions and clear the limb path through full knee extension.
+2. Before motion, secure the digital level front to back on a
+   [fixed shoulder pad](../hardware/icm45686_calibration.md#use-a-single-axis-digital-level).
+   Use absolute mode and check the arrow convention on a known slope.
+   Some levels point toward the end to raise. Leave room for full knee extension.
    Type **MEASURE** to authorize this one trial. Press Enter to cancel.
 3. WR2 moves to calibrated zero, verifies it, moves to the forward stance
-   and verifies it. Keep hands clear. The Pi measures the torso during
-   the five-second hold. **Torque releases immediately after the hold or on
-   a fault.** The powered test never takes a step.
+   and verifies it. **Torque stays on after five seconds.** Keep hands clear
+   and stay at the terminal. The powered test never takes a step.
+4. Wait for **[level]**. Watch the steady display while typing the angle
+   and direction on one line, then press Enter. Use the physical slope.
+
+   | Shoulder pad slope | Example entry | Signed alternative |
+   |---|---|---|
+   | Front lower than back | `3.0 forward` | `+3.0` |
+   | Front higher than back | `3.0 backward` | `-3.0` |
+   | Horizontal | `0` | `0` |
+
+   Invalid input keeps torque on and prompts again. **Torque releases
+   after capture, on `q` followed by Enter, or on a fault.** The Pi
+   continues checking feedback at 50 Hz throughout the wait. Use the
+   physical cutoff for emergencies.
 
 The Mac saves `results/runtime/qualification/<session>/standing_orientation.json`.
+Use **`level_comparison`** for the paired reading. The Pi polls for input
+each control tick and timestamps the completed line on its own clock.
+It requires fresh IMU data acquired at or after that timestamp and within
+20 ms, while the servos still hold the pose. `sample_delay_ms` measures
+this interval. It excludes typing, SSH transit and terminal polling delay.
+`error_deg` is IMU pitch minus signed level pitch. The Mac replays the
+comparison using the final powered observation. A difference over 1°
+fails the same accuracy check used in front-to-back calibration.
+
 The `standing_orientation` section reports the mean and standard deviation
 of pitch and roll over the last 50 hold ticks. Each distinct IMU sample
 counts once. The signed change is the last second's mean minus the first
@@ -708,7 +732,8 @@ second's mean. Negative pitch means backward, positive pitch forward.
 Positive roll means right, negative roll left. A negative pitch change
 means WR2 leaned farther back over the hold.
 
-For a verified stance the final 50-tick mean pitch must be in range
+For a verified stance the level comparison must agree within 1°,
+the final 50-tick mean pitch must be in range
 (`pitch_in_range`), the final half-second must pass the stability check,
 and the full motion, replay and torque release must pass. A partial recording
 can show the lean without qualifying the pose. The report saves the tested

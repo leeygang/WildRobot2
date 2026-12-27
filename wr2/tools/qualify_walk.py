@@ -45,6 +45,7 @@ class WalkStages:
         "prepare": "Move into the bent-knee standing pose",
         "verify": "Verify standing targets",
         "stand": "Hold standing and measure torso pitch and roll",
+        "level": "Holding the standing pose for your digital level reading",
         "walk": "Walking policy controls the 12 leg joints",
         "return_stand": "Ease the leg targets back to standing",
         "hold_stand": "Hold standing and measure stability before release",
@@ -364,7 +365,9 @@ def preview(c, policy, report, rows, zero_steps, steps):
         lines.extend(
             [
                 "Keep both soles flat. Avoid pulling the torso forward, backward or sideways.",
-                "Measure pitch and roll for the 5 s hold. No steps. Torque releases immediately after the hold.",
+                "Secure the digital level on a fixed shoulder pad before motion, front to back, in absolute mode.",
+                "No steps. After 5 s, torque stays ON until you enter the reading or q and press Enter.",
+                "Keep hands clear. The harness must catch WR2 immediately after entry or on any fault.",
             ]
         )
     else:
