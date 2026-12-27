@@ -35,6 +35,25 @@ def test_walk_output_preserves_stage_and_warning_order(capsys):
     assert capsys.readouterr().out.splitlines() == lines
 
 
+def test_terminal_warnings_are_yellow_only_on_color_terminals(capsys, monkeypatch):
+    import sys
+    from wr2.tools.stand_feedback import print_warning, terminal_stream
+
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    with terminal_stream() as send:
+        send("WARNING check power")
+        send("[hold_stand] DONE")
+    assert (
+        capsys.readouterr().out
+        == "\033[33mWARNING check power\033[0m\n[hold_stand] DONE\n"
+    )
+    monkeypatch.setenv("NO_COLOR", "1")
+    print_warning("check power")
+    assert capsys.readouterr().out == "WARNING check power\n"
+
+
 class Wire:
     def __init__(self, values):
         self.values = deque(values)

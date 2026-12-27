@@ -25,6 +25,7 @@ from wr2.sim.real_world import (
 )
 from wr2.tools import servo_setup
 from wr2.tools.qualify_runtime import summarize
+from wr2.tools.stand_feedback import print_warning
 
 
 # 0.24 degrees per tick at 50 Hz is 12 degrees/s, below setup's 20 degrees/s.
@@ -537,6 +538,7 @@ def run_check(
                 if walk and (
                     policy is None
                     or policy.action_delay_steps != 0
+                    or policy.tempo_divisor != qualify_walk.TEMPO_DIVISOR
                     or not kwargs.get("stand_sha256")
                 ):
                     raise ValueError(
@@ -668,6 +670,11 @@ def run_check(
             and report["pose_verified"]
             and report["command_trace_verified"]
         )
+        if walk:
+            report["execution_passed"] = report["passed"]
+            report["passed"] = (
+                report["execution_passed"] and report["stability"]["passed"]
+            )
         if stages:
             stages.finish("done" if report["passed"] else "unverified")
     return report
@@ -791,7 +798,7 @@ def main():
         json.dump(result, stream, default=json_value, allow_nan=False)
     label = "Elbow comparison" if args.elbows else "Delivery test"
     if walk:
-        label = "Supported walking policy trial"
+        label = "Walking execution and final stance checks"
     elif args.stand:
         label = "Suspended standing test"
     elif args.hold_42:
@@ -801,12 +808,12 @@ def main():
         and result["passed"]
         and any(w["kind"] == "servo_voltage" for w in result["warnings"])
     ):
-        print(
+        print_warning(
             "Supported walk completed with voltage warnings. Inspect the power system before further motion."
         )
     elif args.stand and result["completed"] and not result["passed"]:
-        print(
-            "WARNING Suspended test completed and released torque. Pose or command verification incomplete."
+        print_warning(
+            "Suspended test completed and released torque. Pose or command verification incomplete."
         )
     else:
         print(f"{label} passed." if result["passed"] else f"{label} did not pass.")

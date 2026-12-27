@@ -19,11 +19,22 @@ def torso_euler(quaternion):
 
 
 class WalkPolicy:
-    def __init__(self, contract, actor, *, action_delay_steps):
+    def __init__(self, contract, actor, *, action_delay_steps, tempo_divisor=1):
         if action_delay_steps not in (0, 1):
             raise ValueError("Runtime action delay must be zero or one step")
+        if type(tempo_divisor) is not int or tempo_divisor not in (1, 2):
+            raise ValueError("Expected normal or half tempo")
         self.contract, self.actor = contract, actor
         self.action_delay_steps = action_delay_steps
+        self.tempo_divisor = tempo_divisor
+        self.gait_cycle_s = contract.gait_cycle_s * tempo_divisor
+        self.history_length = 1 + (contract.history_frames - 1) * tempo_divisor
+        self.max_target_step_rad = contract.max_target_step_rad
+        if tempo_divisor == 2:
+            unit = contract.command_resolution_rad
+            self.max_target_step_rad = (
+                int(contract.max_target_step_rad / unit / 2) * unit
+            )
         self.reset()
 
     def reset(self):
@@ -31,7 +42,7 @@ class WalkPolicy:
         self.step_index = 0
         self.reference_heading = 0.0
         self.last_euler = None
-        self.history = np.zeros(c.observation_size, dtype=np.float32)
+        self.history = np.zeros(self.history_length * c.frame_size, dtype=np.float32)
         # _paper_step builds the next frame using the OLD last_applied_action.
         # Its observation feedback therefore lags emissions by delay + 2 ticks.
         self.actions = [
@@ -70,7 +81,7 @@ class WalkPolicy:
             * np.pi
             * max(self.step_index - 1, 0)
             * c.control_period_s
-            / c.gait_cycle_s
+            / self.gait_cycle_s
         )
         values = [
             [np.sin(phase), np.cos(phase)],
@@ -87,10 +98,12 @@ class WalkPolicy:
         frame = np.concatenate(values).astype(np.float32)
         self.history = update_wr2_observation_history(
             frame,
-            history_frames=c.history_frames,
+            history_frames=self.history_length,
             previous_history=self.history,
         )
-        return self.history.copy()
+        # Keep the newest sample and 50 Hz control. At half tempo the prior
+        # frames are spaced 40 ms apart, preserving phase spacing across history.
+        return self.history.reshape(-1, c.frame_size)[:: self.tempo_divisor].flatten()
 
     def step(self, observation, command):
         c = self.contract
@@ -107,7 +120,9 @@ class WalkPolicy:
         requested = target.copy()
         target = self.quantize(np.clip(target, c.lower_rad, c.upper_rad))
         delta = np.clip(
-            target - self.previous_target, -c.max_target_step_rad, c.max_target_step_rad
+            target - self.previous_target,
+            -self.max_target_step_rad,
+            self.max_target_step_rad,
         )
         target = np.clip(self.previous_target + delta, c.lower_rad, c.upper_rad).astype(
             np.float32

@@ -18,7 +18,7 @@ After a read-only pass, use the [operator-attended command delivery test](docs/d
 with WR2 secured on a fixture. Use the [dedicated elbow comparison](docs/design/runtime.md#dedicated-elbow-comparison)
 to compare the response of servos 32 and 42 under matched loading.
 After a verified [standing test](docs/design/runtime.md#4-suspended-standing-from-the-mac-stage-a),
-preview the [one-second supported walking test](docs/design/runtime.md#5-supported-walking-policy-test-from-the-mac)
+preview the [supported walking and stopping test](docs/design/runtime.md#5-supported-walking-policy-test-from-the-mac)
 from the Mac. Use a full-weight safety harness for the powered trial.
 Use [servo setup](docs/hardware/servo_setup.md) to discover a USB board, program
 isolated servo IDs, and move or calibrate selected HTD-45H servos.

@@ -11,10 +11,24 @@ from wr2.policies.bundle import OnnxPolicy, file_sha256
 from wr2.policies.walk import WalkPolicy, torso_euler
 from wr2.sim.interface import RobotObservation
 from wr2.sim.real_world import ServoVoltageError
-from wr2.tools.qualify_delivery import TOLERANCE, checked_feedback, finish_tick
+from wr2.tools.qualify_delivery import (
+    RIGHT_ELBOW,
+    TOLERANCE,
+    checked_feedback,
+    finish_tick,
+)
+from wr2.tools.servo_setup import STABLE_READINGS
 from wr2.tools.stand_feedback import MAX_TRACKING_UNITS
 
 WALK_TICKS = 50
+TEMPO_DIVISOR = 2
+RETURN_TICKS = 25
+HOLD_TICKS = 50
+PHASE_TICKS = {
+    "walk": WALK_TICKS,
+    "return_stand": RETURN_TICKS,
+    "hold_stand": HOLD_TICKS,
+}
 
 
 class WalkStages:
@@ -30,6 +44,8 @@ class WalkStages:
         "verify": "Verify standing targets",
         "stand": "Hold standing before policy control",
         "walk": "Walking policy controls the 12 leg joints",
+        "return_stand": "Ease the leg targets back to standing",
+        "hold_stand": "Hold standing and measure stability before release",
         "release": "Release torque and verify all buses",
         "close": "Close devices",
         "post_release_imu": "Record IMU only after torque release",
@@ -77,8 +93,8 @@ class WalkStages:
 
 
 def command(c):
-    # 0.10 m/s on ToddlerBot, scaled to WR2. A fixed one-second workload.
-    cmd = [0.1 * c.normalization_scale, 0.0, 0.0]
+    # Keep the command above the trained 0.05 TB m/s active threshold.
+    cmd = [0.06 * c.normalization_scale, 0.0, 0.0]
     if (
         not math.isclose(c.control_period_s, 0.02)
         or np.any(np.asarray(cmd) < c.command_lower)
@@ -97,7 +113,9 @@ def load_policy(bundle):
         raise RuntimeError(
             "Run --walk with uv run --extra runtime for ONNX inference and replay"
         ) from exc
-    return WalkPolicy(bundle.contract, actor, action_delay_steps=0)
+    return WalkPolicy(
+        bundle.contract, actor, action_delay_steps=0, tempo_divisor=TEMPO_DIVISOR
+    )
 
 
 def protection_warning(exc, report, warn):
@@ -161,6 +179,30 @@ def record_after_release(imu, report, *, clock, sleep):
         report["post_release_imu_error"] = str(exc)
 
 
+def schedule():
+    for phase, ticks in PHASE_TICKS.items():
+        for index in range(ticks):
+            yield phase, index
+
+
+def trial_step(policy, obs, phase, index):
+    """One bounded step shared by the device, replay, mock and simulation."""
+    if phase == "walk":
+        cmd = command(policy.contract)
+        target, values = policy.step(obs, cmd)
+        return target, dict(command=cmd, **values)
+    # Freeze the last emitted target and smoothly reduce its offset from home.
+    # Do not keep stepping the actor with a zero velocity command.
+    home = np.asarray(policy.contract.observation_home_rad, dtype=np.float32)
+    if phase == "return_stand":
+        u = (index + 1) / RETURN_TICKS
+        home = policy.previous_target + u * u * (3 - 2 * u) * (
+            home - policy.previous_target
+        )
+    target = policy.quantize(home)
+    return target, dict(target_rad=target.copy())
+
+
 def mock_preview(policy):
     """Run the actual actor at the trial command with ideal joint following."""
     from wr2.policies.run_policy import MockBackend
@@ -170,16 +212,25 @@ def mock_preview(policy):
     io.arm()
     policy.reset()
     steps = []
+    previous = policy.previous_target
     try:
-        for _ in range(WALK_TICKS):
-            target, _ = policy.step(io.read(), command(c))
-            steps.append(float(np.max(np.abs(target - io.position))))
+        for phase, index in schedule():
+            target, _ = trial_step(policy, io.read(), phase, index)
+            steps.append(float(np.max(np.abs(target - previous))))
+            previous = target
             io.write_joint_targets(target)
+        if max(steps) > policy.max_target_step_rad + 1e-7 or not np.array_equal(
+            previous, policy.quantize(c.observation_home_rad)
+        ):
+            raise RuntimeError(
+                "Walking preview exceeded slew limits or missed standing home"
+            )
     finally:
         io.close()
     return dict(
         scope="Ideal joint following only. No hardware or balance simulation.",
-        ticks=len(steps),
+        ticks=WALK_TICKS,
+        phase_ticks=PHASE_TICKS,
         first_step_deg=math.degrees(steps[0]),
         peak_step_deg=math.degrees(max(steps)),
     )
@@ -259,12 +310,13 @@ def preview(c, report, rows, zero_steps, steps):
         [
             f"Move all 19 servos to calibrated zero over {zero_steps * c.control_period_s:.2f}s, then verify for 1s.",
             f"After zero is verified, move to standing over {steps * c.control_period_s:.2f}s, verify for 1s and hold for 5s.",
-            f"Then {WALK_TICKS} policy ticks at 50 Hz, forward {command(c)[0]:.5f} m/s, no added delay.",
+            f"Then {WALK_TICKS} policy ticks at 50 Hz, forward {command(c)[0]:.5f} m/s, experimental half tempo.",
+            "Ease back to standing over 0.5 s and hold for 1 s before torque release.",
             "The policy controls 12 leg joints. Waist and arms including ID 42 hold home.",
             f"While powered, readings outside {c.voltage_range_v[0]:g}–{c.voltage_range_v[1]:g} V warn.",
             f"EEPROM voltage faults, temperature at {c.temperature_shutdown_c:g}°C or torque loss warn and release torque.",
             "After verified release on these faults, IMU recording continues for one second.",
-            "Torque releases immediately at the end or on fault, possibly mid-step. No return to zero.",
+            "A fault releases torque immediately, possibly mid-step. Keep the harness in place through release.",
             "Confirm the harness can catch WR2. Ctrl-C requests shutdown. Use the physical cutoff for an emergency.",
             "Type WALK to authorize this one trial, or press Enter to cancel: ",
         ]
@@ -302,27 +354,36 @@ def active(
             f"Walking withheld. Unverified standing joints {report['unverified_joints']}"
         )
     c = backend.contract
-    cmd = command(c)
-    report["walk_command"] = cmd
+    report["walk_command"] = command(c)
+    report["tempo_divisor"] = policy.tempo_divisor
     report["action_delay_steps"] = policy.action_delay_steps
     period = c.control_period_s
     deadline = period + backend.build.config["timing"]["max_cycle_overrun_s"]
     policy.reset()
     ticks = report["ticks"]
-    stages.begin(
-        "walk", WALK_TICKS, f"Forward {cmd[0]:.5f} m/s. Torque releases at the end."
-    )
-    for index in range(WALK_TICKS):
+    for phase, index in schedule():
+        if index == 0:
+            detail = (
+                f"Forward {report['walk_command'][0]:.5f} m/s, half tempo."
+                if phase == "walk"
+                else ""
+            )
+            stages.begin(phase, PHASE_TICKS[phase], detail)
         start = clock()
         if start - ticks[-1]["tick_s"] > deadline:
             raise RuntimeError("Walking control interval exceeded the deadline")
         obs = checked_feedback(backend, walk_voltage=walk_voltage)
         diag = backend.last_diagnostics
-        _check_pose(backend.build, diag["buses"], report, starting=index == 0)
+        _check_pose(
+            backend.build,
+            diag["buses"],
+            report,
+            starting=phase == "walk" and index == 0,
+        )
         if diag["imu"]["sample_count"] <= ticks[-1]["imu"]["sample_count"]:
             raise RuntimeError("Walking IMU did not advance")
         before = clock()
-        target, values = policy.step(obs, cmd)
+        target, values = trial_step(policy, obs, phase, index)
         inferred = clock()
         units = backend._target_units(target)
         for role, motors in backend.build.boards.items():
@@ -332,7 +393,8 @@ def active(
                 delta = abs(value - ticks[-1]["target_units"][role][j])
                 if (
                     not lo <= value <= hi
-                    or delta * c.command_resolution_rad > c.max_target_step_rad + 1e-7
+                    or delta * c.command_resolution_rad
+                    > policy.max_target_step_rad + 1e-7
                     or (
                         role == "upper_body"
                         and value != report["joints"][m.name]["home"]
@@ -343,11 +405,10 @@ def active(
             raise RuntimeError("Walking deadline exceeded before submission")
         backend.write_joint_targets(target)
         diag.update(
-            phase="walk",
+            phase=phase,
             tick_s=start,
             observation_s=obs.time_s,
             tilt_rad=float(np.arccos(np.clip(-obs.projected_gravity_torso[2], -1, 1))),
-            command=cmd,
             joint_position_rad=obs.joint_position_rad,
             joint_velocity_rad_s=obs.joint_velocity_rad_s,
             torso_quat_wxyz=obs.torso_to_world_quat_wxyz,
@@ -361,19 +422,97 @@ def active(
         finish_tick(start, period, deadline, clock, sleep)
 
 
+def assess_stability(report, build):
+    """Screen the final half-second of the standing hold, before unloading."""
+    tail = report["ticks"][-HOLD_TICKS // 2 :]
+    tilt = math.degrees(max(t["tilt_rad"] for t in tail))
+    speeds = np.linalg.norm([t["gyro_rad_s"] for t in tail], axis=1)
+    rms = float(np.sqrt(np.mean(speeds**2)))
+    missed = []
+    protected = {report.get("delivery_review", {}).get("joint"), RIGHT_ELBOW}
+    for role, motors in build.boards.items():
+        for j, m in enumerate(motors):
+            goal = report["joints"][m.name]["home"]
+            samples = {}
+            for tick in tail:
+                state = tick["buses"][role]
+                samples[state["position_time_s"][j]] = state["position_units"][j]
+            recent = list(samples.values())[-STABLE_READINGS:]
+            if len(recent) < STABLE_READINGS or sum(
+                abs(v - goal) > TOLERANCE for v in recent
+            ) > int(m.name not in protected):
+                missed.append(m.name)
+    return dict(
+        passed=bool(tilt <= 5 and rms <= 0.05 and not missed),
+        window_ticks=len(tail),
+        max_tilt_deg=tilt,
+        tilt_limit_deg=5.0,
+        gyro_rms_rad_s=rms,
+        gyro_limit_rad_s=0.05,
+        unverified_joints=missed,
+    )
+
+
+def physical_review(report, status):
+    """Only the operator can verify foot contact, travel and harness loading."""
+    execution = report.get("execution_passed", False)
+    stable = report.get("stability", {}).get("passed")
+    observed = None
+    verdict = "failed"
+    if (
+        status == 0
+        and report["passed"]
+        and report["release_verified"]
+        and execution
+        and stable
+    ):
+        print(
+            "Torque release verified. Secure WR2 and switch motor power off before reviewing."
+        )
+        try:
+            answer = (
+                input(
+                    "Before release, did both feet step in turn, move WR2 forward and finish standing "
+                    "without slipping, falling or loading the harness? [y / n / Enter if unsure] "
+                )
+                .strip()
+                .lower()
+            )
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        observed = {"y": True, "yes": True, "n": False, "no": False}.get(answer)
+        verdict = (
+            "unverified" if observed is None else ("passed" if observed else "failed")
+        )
+    return dict(
+        execution_passed=execution,
+        final_stance_passed=stable,
+        operator_confirmed=observed,
+        verdict=verdict,
+    )
+
+
 def verify(report, build, policy):
     """Recompute the policy and servo mapping from recorded feedback after release."""
     c = policy.contract
     cmd = command(c)
-    ticks = report["ticks"][-WALK_TICKS:]
+    ticks = report["ticks"][-sum(PHASE_TICKS.values()) :]
     timing = build.config["timing"]
     deadline = c.control_period_s + timing["max_cycle_overrun_s"]
-    previous = report["ticks"][-WALK_TICKS - 1]
-    if report["walk_command"] != cmd or report["action_delay_steps"] != 0:
+    previous = report["ticks"][-len(ticks) - 1]
+    if (
+        report["walk_command"] != cmd
+        or report["action_delay_steps"] != 0
+        or report["tempo_divisor"] != TEMPO_DIVISOR
+        or policy.tempo_divisor != TEMPO_DIVISOR
+    ):
         raise RuntimeError("Incorrect walking profile")
     policy.reset()
-    for index, t in enumerate(ticks):
-        if t["phase"] != "walk" or list(t["command"]) != cmd:
+    for (phase, index), t in zip(schedule(), ticks, strict=True):
+        if t["phase"] != phase or (
+            phase != "walk"
+            and any(k in t for k in ("action", "command", "actor_input"))
+        ):
             raise RuntimeError("Unexpected walking phase or command")
         if (
             t["tick_s"] - previous["tick_s"] > deadline
@@ -381,7 +520,7 @@ def verify(report, build, policy):
         ):
             raise RuntimeError("Walking control timing or IMU progress failed")
         previous = t
-        _check_pose(build, t["buses"], report, starting=index == 0)
+        _check_pose(build, t["buses"], report, starting=phase == "walk" and index == 0)
         obs = RobotObservation(
             t["observation_s"],
             *(
@@ -394,7 +533,11 @@ def verify(report, build, policy):
                 )
             ),
         )
-        target, values = policy.step(obs, cmd)
+        obs.validate(len(c.actuator_names))
+        tilt = np.arccos(np.clip(-obs.projected_gravity_torso[2], -1, 1))
+        if not math.isclose(t["tilt_rad"], float(tilt), abs_tol=1e-5):
+            raise RuntimeError("Walking tilt differs from recorded orientation")
+        target, values = trial_step(policy, obs, phase, index)
         for key, expected in values.items():
             if not np.allclose(t[key], expected, atol=1e-5, rtol=0):
                 raise RuntimeError(
@@ -418,11 +561,28 @@ def verify(report, build, policy):
                     or t["target_units"][role][j] != expected
                 ):
                     raise RuntimeError(f"Walking target differs for {m.name}")
+    report["stability"] = assess_stability(report, build)
+    ticks = ticks[:WALK_TICKS]
+    # A cached encoder value can span several control ticks. Count new
+    # timestamps only, so this measures the feedback seen by the policy.
+    intervals = []
+    for role in ("left_leg", "right_leg"):
+        times = np.asarray([t["buses"][role]["position_time_s"] for t in ticks])
+        gaps = np.diff(times, axis=0)
+        intervals.extend(gaps[(gaps > 0) & (times[:-1] >= ticks[0]["tick_s"])])
     report["walk_metrics"] = dict(
         ticks=len(ticks),
         command=cmd,
         action_delay_steps=policy.action_delay_steps,
+        phase_period_s=policy.gait_cycle_s,
+        max_target_step_deg=math.degrees(policy.max_target_step_rad),
+        peak_pitch_rate_deg_s=max(abs(math.degrees(t["gyro_rad_s"][1])) for t in ticks),
+        last_pitch_deg=math.degrees(torso_euler(ticks[-1]["torso_quat_wxyz"])[1]),
+        last_pitch_rate_deg_s=math.degrees(ticks[-1]["gyro_rad_s"][1]),
         max_inference_s=max(t["inference_s"] for t in ticks),
         max_tilt_deg=math.degrees(max(t["tilt_rad"] for t in ticks)),
         max_imu_age_s=max(max(t["imu_age_s"]) for t in ticks),
+        median_leg_feedback_interval_s=float(np.median(intervals))
+        if intervals
+        else None,
     )
