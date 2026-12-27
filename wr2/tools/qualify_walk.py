@@ -352,6 +352,15 @@ def preview(c, policy, report, rows, zero_steps, steps):
         ]
     )
     if measuring:
+        pose = report["forward_pose"]
+        low, high = pose["pitch_range_deg"]
+        lines.append(
+            f"Forward stance trial. Target torso pitch +{low:g}° to +{high:g}°."
+        )
+        for name, hip in pose["hips"].items():
+            lines.append(
+                f"  {name} (ID {hip['id']})  policy home {hip['nominal_units']} → standing {hip['target_units']} units"
+            )
         lines.extend(
             [
                 "Keep both soles flat. Avoid pulling the torso forward, backward or sideways.",
