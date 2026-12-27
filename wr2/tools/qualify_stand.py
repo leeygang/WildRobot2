@@ -3,6 +3,9 @@
 from collections import defaultdict, deque
 import json
 import math
+import os
+import select
+import sys
 import time
 from statistics import median
 from types import SimpleNamespace
@@ -41,6 +44,12 @@ STAND_SECONDS = 5.0
 # 22-count hip change adds 5.55° of loaded torso pitch. Verify on the IMU.
 FORWARD_HIP_COUNTS = 22
 FORWARD_PITCH_DEG = (2.0, 3.0)
+LEVEL_PROMPT = (
+    "Torque ON. Read the absolute level along the fixed shoulder pad, front to back.\n"
+    "FRONT LOWER = 3.0 forward or +3.0. FRONT HIGHER = 3.0 backward or -3.0. "
+    "Use 0 for level. Check the physical slope, since some arrows show which end to raise.\n"
+    "Enter the current reading while steady, or q to quit. Torque releases after capture or quit."
+)
 
 
 def review_return(delivery, build, c):
@@ -355,7 +364,7 @@ def ramp_steps(c, rows, origin, destination):
 
 
 class StandSequence:
-    """One fixed schedule for the live trial and the offline diagnostic replay."""
+    """Share phase order and joint verification between the Pi and replay."""
 
     def __init__(self, build, c, report, warn=None, *, prepare_only=False):
         self.build = build
@@ -392,11 +401,14 @@ class StandSequence:
             self.phases["settle"] = HOLD
 
     def schedule(self):
-        for phase, count in self.phases.items():
+        for phase in self.phases:
             if phase in ("verify_zero", "verify", "settle"):
                 self.windows.clear()
-            for index in range(1, count + 1):
+            # Only --measure-stand extends the final hold while awaiting input.
+            index = 1
+            while index <= self.phases[phase]:
                 yield phase, index
+                index += 1
 
     def warning(self, kind, message, **fields):
         event = dict(kind=kind, message=message, **fields)
@@ -711,6 +723,98 @@ def _hold_feedback(backend, voltage, report, sequence, clock, sleep):
     return obs
 
 
+def poll_level_input():
+    """Poll the Pi's line-buffered SSH terminal without blocking the servo loop."""
+    fd = sys.stdin.fileno()
+    if not select.select([fd], [], [], 0)[0]:
+        return None
+    line = os.read(fd, 4096)
+    if not line or not line.endswith(b"\n"):
+        raise EOFError("Level terminal closed. Releasing torque.")
+    return line.decode(errors="replace").strip().lower()
+
+
+def parse_level(text):
+    fields = text.lower().split()
+    if len(fields) not in (1, 2):
+        raise ValueError
+    number = fields[0].removesuffix("°")
+    value = float(number)
+    if not -90 <= value <= 90:
+        raise ValueError
+    if len(fields) == 2:
+        if number.startswith(("+", "-")) or fields[1] not in ("forward", "backward"):
+            raise ValueError
+        return value if fields[1] == "forward" else -value
+    if value and not number.startswith(("+", "-")):
+        raise ValueError
+    return value
+
+
+def _level_input(poll, ready, stages, clock):
+    line = poll()
+    if line is None:
+        return None
+    submitted = clock()
+    if line.strip().lower() == "q":
+        stages.finish("cancelled", "Operator requested torque release.")
+        raise RuntimeError("Level measurement cancelled. Releasing torque.")
+    if not ready:
+        if stages.send:
+            stages.send("Wait for [level] and enter a new reading. Type q to quit.")
+        return None
+    try:
+        return dict(pitch_deg=parse_level(line), submitted_s=submitted)
+    except ValueError:
+        if stages.send:
+            stages.send("Invalid reading. " + LEVEL_PROMPT)
+        return None
+
+
+def _level_feedback(backend, voltage, submitted, previous_count, clock, sleep):
+    """Keep full safety checks while waiting for the first new ICM snapshot."""
+    deadline = submitted + backend.control_period_s
+    while clock() < deadline:
+        obs = checked_feedback(backend, walk_voltage=voltage)
+        diag = backend.last_diagnostics
+        if (
+            obs.time_s - max(diag["imu_age_s"]) >= submitted
+            and diag["imu"]["sample_count"] > previous_count
+            and obs.time_s <= deadline
+        ):
+            return obs
+        sleep(0.0005)
+    raise RuntimeError("IMU did not advance after the digital level entry")
+
+
+def level_comparison(entry, tick, period):
+    """Pair the level with a fresh, powered IMU report, never the hold average."""
+    sample_s = float(tick["observation_s"] - tick["imu_age_s"][0])
+    delay = sample_s - entry["submitted_s"]
+    if (
+        not 0 <= delay <= period
+        or not tick["tick_s"] <= entry["submitted_s"] <= tick["observation_s"]
+        or max(tick["imu_age_s"]) > period
+        or tick["observation_s"] - entry["submitted_s"] > period
+        or not -90 <= entry["pitch_deg"] <= 90
+    ):
+        raise RuntimeError(
+            "No fresh IMU sample within one control period of level entry"
+        )
+    error = tick["pitch_deg"] - entry["pitch_deg"]
+    return dict(
+        level_pitch_deg=entry["pitch_deg"],
+        imu_pitch_deg=tick["pitch_deg"],
+        imu_roll_deg=tick["roll_deg"],
+        error_deg=error,
+        submitted_s=entry["submitted_s"],
+        sample_s=sample_s,
+        sample_delay_ms=delay * 1000,
+        sample_count=tick["imu"]["sample_count"],
+        within_tolerance=abs(error) <= 1.0,
+    )
+
+
 def standing_orientation(ticks):
     """Compare first and last seconds of the fixed standing pose at 50 Hz."""
     hold = [t for t in ticks if t["phase"] == "stand"]
@@ -761,6 +865,7 @@ def exercise(
     stand_sha256=None,
     stages=None,
     confirm=input,
+    poll_level=poll_level_input,
     warn=None,
     clock=time.monotonic,
     sleep=time.sleep,
@@ -903,6 +1008,7 @@ def exercise(
     checked = {} if walking else dict.fromkeys(backend.workers, 0)
     last_sample = None
     can_wait = False
+    level_entry = None
     target = start.copy()
     joints = [
         (motor, c.actuator_names.index(motor.name))
@@ -914,10 +1020,30 @@ def exercise(
         attempt = begin
         if walking and index == 1:
             stages.begin(phase, sequence.phases[phase])
+        if measure_stand:
+            if phase == "stand" and index == hold + 1:
+                stages.begin("level", detail=LEVEL_PROMPT)
+            level_entry = _level_input(
+                poll_level, phase == "stand" and index > hold, stages, clock
+            )
+            if level_entry is not None:
+                report["level_input"] = level_entry
+            elif phase == "stand" and index == sequence.phases[phase]:
+                sequence.phases[phase] += 1
+                report["hold_ticks"] = sequence.phases[phase]
         tick = len(ticks)
         if ticks and begin - ticks[-1]["tick_s"] > deadline:
             sequence.warning("late_tick", f"Late {phase} tick {tick}.", tick=tick)
-        if can_wait:
+        if level_entry is not None:
+            obs = _level_feedback(
+                backend,
+                walk_voltage,
+                level_entry["submitted_s"],
+                last_sample,
+                clock,
+                sleep,
+            )
+        elif can_wait:
             obs = _hold_feedback(backend, walk_voltage, report, sequence, clock, sleep)
             if "imu_hold_recovery" in report:
                 # Start the accepted tick at the fresh observation. Preserve the
@@ -994,6 +1120,8 @@ def exercise(
                 gyro_rad_s=obs.angular_velocity_torso_rad_s,
             )
         ticks.append(diag)
+        if level_entry is not None:
+            report["level_comparison"] = level_comparison(level_entry, diag, period)
         if "verify_zero" in sequence.unverified:
             failed = ", ".join(sequence.unverified["verify_zero"])
             raise RuntimeError(
@@ -1025,6 +1153,11 @@ def assess(report, build, c, *, walk_policy=None, measure_stand=False):
         raise RuntimeError("Forward standing targets differ from the configured pose")
     walking = walk_policy is not None or measure_stand
     sequence = StandSequence(build, c, report, prepare_only=walking)
+    if measure_stand:
+        count = report["hold_ticks"]
+        if type(count) is not int or count <= sequence.phases["stand"]:
+            raise RuntimeError("Missing powered digital level hold")
+        sequence.phases["stand"] = count
     prep_ticks = sum(sequence.phases.values())
     if walking:
         from wr2.tools import qualify_walk
@@ -1128,6 +1261,16 @@ def assess(report, build, c, *, walk_policy=None, measure_stand=False):
         elif "imu_hold_wait" in report or ticks[prep_ticks - 1]["imu"].get("hold_gap"):
             raise RuntimeError("Missing IMU recovery in standing trace")
         if measure_stand:
+            comparison = level_comparison(
+                report["level_input"], ticks[-1], c.control_period_s
+            )
+            if (
+                comparison != report.get("level_comparison")
+                or comparison["sample_count"] <= ticks[-2]["imu"]["sample_count"]
+            ):
+                raise RuntimeError(
+                    "Digital level comparison differs from the powered IMU sample"
+                )
             report["standing_orientation"] = standing_orientation(ticks)
             report["stability"] = qualify_walk.assess_stability(report, build)
             pitch = report["standing_orientation"]["mean_pitch_deg"]

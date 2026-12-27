@@ -714,7 +714,13 @@ def run_check(
             report["passed"] = (
                 report["execution_passed"]
                 and report["stability"]["passed"]
-                and (not measure_stand or report["pitch_in_range"])
+                and (
+                    not measure_stand
+                    or (
+                        report["pitch_in_range"]
+                        and report["level_comparison"]["within_tolerance"]
+                    )
+                )
             )
         if stages:
             stages.finish("done" if report["passed"] else "unverified")

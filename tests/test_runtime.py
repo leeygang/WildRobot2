@@ -1900,6 +1900,15 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
                             execution_passed=True,
                             stability={"passed": True},
                             pitch_in_range=True,
+                            level_comparison=dict(
+                                level_pitch_deg=2.4,
+                                imu_pitch_deg=2.5,
+                                error_deg=0.1,
+                                sample_delay_ms=4.2,
+                                within_tolerance=True,
+                            )
+                            if request_motion == "measure_stand"
+                            else None,
                             pose_verified=request_motion != "diagnostic",
                             command_trace_verified=True,
                             release_verified=True,
@@ -2005,7 +2014,8 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
             assert "--measure-stand matching" in calls[1][-1]
             assert "--walk" not in calls[1][-1]
             assert "--speed" not in calls[1][-1]
-            assert "standing_orientation.json" in capsys.readouterr().out
+            output = capsys.readouterr().out
+            assert "standing_orientation.json" in output and "sample 4.20 ms" in output
             assert not list(tmp_path.rglob("walk_review.json"))
         if request_motion == "walk":
             assert "--speed 0.045 --tempo normal" in calls[1][-1]
@@ -2088,6 +2098,34 @@ def test_forward_stance_mirrors_joint_axes_and_refuses_clipping(contract, direct
     low[i] = contract.observation_home_rad[i] - 10 * contract.command_resolution_rad
     with pytest.raises(ValueError, match="outside model limits for left_hip_pitch"):
         forward_stance(build, replace(contract, lower_rad=tuple(low)))
+
+
+def test_level_input_is_nonblocking_and_requires_direction(monkeypatch):
+    import os
+    import pty
+    from wr2.tools.qualify_stand import parse_level, poll_level_input
+
+    master, slave = pty.openpty()
+    with (
+        os.fdopen(slave, "r") as terminal,
+        os.fdopen(master, "wb", buffering=0) as remote,
+    ):
+        monkeypatch.setattr(sys, "stdin", terminal)
+        remote.write(b"3.0 back")
+        assert poll_level_input() is None
+        remote.write(b"ward\n")
+        assert parse_level(poll_level_input()) == -3
+        remote.write(b"Q\n")
+        assert poll_level_input() == "q"
+        remote.write(b"\x04")
+        with pytest.raises(EOFError):
+            poll_level_input()
+    for text in ("+2.5", "2.5 forward", "2.5° FORWARD"):
+        assert parse_level(text) == 2.5
+    assert parse_level("-3.1") == -3.1 and parse_level("0") == 0
+    for text in ("", "2.5", "nan", "+inf", "3 right", "-3 forward", "+99"):
+        with pytest.raises(ValueError):
+            parse_level(text)
 
 
 def test_standing_angles_only_count_distinct_hold_samples():
@@ -2545,6 +2583,11 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "walk_measure_unsteady",
         "walk_measure_limit",
         "walk_measure_cancel",
+        "walk_measure_quit",
+        "walk_measure_disconnect",
+        "walk_measure_mismatch",
+        "walk_measure_stuck",
+        "walk_measure_stale",
         "walk_limit",
         "walk_late",
         "walk_stale",
@@ -2639,6 +2682,10 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                     and len(self.delivery_trace) == active_start + 4
                 )
                 or (fault == "ramp_stale" and len(self.delivery_trace) > 30)
+                or (
+                    fault == "walk_measure_stale"
+                    and len(self.delivery_trace) > active_start + 10
+                )
             )
             stamps = np.full(n, now - int(stale))
             health = np.tile([28.0, 12.0, float(self.armed)], (n, 1))
@@ -2911,6 +2958,12 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             now -= 0.054
         elif fault == "walk_imu_handoff" and tick == active_start:
             now -= 0.025
+        if (
+            measure
+            and hasattr(imu, "entered")
+            and (now - imu.entered < 0.0049 or fault == "walk_measure_stuck")
+        ):
+            now = imu.entered - 0.001
         imu.diagnostics = dict(
             sensor="icm45686",
             sample_count=round(200 * now)
@@ -2938,6 +2991,12 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 "walk_measure_backward": -2.98,
                 "walk_measure_too_far": 3.5,
             }.get(fault, 2.5)
+            if (
+                fault == "walk_measure"
+                and hasattr(imu, "entered")
+                and now >= imu.entered
+            ):
+                observed = 2.8
             pitch, roll = (
                 np.deg2rad([observed if tick >= active_start - 50 else 2.3, 1]) / 2
             )
@@ -3012,6 +3071,24 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         SimpleNamespace(predict=predict),
         **(dict(speed=0.055, tempo="normal") if fault == "walk_custom" else {}),
     )
+
+    def poll_level():
+        assert measure and all(worker.armed for worker in workers.values())
+        i = len(workers["left_leg"].delivery_trace) - active_start
+        if i == 2:
+            return "3"  # Missing direction. Must keep holding.
+        if i < 80:
+            return None
+        assert i == 80
+        if fault == "walk_measure_quit":
+            return "q"
+        if fault == "walk_measure_disconnect":
+            raise EOFError("Level terminal closed")
+        imu.entered = clock.now
+        if fault in ("walk_measure_mismatch", "walk_measure_backward"):
+            return "3.0 backward"
+        return "2.7 forward"
+
     progress = []
     result = qualify_delivery.run_check(
         backend,
@@ -3020,6 +3097,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         stand=not walk,
         walk=walk and not measure,
         measure_stand=measure,
+        poll_level=poll_level,
         diagnose_timing=walk,
         progress=progress.append,
         voltage_limits={name: (9.0, 13.0) for name in limits} if walk else None,
@@ -3051,11 +3129,31 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 assert not result["all_torque_enabled"] and not result["ticks"]
                 assert "Cancelled" in result["errors"][0]
                 return
+            assert result["release_verified"] and any(
+                "[level] START" in msg for msg in progress
+            )
+            assert any("Invalid reading" in msg for msg in progress)
+            if fault in (
+                "walk_measure_quit",
+                "walk_measure_disconnect",
+                "walk_measure_stuck",
+                "walk_measure_stale",
+            ):
+                assert not result["passed"] and "level_comparison" not in result
+                assert {
+                    "walk_measure_quit": "cancelled",
+                    "walk_measure_disconnect": "terminal closed",
+                    "walk_measure_stuck": "IMU did not advance",
+                    "walk_measure_stale": "Stale encoder feedback",
+                }[fault] in result["errors"][0]
+                return
             assert result["execution_passed"] and result["release_verified"], result[
                 "errors"
             ]
             assert result["passed"] == (fault == "walk_measure")
             assert result["stability"]["passed"] == (fault != "walk_measure_unsteady")
+            pair = result["level_comparison"]
+            assert pair["within_tolerance"] == (fault != "walk_measure_mismatch")
             assert result["pitch_in_range"] == (
                 fault not in ("walk_measure_backward", "walk_measure_too_far")
             )
@@ -3080,17 +3178,28 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 "verify",
                 "stand",
             }
-            assert len(result["ticks"]) == active_start
+            assert len(result["ticks"]) == active_start + 81
+            assert pair["imu_pitch_deg"] == pytest.approx(2.8)
+            assert pair["level_pitch_deg"] == 2.7
+            assert pair["sample_delay_ms"] == pytest.approx(5)
+            assert pair["error_deg"] == pytest.approx(0.1, abs=1e-6)
+            assert (
+                pair["submitted_s"] < pair["sample_s"] < result["shutdown_requested_s"]
+            )
             assert "walk_command" not in result and "walk_metrics" not in result
             assert all("action" not in t for t in result["ticks"])
             angles = result["standing_orientation"]
-            assert angles["mean_pitch_deg"] == pytest.approx(2.5)
+            assert angles["mean_pitch_deg"] == pytest.approx(2.506)
             assert angles["mean_roll_deg"] == pytest.approx(1)
             assert angles["std_roll_deg"] == pytest.approx(0, abs=1e-6)
-            assert angles["pitch_change_deg"] == pytest.approx(0.2, abs=1e-6)
+            assert angles["pitch_change_deg"] == pytest.approx(0.206, abs=1e-6)
             assert angles["distinct_samples"] == angles["ticks"] == 50
             saved = json.loads(json.dumps(result, default=json_value, allow_nan=False))
             qualify_stand.assess(saved, build, contract, measure_stand=True)
+            saved["level_comparison"]["imu_pitch_deg"] = 2.5
+            with pytest.raises(RuntimeError, match="Digital level comparison"):
+                qualify_stand.assess(saved, build, contract, measure_stand=True)
+            saved["level_comparison"]["imu_pitch_deg"] = pair["imu_pitch_deg"]
             with pytest.raises(RuntimeError, match="mode mismatch"):
                 qualify_stand.assess(saved, build, contract, walk_policy=policy)
             saved["forward_pose"]["hips"]["left_hip_pitch"]["target_units"] = 598

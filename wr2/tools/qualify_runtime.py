@@ -353,7 +353,7 @@ def run(
             )
             manifest["measure_stand"] = dict(
                 **evidence,
-                startup="Measured pose → calibrated zero → verified standing → 5 s hold → torque release",
+                startup="Measured pose → calibrated zero → verified standing → 5 s settling → powered level entry → torque release",
                 policy_ticks=0,
                 report="standing_orientation.json",
             )
@@ -530,7 +530,8 @@ def run(
     if measure_stand:
         print(
             "Fit the overhead harness. WR2 will move to calibrated zero, then bend at both hips to test a forward stance. "
-            "No steps. The harness must catch WR2 when torque releases after the 5 s hold or on any fault.",
+            "No steps. After 5 s, torque stays ON for your digital level entry. "
+            "The harness must catch WR2 on entry, q or any fault.",
             flush=True,
         )
     if walk:
@@ -643,7 +644,13 @@ def run(
                 report["pose_verified"]
                 and report["command_trace_verified"]
                 and (not supported or report["stability"]["passed"])
-                and (not measure_stand or report["pitch_in_range"])
+                and (
+                    not measure_stand
+                    or (
+                        report["pitch_in_range"]
+                        and report["level_comparison"]["within_tolerance"]
+                    )
+                )
             ):
                 raise ValueError(
                     "Pi standing verdict differs from the recorded evidence"
@@ -700,6 +707,17 @@ def run(
         f"Saved {path}. Review before further motion. No arming permission was changed."
     )
     if measure_stand:
+        if pair := report.get("level_comparison"):
+            print(
+                f"At entry  level {pair['level_pitch_deg']:+.2f}°, "
+                f"IMU {pair['imu_pitch_deg']:+.2f}°, "
+                f"IMU minus level {pair['error_deg']:+.2f}° "
+                f"(sample {pair['sample_delay_ms']:.2f} ms after Pi input)."
+            )
+            if not pair["within_tolerance"]:
+                print_warning(
+                    "Pitch disagreement exceeds 1°. Check level placement and direction."
+                )
         if "forward_pose" in report:
             low, high = report["forward_pose"]["pitch_range_deg"]
             accepted = status == 0 and report["passed"] and report["release_verified"]
@@ -738,7 +756,7 @@ def main():
     motion.add_argument(
         "--measure-stand",
         action="store_true",
-        help="Test a forward hip adjustment for +2° to +3° pitch in a harnessed 5 s hold, then release without stepping",
+        help="Hold the forward stance under torque for a digital level reading or q, then release without stepping",
     )
     motion.add_argument(
         "--walk",
