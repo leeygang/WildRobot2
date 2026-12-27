@@ -263,9 +263,17 @@ validated ONNX bundle and takes a snapshot of the Pi's installed
 `motors.yml`. It collects 1,500 ticks at 50 Hz (about 30 seconds after
 startup). It returns the configuration snapshot, manifest, raw ticks and
 `summary.json` under `results/runtime/qualification/<session>/` on the Mac.
-The report checks the 19 encoder ages, health ages, IMU sample rate and
+The report checks the 19 encoder ages, health ages, torque states, IMU sample rate and
 freshness, inference and loop timing, zero servo target submissions and
 clean shutdown. With the current settings a tick interval over 25 ms fails.
+
+Read-only operation leaves the existing torque state unchanged. The review
+requires every servo to report torque off. If a servo reports ON, support
+WR2 and switch off servo power. Check that servo and its connections with
+power off before another attempt. `torque_on_samples` in `summary.json` counts
+distinct feedback timestamps per affected joint. Repeated snapshots of the
+same sample count once. A clean read-only shutdown only confirms that the
+workers closed.
 
 Runtime and alignment share [ServoIO](../../wr2/actuation/servo_io.py).
 Each read or write gets one attempt and **up to three retries**. Stop requests,
@@ -763,7 +771,11 @@ the Mac launcher, Pi control loop and both replays for `--measure-stand`.
 | Operator and connection | Successful capture, `q` and Enter, Ctrl-C, terminal EOF, hangup or termination request end the powered run. Disconnect detection depends on SSH and the OS. Keep the harness and physical cutoff ready. |
 | Release and result review | The Pi stops workers and verifies unload before replay. If release is unconfirmed, secure WR2 and cut power. Report transfer, evidence, schedule, command trace, stability, pitch or digital agreement failures can prevent qualification after release. |
 
-For a failed `--measure-stand` result the Mac stays at a retry prompt.
+If the Pi's separate ID, mode, travel or torque checks fail after the
+timing review, `standing_orientation.json` records `preflight_only: true`
+and the failed check. No movement was requested in that attempt.
+
+For a failed `--measure-stand` result or a missing Pi report the Mac stays at a retry prompt.
 Use `r` for a new read-only preflight and a separate `MEASURE` confirmation,
 or `q` to quit. Check the fault and verify that torque is off before retrying.
 A retry starts a new session. It never resumes midway through a movement.

@@ -1094,6 +1094,78 @@ def test_support_walk_reads_installed_voltage_limits_before_arming(
     assert all(call[0] == "close" for call in bus.calls)
 
 
+@pytest.mark.parametrize(
+    "method,reply,message",
+    [
+        ("read_loaded", True, "torque ON"),
+        ("read_loaded", None, "valid torque state"),
+        ("read_id", 100, "ID read returned 100"),
+        ("read_motor_mode", (1, 0), "position mode"),
+        ("read_angle_limits", (800, 200), "angle limits"),
+    ],
+)
+def test_bus_preflight_identifies_the_failing_check(
+    contract, monkeypatch, method, reply, message
+):
+    from wr2.tools import qualify_delivery
+
+    build = make_hardware(contract)
+    bus = Bus()
+    bus.read_id = lambda sid: sid
+    bus.read_angle_limits = lambda sid: (0, 1000)
+    bus.read_motor_mode = lambda sid: (0, 0)
+    setattr(bus, method, lambda sid: reply)
+    monkeypatch.setattr(qualify_delivery.servo_setup, "open_bus", lambda _: bus)
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=1)
+    )
+    with pytest.raises(RuntimeError, match=f"left_hip_pitch .*{message}"):
+        qualify_delivery.check_buses(build)
+    assert [op for op, _, _ in bus.calls] == ["close"]
+
+
+def test_pi_saves_failed_servo_preflight_before_opening_workers(
+    tmp_path, monkeypatch, contract
+):
+    from wr2.tools import qualify_delivery, qualify_walk
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["qualify_delivery", "--session", str(tmp_path), "--measure-stand", "matching"],
+    )
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(qualify_delivery.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(
+        PolicyBundle, "load", lambda *_: SimpleNamespace(contract=contract)
+    )
+    monkeypatch.setattr(HardwareBuild, "load", lambda *_: make_hardware(contract))
+    monkeypatch.setattr(
+        qualify_delivery, "summarize", lambda *a, **kw: {"passed": True}
+    )
+    monkeypatch.setattr(
+        qualify_walk, "evidence", lambda *_: {"stand_sha256": "matching"}
+    )
+    with (
+        patch.object(
+            qualify_delivery,
+            "check_buses",
+            side_effect=RuntimeError("left_hip_roll (ID 11) reports torque ON"),
+        ),
+        patch.object(qualify_delivery, "RealWorld") as hardware,
+    ):
+        assert qualify_delivery.main() == 1
+        hardware.assert_not_called()
+    report = json.loads((tmp_path / "standing_orientation.json").read_text())
+    assert (
+        report["preflight_only"]
+        and not report["passed"]
+        and not report["release_verified"]
+    )
+    assert report["fault"]["stage"] == "bus_preflight"
+    assert "ID 11" in report["errors"][0]
+
+
 def test_read_only_voltage_fault_keeps_rejected_readings(contract, tmp_path):
     from wr2.sim.real_world import ServoVoltageError
     from wr2.tools.qualify_runtime import summarize
@@ -2158,15 +2230,16 @@ def check_short_return_review(result, build, contract):
 
 
 @pytest.mark.parametrize("answers,code,calls", [(["q"], 1, 1), (["", "r"], 0, 2)])
+@pytest.mark.parametrize("failure", [1, RuntimeError("No powered test report")])
 def test_measurement_cli_waits_for_operator_after_failure(
-    monkeypatch, answers, code, calls
+    monkeypatch, answers, code, calls, failure
 ):
     from wr2.tools import qualify_runtime
 
     monkeypatch.setattr(sys, "argv", ["qualify_runtime", "--measure-stand"])
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
     with (
-        patch.object(qualify_runtime, "run", side_effect=[1, 0]) as run,
+        patch.object(qualify_runtime, "run", side_effect=[failure, 0]) as run,
         patch("builtins.input", side_effect=answers),
     ):
         with pytest.raises(SystemExit) as exit:
@@ -2321,6 +2394,8 @@ def test_read_only_qualification_requires_real_feedback_and_complete_log(
         for role, motors in build.boards.items():
             buses[role] = dict(
                 position_age_s=[0.01] * len(motors),
+                health=[[29, 12.2, 0] for m in motors],
+                health_time_s=[[0.0, 0.0, index // 2 * 0.04] for m in motors],
                 health_age_s=[[0.1, 0.2, 0.3]] * len(motors),
                 write_commands=0,
                 last_submit_s=None,
@@ -2359,6 +2434,13 @@ def test_read_only_qualification_requires_real_feedback_and_complete_log(
 
     summary = check(rows)
     assert summary["passed"] and summary["imu_hz"] == pytest.approx(200)
+    for row in rows[1:5]:
+        row["hardware"]["buses"]["left_leg"]["health"][1][2] = 1
+    loaded = check(rows)
+    assert not loaded["passed"] and loaded["torque_on_samples"] == {"left_hip_roll": 2}
+    assert "torque ON" in loaded["errors"][0]
+    for row in rows[1:5]:
+        row["hardware"]["buses"]["left_leg"]["health"][1][2] = 0
     assert len(summary["max_position_age_s"]) == 19
     assert "io_retries" not in summary  # Older logs did not record bus retries.
     rows[0]["action_delay_steps"] = 0

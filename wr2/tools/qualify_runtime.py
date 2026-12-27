@@ -155,6 +155,35 @@ def summarize(
                     recoveries[motor.name] = last["position_recoveries"][index]
         if any(b["write_commands"] != 0 or b["last_submit_s"] is not None for b in bus):
             errors.append(f"Unexpected servo command on {role}")
+        # Read-only workers leave any previously enabled torque unchanged.
+        # A cached torque sample can appear in many controller ticks.
+        if any(b.get("health") is None or b.get("health_time_s") is None for b in bus):
+            errors.append(f"Missing torque feedback on {role}")
+        else:
+            states = np.asarray([b["health"] for b in bus], dtype=float)
+            stamps = np.asarray([b["health_time_s"] for b in bus], dtype=float)
+            if (
+                states.shape != (len(ticks), len(motors), 3)
+                or stamps.shape != states.shape
+            ):
+                errors.append(f"Invalid torque feedback on {role}")
+                continue
+            for i, motor in enumerate(motors):
+                loaded = states[:, i, 2]
+                name = f"{role} {motor.name} (ID {motor.servo_id})"
+                if (
+                    not np.isin(loaded, (0, 1)).all()
+                    or not np.isfinite(stamps[:, i, 2]).all()
+                ):
+                    errors.append(f"{name} has invalid torque feedback")
+                    continue
+                if not loaded.any():
+                    continue
+                on = np.unique(stamps[loaded == 1, i, 2])
+                diagnostics.setdefault("torque_on_samples", {})[motor.name] = len(on)
+                errors.append(
+                    f"{name} reported torque ON in {len(on)} distinct readings. Support WR2 and cut servo power."
+                )
         ages = np.asarray([b["position_age_s"] for b in bus])
         health_ages = np.asarray([b["health_age_s"] for b in bus])
         if ages.shape != (len(ticks), len(motors)) or health_ages.shape != (
@@ -468,7 +497,7 @@ def run(
     if supported:
         print(
             f"[deploy] DONE  Policy and hardware snapshot ready. Local results in {local}\n"
-            f"[read_only] START  {STEPS} ticks at 50 Hz, about {STEPS / 50:g} s. Live sensors and inference, torque off.",
+            f"[read_only] START  {STEPS} ticks at 50 Hz, about {STEPS / 50:g} s. Checking feedback and torque state without motor commands.",
             flush=True,
         )
     else:
@@ -585,6 +614,10 @@ def run(
         )
     remote.copy(path, str(output / path.name), download=True)
     report = json.loads(path.read_text())
+    if report.get("preflight_only"):
+        print_warning(f"Pi preflight failed before arming. {report['errors'][0]}")
+        print(f"Saved {path}. This attempt sent no motor commands.")
+        return 1
     if measure_stand and not report.get("shutdown_complete"):
         print_warning("Shutdown unconfirmed. Support WR2 and cut servo power now.")
     if report.get("fault") and report.get("shutdown_error"):
@@ -816,8 +849,9 @@ def main():
         help="Check the local bundle and mapping without SSH",
     )
     args = parser.parse_args()
-    try:
-        while True:
+    interactive = args.measure_stand and not args.dry_run and sys.stdin.isatty()
+    while True:
+        try:
             status = run(
                 args.host,
                 args.bundle,
@@ -833,39 +867,31 @@ def main():
                 tempo=args.tempo,
                 reviewed_delivery=args.reviewed_delivery,
             )
-            if (
-                status != 1
-                or not args.measure_stand
-                or args.dry_run
-                or not sys.stdin.isatty()
-            ):
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            if not interactive:
+                parser.exit(1, f"Runtime qualification failed. {exc}\n")
+            print_warning(f"Runtime qualification failed. {exc}")
+            status = 1
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            parser.exit(1, f"Runtime qualification failed. {exc}\n")
+        if status != 1 or not interactive:
+            raise SystemExit(status)
+        print_warning(
+            "Measurement incomplete. No automatic rearming. Check the fault and verify torque is off."
+        )
+        while True:
+            try:
+                choice = (
+                    input("r = fresh preflight and measurement | q = quit: ")
+                    .strip()
+                    .lower()
+                )
+            except (EOFError, KeyboardInterrupt):
+                raise SystemExit(status) from None
+            if choice == "q":
                 raise SystemExit(status)
-            print_warning(
-                "Measurement incomplete. No automatic rearming. Check the fault and verify torque is off."
-            )
-            while True:
-                try:
-                    choice = (
-                        input("r = fresh preflight and measurement | q = quit: ")
-                        .strip()
-                        .lower()
-                    )
-                except (EOFError, KeyboardInterrupt):
-                    raise SystemExit(status) from None
-                if choice == "q":
-                    raise SystemExit(status)
-                if choice == "r":
-                    break
-    except (
-        RuntimeError,
-        OSError,
-        ValueError,
-        KeyError,
-        IndexError,
-        TypeError,
-        subprocess.SubprocessError,
-    ) as exc:
-        parser.exit(1, f"Runtime qualification failed. {exc}\n")
+            if choice == "r":
+                break
 
 
 if __name__ == "__main__":
