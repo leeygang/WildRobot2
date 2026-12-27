@@ -41,6 +41,103 @@ class ServoCalibration:
         return int(np.clip(self.units(radians, resolution), lower, upper))
 
 
+class DeliveryProgress:
+    """One in-flight command and one pending slot per supported-walk bus.
+
+    The owner and controller update this under the worker lock. Only a
+    completed batch retires its timestamp, even when duplicate writes skip I/O.
+    """
+
+    def __init__(self, role, period, command_timeout_s, warn=None):
+        self.role = role
+        self.period = period
+        self.limit_s = min(2 * period, command_timeout_s)
+        self.warn = warn
+        self.submitted = -1
+        self.completed = -1
+        self.outstanding = {}
+        self.late_writes = []
+        self.unrecovered = []
+
+    def check(self, now):
+        if self.outstanding:
+            seq, stamp = next(iter(self.outstanding.items()))
+            if now >= stamp + self.limit_s:
+                raise RuntimeError(
+                    f"{self.role} delivery watchdog expired on sequence {seq} "
+                    f"at {(now - stamp) * 1000:.2f} ms (limit {self.limit_s * 1000:g} ms)"
+                )
+
+    def check_slot(self, now, *, queued):
+        self.check(now)
+        if queued or len(self.outstanding) >= 2:
+            raise RuntimeError(
+                f"{self.role} delivery backlog would replace pending sequence {self.submitted}"
+            )
+
+    def submit(self, now, *, queued):
+        self.check_slot(now, queued=queued)
+        self.submitted += 1
+        self.outstanding[self.submitted] = now
+        return self.submitted
+
+    def complete(self, batch):
+        seq = batch.get("sequence")
+        submitted, started, finished = (
+            batch["submit_s"],
+            batch["start_s"],
+            batch["finish_s"],
+        )
+        if (
+            type(seq) is not int
+            or seq != self.completed + 1
+            or self.outstanding.get(seq) != submitted
+            or not submitted <= started <= finished
+        ):
+            raise RuntimeError(f"Unexpected delivery sequence {seq} on {self.role}")
+        del self.outstanding[seq]
+        self.completed = seq
+        if finished >= submitted + self.limit_s:
+            raise RuntimeError(
+                f"{self.role} sequence {seq} completed after the delivery watchdog "
+                f"({(finished - submitted) * 1000:.2f} ms, limit {self.limit_s * 1000:g} ms)"
+            )
+        if finished <= submitted + self.period:
+            for event in self.unrecovered:
+                event.update(recovered_sequence=seq, recovered_s=finished)
+            self.unrecovered.clear()
+        elif batch["writes"]:
+            queue = started - submitted
+            write = finished - started
+            event = dict(
+                kind="late_write",
+                bus=self.role,
+                tick=seq,
+                sequence=seq,
+                queue_s=queue,
+                write_s=write,
+                elapsed_s=finished - submitted,
+                writes=batch["writes"],
+                limit_s=self.period,
+            )
+            self.late_writes.append(event)
+            self.unrecovered.append(event)
+            return (
+                f"{self.role} sequence {seq} completed in {(finished - submitted) * 1000:.2f} ms "
+                f"(queue {queue * 1000:.2f} ms, write {write * 1000:.2f} ms). Continuing."
+            )
+
+    def snapshot(self):
+        return dict(
+            submitted=self.submitted,
+            completed=self.completed,
+            limit_s=self.limit_s,
+            late_writes=len(self.late_writes),
+            outstanding=list(self.outstanding),
+            oldest_submit_s=next(iter(self.outstanding.values()), None),
+        )
+
+
 class ServoWorker:
     def __init__(
         self,
@@ -78,6 +175,7 @@ class ServoWorker:
         self.last_write_latency_s = 0.0
         # Enabled only for the bounded supported command-delivery test.
         self.delivery_trace = None
+        self.delivery_progress = None
         self.position_check = None
         self.stand_feedback = {}
         self.silent_ids = set()
@@ -124,9 +222,17 @@ class ServoWorker:
         with self.lock:
             self.arm_target = tuple(units)
 
-    def submit(self, units, *, retry_ids=()):
-        now = time.monotonic()
+    def check_submission(self):
         with self.lock:
+            if not self.armed or self.error or self.stop_event.is_set():
+                raise RuntimeError(f"Servo bus {self.name} is stopped: {self.error}")
+            self.delivery_progress.check_slot(
+                time.monotonic(), queued=self.pending is not None
+            )
+
+    def submit(self, units, *, retry_ids=()):
+        with self.lock:
+            now = time.monotonic()
             if self.error or self.stop_event.is_set():
                 raise RuntimeError(f"Servo bus {self.name} is stopped: {self.error}")
             if not self.armed:
@@ -141,16 +247,28 @@ class ServoWorker:
                     raise RuntimeError(
                         "A position retry must keep the existing targets"
                     )
+            sequence = None
+            if self.delivery_progress is not None:
+                if len(units) != len(self.motors):
+                    raise RuntimeError(f"Incomplete walking command on {self.name}")
+                sequence = self.delivery_progress.submit(
+                    now, queued=self.pending is not None
+                )
             if self.pending is not None:
                 self.replaced_targets += 1
-            self.pending = (tuple(units), now, tuple(retry_ids))
+            self.pending = (tuple(units), now, tuple(retry_ids), sequence)
             self.last_submit_s = now
 
     def snapshot(self):
         if self.error:
             raise RuntimeError(f"Servo bus {self.name} failed: {self.error}")
         with self.lock:
+            progress = {}
+            if self.delivery_progress is not None:
+                self.delivery_progress.check(time.monotonic())
+                progress["delivery_progress"] = self.delivery_progress.snapshot()
             return {
+                **progress,
                 "position_units": self.position.copy(),
                 "velocity_units_s": self.velocity.copy(),
                 "position_time_s": self.position_time.copy(),
@@ -251,7 +369,7 @@ class ServoWorker:
                 ):
                     raise RuntimeError("Command watchdog expired")
                 if pending is not None:
-                    units, submitted, retry_ids = pending
+                    units, submitted, retry_ids, sequence = pending
                     delivery_start = time.monotonic()
                     self.delivery_deadline_s = submitted + min(
                         self.command_timeout_s, self.move_time_ms / 1000
@@ -261,8 +379,16 @@ class ServoWorker:
                         raise RuntimeError("Queued command expired")
                     for motor, value in zip(self.motors, units):
                         if self.stop_event.is_set():
-                            break
-                        if time.monotonic() - submitted > self.command_timeout_s:
+                            # A partial write must never appear as a completion.
+                            return
+                        now = time.monotonic()
+                        if (
+                            self.delivery_progress is not None
+                            and now >= submitted + self.delivery_progress.limit_s
+                        ):
+                            with self.lock:
+                                self.delivery_progress.check(now)
+                        if now - submitted > self.command_timeout_s:
                             raise RuntimeError("Command expired during target delivery")
                         if (
                             motor.servo_id in retry_ids
@@ -275,22 +401,32 @@ class ServoWorker:
                         else:
                             with self.lock:
                                 self.duplicate_writes_skipped += 1
+                    warning = None
                     with self.lock:
                         self.last_write_s = time.monotonic()
                         self.last_queue_latency_s = delivery_start - submitted
                         self.last_write_latency_s = self.last_write_s - delivery_start
-                        if self.delivery_trace is not None:
-                            self.delivery_trace.append(
-                                dict(
-                                    submit_s=submitted,
-                                    start_s=delivery_start,
-                                    finish_s=self.last_write_s,
-                                    writes=self.write_commands - writes_before,
-                                    units=units,
-                                    retry_ids=retry_ids,
-                                )
+                        if (
+                            self.delivery_trace is not None
+                            or self.delivery_progress is not None
+                        ):
+                            batch = dict(
+                                submit_s=submitted,
+                                start_s=delivery_start,
+                                finish_s=self.last_write_s,
+                                writes=self.write_commands - writes_before,
+                                units=units,
+                                retry_ids=retry_ids,
                             )
+                            if self.delivery_progress is not None:
+                                batch["sequence"] = sequence
+                            if self.delivery_trace is not None:
+                                self.delivery_trace.append(batch)
+                            if self.delivery_progress is not None:
+                                warning = self.delivery_progress.complete(batch)
                     self.delivery_deadline_s = None
+                    if warning and self.delivery_progress.warn:
+                        self.delivery_progress.warn(warning)
                 motor = self.motors[cursor]
                 begin = time.monotonic()
                 position = self.bus.read_position(

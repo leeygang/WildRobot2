@@ -608,6 +608,11 @@ class RealWorld:
         self._submit_units(commands, retry_joints)
 
     def _submit_units(self, commands, retry_joints):
+        # A known backlog on one leg must block the whole next frame before
+        # the other buses get new targets. Each submit rechecks under its lock.
+        for worker in self.workers.values():
+            if getattr(worker, "delivery_progress", None) is not None:
+                worker.check_submission()
         for role, values in commands.items():
             worker = self.workers[role]
             if retry_joints:

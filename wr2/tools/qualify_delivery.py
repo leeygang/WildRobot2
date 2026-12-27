@@ -194,9 +194,13 @@ def checked_feedback(backend, *, suspended_stand=False, walk_voltage=None):
     for role, worker in backend.workers.items():
         if worker.replaced_targets and not suspended_stand:
             raise RuntimeError(f"Target replaced before delivery on {role}")
-        # Suspended standing checks every completed batch, including any
-        # that finished between observations, against its own timing budget.
-        if worker.delivery_trace and not suspended_stand:
+        # The supported walk checks each completion on its bus owner.
+        # Standalone delivery and elbow qualification keep the strict gate.
+        if (
+            worker.delivery_trace
+            and not suspended_stand
+            and getattr(worker, "delivery_progress", None) is None
+        ):
             batch = worker.delivery_trace[-1]
             if batch["writes"] and batch["finish_s"] - batch["submit_s"] > period:
                 raise RuntimeError(f"Delivery exceeded one control period on {role}")
@@ -604,6 +608,13 @@ def run_check(
                 report["delivery_trace"] = {
                     role: w.delivery_trace for role, w in backend.workers.items()
                 }
+                if walk:
+                    report["delivery_progress"] = {}
+                    for role, worker in backend.workers.items():
+                        monitor = getattr(worker, "delivery_progress", None)
+                        if monitor is not None:
+                            report["delivery_progress"][role] = monitor.snapshot()
+                            report["warnings"].extend(monitor.late_writes)
         for worker in backend.workers.values():
             if worker.error:
                 raise RuntimeError(worker.error)
