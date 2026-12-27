@@ -67,8 +67,6 @@ motors:
     id: 41
     zero_unit: 139
   right_elbow_pitch:
-    # TODO: Replace servo 42 after repeated short travel and faster heating.
-    # Remeasure zero_unit and repeat delivery qualification after replacement.
     id: 42
     zero_unit: 503
   right_hip_pitch:
@@ -191,10 +189,10 @@ imu:
   level_references:
     forward:
       up:
-      - 0.0489337220788002
-      - -0.005813032388687134
-      - 0.998785138130188
-      reference_deg: 2.4
+      - 0.03872806951403618
+      - 0.03411216288805008
+      - 0.9986673593521118
+      reference_deg: -1.5
     left-right:
       up:
       - 0.025204265490174294
@@ -202,20 +200,7 @@ imu:
       - 0.9996734261512756
       reference_deg: -0.5
   level_quat_wxyz:
-  - 0.9989475607872009
-  - 0.006465496961027384
-  - -0.04540838673710823
+  - 0.9999593496322632
+  - 0.006465333513915539
+  - -0.006281266454607248
   - 0.0
-  axis_map_measurements:
-    body_z:
-    - -0.03730541209951407
-    - 0.009500191255380404
-    - 0.9992587515724828
-    body_y:
-    - -0.9956936651532126
-    - -0.09266279523877072
-    - -0.00278056690263779
-    body_x:
-    - -0.20396888603134175
-    - 0.9739216223285213
-    - 0.0993648181808555
