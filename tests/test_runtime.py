@@ -641,11 +641,12 @@ def test_position_retries_before_next_motor_without_refreshing_on_failure(
     assert not any(call[0] in ("move", "load") for call in bus.calls)
 
 
+@pytest.mark.parametrize("timeout", [False, True])
 @pytest.mark.parametrize(
     "missing, interrupts", [(1, {1}), (3, {1, 2, 3}), (3, {2}), (4, {1, 3, 4})]
 )
 def test_knee_read_resumes_after_commands_with_one_retry_budget(
-    monkeypatch, missing, interrupts
+    monkeypatch, missing, interrupts, timeout
 ):
     # Recorded standing failure: a command arrived while waiting for ID 23.
     bus = Bus()
@@ -664,6 +665,8 @@ def test_knee_read_resumes_after_commands_with_one_retry_budget(
     worker.last_sent = dict.fromkeys(ids, 516)
     worker.record_position(0, 516, 0.955)
     attempts = []
+    warnings = []
+    worker.feedback_warning = lambda kind, msg, **event: warnings.append(event)
 
     def read(sid):
         bus.record("read", sid)
@@ -675,6 +678,8 @@ def test_knee_read_resumes_after_commands_with_one_retry_budget(
         now[0] += 0.008
         if n in interrupts:
             worker.submit([516 - n, 516, 516, 516, 516, 516])
+        if timeout and n <= missing:
+            raise TimeoutError("Write timeout")
         return None if n <= missing else 515
 
     bus.read_position = read
@@ -693,7 +698,78 @@ def test_knee_read_resumes_after_commands_with_one_retry_budget(
     assert state["position_misses"][0] == missing
     assert state["position_recoveries"][0] == int(missing < 4)
     assert state["position_time_s"][0] == (now[0] if missing < 4 else 0.955)
+    assert [w["attempt"] for w in warnings] == (
+        list(range(1, missing + 1)) if timeout else []
+    )
     assert not worker.shutdown_errors and not bus.loaded
+
+
+@pytest.mark.parametrize("field", ["position", "temperature_c", "voltage_v", "loaded"])
+def test_hold_query_write_timeout_yields_to_queued_hold_and_resumes(monkeypatch, field):
+    # Session 20261227_041941_846471: the pending batch repeated the last goal.
+    bus = Bus()
+    now = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    worker = ServoWorker(
+        "right_leg",
+        bus,
+        [ServoCalibration("right_hip_pitch", 20, -1, 491)],
+        command_timeout_s=0.1,
+        health_interval_s=0,
+        move_time_ms=20,
+    )
+    worker.delivery_progress = DeliveryProgress(worker.name, 0.02, 0.1)
+    worker.delivery_trace = []
+    worker.armed = bus.loaded = True
+    worker.last_sent = {20: 399}
+    worker.record_position(0, 402, 0.995)
+    worker.health_time[:] = 0.995
+    warnings = []
+    worker.feedback_warning = lambda kind, msg, **data: warnings.append((kind, data))
+    bus.read_position = lambda sid: 402
+    original = getattr(bus, "read_" + field)
+    attempts = []
+
+    def query(sid):
+        if not worker.armed or worker.stop_event.is_set():
+            return original(sid)  # Torque release must still be confirmed.
+        attempts.append(sid)
+        if len(attempts) == 1:
+            worker.submit([399])
+            now[0] += 0.021
+            raise TimeoutError("Write timeout")
+        assert worker.delivery_progress.completed == 0
+        stamp = (
+            worker.position_time[0]
+            if field == "position"
+            else worker.health_time[
+                0, ("temperature_c", "voltage_v", "loaded").index(field)
+            ]
+        )
+        assert stamp == 0.995
+        worker.stop()
+        return original(sid)
+
+    setattr(bus, "read_" + field, query)
+    worker.run()
+    assert worker.error is None and not worker.shutdown_errors
+    assert attempts == [20, 20]
+    assert warnings == [
+        (
+            "feedback_timeout",
+            dict(
+                bus="right_leg",
+                id=20,
+                field=field,
+                attempt=1,
+                time_s=1.021,
+                command_pending=True,
+            ),
+        )
+    ]
+    assert worker.bus.read_retries == 1 and worker.bus.write_retries == 0
+    assert worker.delivery_trace[0]["writes"] == 0
+    assert not worker.delivery_progress.outstanding and not bus.loaded
 
 
 @pytest.mark.parametrize("fragmented", [False, True])

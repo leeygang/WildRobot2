@@ -176,6 +176,7 @@ class ServoWorker:
         # Enabled only for the bounded supported command-delivery test.
         self.delivery_trace = None
         self.delivery_progress = None
+        self.feedback_warning = None
         self.position_check = None
         self.stand_feedback = {}
         self.silent_ids = set()
@@ -331,9 +332,30 @@ class ServoWorker:
                 )
             self.position[index], self.position_time[index] = position, now
 
+    def _poll(self, read, sid, prior_misses):
+        """Only periodic feedback may turn a transport timeout into a missed sample."""
+        if self.feedback_warning is None:
+            return read(sid, prior_misses=prior_misses)
+
+        def timed_out(servo_id, attempt):
+            field = read.__name__.removeprefix("read_")
+            self.feedback_warning(
+                "feedback_timeout",
+                f"{self.name} ID {servo_id} {field} request timed out "
+                f"(attempt {attempt}/{RETRIES + 1}). Keeping the previous feedback timestamp.",
+                bus=self.name,
+                id=servo_id,
+                field=field,
+                attempt=attempt,
+                time_s=time.monotonic(),
+                command_pending=self.pending is not None,
+            )
+
+        return read(sid, prior_misses=prior_misses, on_timeout=timed_out)
+
     def run(self):
         cursor = health_cursor = health_skips = 0
-        prior_misses = 0
+        prior_misses = health_misses = 0
         next_health = 0.0
         try:
             while not self.stop_event.is_set():
@@ -429,8 +451,8 @@ class ServoWorker:
                         self.delivery_progress.warn(warning)
                 motor = self.motors[cursor]
                 begin = time.monotonic()
-                position = self.bus.read_position(
-                    motor.servo_id, prior_misses=prior_misses
+                position = self._poll(
+                    self.bus.read_position, motor.servo_id, prior_misses
                 )
                 missing_reply = position is None
                 now = time.monotonic()
@@ -477,15 +499,21 @@ class ServoWorker:
                     health_skips = 0
                     index, field = divmod(health_cursor, 3)
                     sid = self.motors[index].servo_id
-                    value = (
+                    read = (
                         self.bus.read_temperature_c,
                         self.bus.read_voltage_v,
                         self.bus.read_loaded,
-                    )[field](sid)
+                    )[field]
+                    value = self._poll(read, sid, health_misses)
                     if value is not None:
                         with self.lock:
                             self.health[index, field] = value
                             self.health_time[index, field] = time.monotonic()
+                    elif self.pending is not None or self.arm_target is not None:
+                        health_misses += self.bus.last_read_misses
+                        if health_misses <= RETRIES:
+                            continue  # Service the command, then resume this health field.
+                    health_misses = 0
                     health_cursor = (health_cursor + 1) % (len(self.motors) * 3)
                     next_health = now + self.health_interval_s / (len(self.motors) * 3)
                 self.stop_event.wait(0.0005)

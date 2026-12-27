@@ -142,7 +142,16 @@ class SerialTransport:
 
     def write(self, packet: bytes) -> int | None:
         self.open()
-        written = self._serial.write(packet)
+        try:
+            written = self._serial.write(packet)
+        except OSError as exc:
+            # pySerial's timeout is an OSError, outside Python's TimeoutError
+            # hierarchy. Keep disconnects and other serial faults distinct.
+            from serial import SerialTimeoutException
+
+            if isinstance(exc, SerialTimeoutException):
+                raise TimeoutError(str(exc)) from exc
+            raise
         self._serial.flush()
         return written
 

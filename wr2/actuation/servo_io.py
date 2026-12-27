@@ -34,7 +34,7 @@ class ServoIO:
     def _can_retry(self):
         return self.retry_allowed is None or self.retry_allowed()
 
-    def _read(self, operation, sid, *, warn=False, prior_misses=0):
+    def _read(self, operation, sid, *, warn=False, prior_misses=0, on_timeout=None):
         # A worker can yield the bus to a command between attempts. Count
         # only new misses here, but resume the original retry budget.
         self.last_read_misses = 0
@@ -50,8 +50,12 @@ class ServoIO:
                 value = operation(sid)
             except SafetyTimeout:
                 raise
-            except OSError:
-                if attempt == RETRIES or not self._can_retry():
+            except OSError as exc:
+                # Only background feedback polls opt in. A timed-out query
+                # counts as a miss even when a queued target preempts retry.
+                if on_timeout is not None and isinstance(exc, TimeoutError):
+                    on_timeout(sid, attempt + 1)
+                elif attempt == RETRIES or not self._can_retry():
                     raise
                 value = None
             if value is not None:  # Zero position and torque-off are valid.
@@ -61,8 +65,15 @@ class ServoIO:
                 break
         return None
 
-    def read_position(self, servo_id: int, *, prior_misses=0) -> int | None:
-        return self._read(self.raw.read_position, servo_id, prior_misses=prior_misses)
+    def read_position(
+        self, servo_id: int, *, prior_misses=0, on_timeout=None
+    ) -> int | None:
+        return self._read(
+            self.raw.read_position,
+            servo_id,
+            prior_misses=prior_misses,
+            on_timeout=on_timeout,
+        )
 
     def confirm_position_once(self, servo_id: int) -> int | None:
         """One new wire transaction inside a time-bounded anomaly check."""
@@ -72,14 +83,36 @@ class ServoIO:
     def position_frame(self):
         return getattr(self.raw, "last_position_frame", None)
 
-    def read_loaded(self, servo_id: int, *, warn=False) -> bool | None:
-        return self._read(self.raw.read_loaded, servo_id, warn=warn)
+    def read_loaded(
+        self, servo_id: int, *, warn=False, prior_misses=0, on_timeout=None
+    ) -> bool | None:
+        return self._read(
+            self.raw.read_loaded,
+            servo_id,
+            warn=warn,
+            prior_misses=prior_misses,
+            on_timeout=on_timeout,
+        )
 
-    def read_voltage_v(self, servo_id: int) -> float | None:
-        return self._read(self.raw.read_voltage_v, servo_id)
+    def read_voltage_v(
+        self, servo_id: int, *, prior_misses=0, on_timeout=None
+    ) -> float | None:
+        return self._read(
+            self.raw.read_voltage_v,
+            servo_id,
+            prior_misses=prior_misses,
+            on_timeout=on_timeout,
+        )
 
-    def read_temperature_c(self, servo_id: int) -> int | None:
-        return self._read(self.raw.read_temperature_c, servo_id)
+    def read_temperature_c(
+        self, servo_id: int, *, prior_misses=0, on_timeout=None
+    ) -> int | None:
+        return self._read(
+            self.raw.read_temperature_c,
+            servo_id,
+            prior_misses=prior_misses,
+            on_timeout=on_timeout,
+        )
 
     def read_id(self, servo_id: int) -> int | None:
         return self._read(self.raw.read_id, servo_id)

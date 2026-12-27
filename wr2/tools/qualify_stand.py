@@ -992,6 +992,7 @@ def exercise(
     )
     for role, worker in backend.workers.items():
         worker.delivery_trace = []
+        worker.feedback_warning = sequence.warning
         if walking:
             worker.delivery_progress = DeliveryProgress(
                 role, period, timing["command_timeout_s"], warn

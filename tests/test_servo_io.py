@@ -186,8 +186,33 @@ def test_no_retry_for_safety_signal():
     raw = Mock()
     raw.read_position.side_effect = SafetyTimeout("hold expired")
     with pytest.raises(SafetyTimeout):
-        ServoIO(raw).read_position(42)
+        ServoIO(raw).read_position(
+            42, on_timeout=lambda *_: pytest.fail("safety deadline")
+        )
     raw.read_position.assert_called_once()
+
+
+def test_serial_query_timeout_is_a_miss_only_for_monitored_feedback():
+    serial = pytest.importorskip("serial")
+    from wr2.actuation.htd45h import Htd45hBus, SerialTransport, SerialTransportConfig
+
+    transport = SerialTransport(SerialTransportConfig("dummy"))
+    transport._serial = Mock(is_open=True)
+    bus = Htd45hBus(transport)
+    bus.retry_allowed = lambda: False  # A target is waiting.
+    warn = Mock()
+    transport._serial.write.side_effect = serial.SerialTimeoutException("Write timeout")
+    assert bus.read_position(22, on_timeout=warn) is None
+    warn.assert_called_once_with(22, 1)
+    assert bus.last_read_misses == 1
+    with pytest.raises(TimeoutError, match="Write timeout"):
+        bus.read_loaded(22)
+    with pytest.raises(TimeoutError, match="Write timeout"):
+        bus.move(22, 515, 20)
+    transport._serial.write.side_effect = serial.SerialException("disconnected")
+    with pytest.raises(serial.SerialException, match="disconnected"):
+        bus.read_position(22, on_timeout=warn)
+    assert warn.call_count == 1
 
 
 def test_runtime_checks_deadline_before_replaying_write(monkeypatch):
