@@ -37,6 +37,10 @@ from wr2.tools.stand_feedback import MAX_TRACKING_UNITS, StandEncoderCheck, conf
 
 TICKS_PER_STEP = 2  # One 0.24 degree step per 40 ms at 50 Hz.
 STAND_SECONDS = 5.0
+# Session 20261227_034254_955778 held -2.98°. In the WR2 model a mirrored
+# 22-count hip change adds 5.55° of loaded torso pitch. Verify on the IMU.
+FORWARD_HIP_COUNTS = 22
+FORWARD_PITCH_DEG = (2.0, 3.0)
 
 
 def review_return(delivery, build, c):
@@ -239,7 +243,26 @@ def delivery_evidence(root, build, bundle, *, host=None, reviewed_delivery=None)
     raise ValueError("Complete and review supported delivery before suspended standing")
 
 
-def plan(backend, obs, limits, *, delivery_review=None, zero_first=False):
+def forward_stance(build, c):
+    """Offset only the two mirrored pitch joints from the quantized policy home."""
+    hips = {}
+    for side, sign in (("left", -1), ("right", 1)):
+        name = f"{side}_hip_pitch"
+        motor = next(m for m in build.boards[f"{side}_leg"] if m.name == name)
+        j = c.actuator_names.index(name)
+        resolution = c.command_resolution_rad
+        low, high = motor.unit_limits(resolution, c.lower_rad[j], c.upper_rad[j])
+        nominal = motor.units(c.observation_home_rad[j], resolution)
+        target = nominal + sign * motor.direction * FORWARD_HIP_COUNTS
+        if not low <= target <= high:
+            raise ValueError(f"Forward standing target outside model limits for {name}")
+        hips[name] = dict(id=motor.servo_id, nominal_units=nominal, target_units=target)
+    return dict(hips=hips, pitch_range_deg=list(FORWARD_PITCH_DEG))
+
+
+def plan(
+    backend, obs, limits, *, delivery_review=None, zero_first=False, forward_pose=None
+):
     """Check both endpoints of every ramp against installed electrical stops."""
     c = backend.contract
     initial, start_units = backend._start_pose(obs, zero_first=zero_first)
@@ -259,6 +282,8 @@ def plan(backend, obs, limits, *, delivery_review=None, zero_first=False):
             i = c.actuator_names.index(name)
             raw = float(state["position_units"][j])
             start, goal = start_units[role][j], home_units[role][j]
+            if forward_pose and name in forward_pose["hips"]:
+                goal = forward_pose["hips"][name]["target_units"]
             zero = round(motor.zero_unit)
             low, high = limits[name]
             if zero_units[role][j] != zero or not low <= zero <= high:
@@ -782,6 +807,7 @@ def exercise(
         )
         if measure_stand:
             report["measure_stand"] = True
+            report["forward_pose"] = forward_stance(backend.build, c)
         else:
             report.update(
                 walk_command=walk_policy.walk_command,
@@ -796,6 +822,7 @@ def exercise(
         limits,
         delivery_review=delivery_review,
         zero_first=walking,
+        forward_pose=report.get("forward_pose"),
     )
     report["preview"] = before
     zero_home_steps = ramp_steps(c, before, "back", "home")
@@ -824,7 +851,12 @@ def exercise(
         raise RuntimeError("Cancelled before torque enable")
     obs = checked_feedback(backend)
     start, _, _, rows = plan(
-        backend, obs, limits, delivery_review=delivery_review, zero_first=walking
+        backend,
+        obs,
+        limits,
+        delivery_review=delivery_review,
+        zero_first=walking,
+        forward_pose=report.get("forward_pose"),
     )
     for name, row in rows.items():
         if abs(row["measured"] - before[name]["measured"]) > TOLERANCE:
@@ -988,6 +1020,9 @@ def assess(report, build, c, *, walk_policy=None, measure_stand=False):
     timing = build.config["timing"]
     if report.get("measure_stand", False) != measure_stand:
         raise RuntimeError("Standing measurement mode mismatch")
+    pose = forward_stance(build, c) if measure_stand else None
+    if report.get("forward_pose") != pose:
+        raise RuntimeError("Forward standing targets differ from the configured pose")
     walking = walk_policy is not None or measure_stand
     sequence = StandSequence(build, c, report, prepare_only=walking)
     prep_ticks = sum(sequence.phases.values())
@@ -1016,6 +1051,8 @@ def assess(report, build, c, *, walk_policy=None, measure_stand=False):
                 c.lower_rad[j],
                 c.upper_rad[j],
             )
+            if pose and name in pose["hips"]:
+                home = pose["hips"][name]["target_units"]
             low, high = report["limits"][name]
             if (
                 row["id"] != motor.servo_id
@@ -1093,6 +1130,9 @@ def assess(report, build, c, *, walk_policy=None, measure_stand=False):
         if measure_stand:
             report["standing_orientation"] = standing_orientation(ticks)
             report["stability"] = qualify_walk.assess_stability(report, build)
+            pitch = report["standing_orientation"]["mean_pitch_deg"]
+            low, high = FORWARD_PITCH_DEG
+            report["pitch_in_range"] = low <= pitch <= high
         else:
             qualify_walk.verify(report, build, walk_policy)
             report["phase_ticks"].update(qualify_walk.PHASE_TICKS)

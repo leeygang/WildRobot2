@@ -1899,6 +1899,7 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
                             completed=True,
                             execution_passed=True,
                             stability={"passed": True},
+                            pitch_in_range=True,
                             pose_verified=request_motion != "diagnostic",
                             command_trace_verified=True,
                             release_verified=True,
@@ -2070,6 +2071,23 @@ def test_hold_42_is_only_a_delivery_modifier():
         run("fixture", None, speed=0.05)
     with pytest.raises(ValueError, match="require --walk"):
         run("fixture", None, stand=True, tempo="half")
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_forward_stance_mirrors_joint_axes_and_refuses_clipping(contract, direction):
+    from wr2.tools.qualify_stand import forward_stance
+
+    build = make_hardware(contract, direction)
+    pose = forward_stance(build, contract)
+    assert set(pose["hips"]) == {"left_hip_pitch", "right_hip_pitch"}
+    for side, count in (("left", -22), ("right", 22)):
+        hip = pose["hips"][f"{side}_hip_pitch"]
+        assert hip["target_units"] - hip["nominal_units"] == direction * count
+    i = contract.actuator_names.index("left_hip_pitch")
+    low = list(contract.lower_rad)
+    low[i] = contract.observation_home_rad[i] - 10 * contract.command_resolution_rad
+    with pytest.raises(ValueError, match="outside model limits for left_hip_pitch"):
+        forward_stance(build, replace(contract, lower_rad=tuple(low)))
 
 
 def test_standing_angles_only_count_distinct_hold_samples():
@@ -2522,6 +2540,10 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "walk_imu_active",
         "walk_imu_handoff",
         "walk_measure",
+        "walk_measure_backward",
+        "walk_measure_too_far",
+        "walk_measure_unsteady",
+        "walk_measure_limit",
         "walk_measure_cancel",
         "walk_limit",
         "walk_late",
@@ -2550,11 +2572,14 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     from wr2.policies.run_policy import json_value
 
     walk = bool(fault and fault.startswith("walk"))
-    measure = fault in ("walk_measure", "walk_measure_cancel")
+    measure = walk and fault.startswith("walk_measure")
 
     # The deployed bundle uses a deeper knee bend than the generic test model.
     home = list(contract.observation_home_rad)
     home[contract.actuator_names.index("left_knee_pitch")] = -0.6917080283164978
+    if measure:
+        home[contract.actuator_names.index("left_hip_pitch")] = -0.29241979122161865
+        home[contract.actuator_names.index("right_hip_pitch")] = 0.2924138903617859
     contract = replace(contract, observation_home_rad=tuple(home))
     if walk:
         contract = replace(contract, action_center_rad=tuple(home))
@@ -2568,6 +2593,9 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     if walk:
         config["motors"]["left_hip_roll"]["zero_unit"] = 508
         config["timing"]["max_imu_age_s"] = 0.05
+    if measure:
+        config["motors"]["left_hip_pitch"]["zero_unit"] = 528
+        config["motors"]["right_hip_pitch"]["zero_unit"] = 491
     for m in config["motors"].values():
         m["zero_unit"] = round(m["zero_unit"])
     path = tmp_path / "motors.yml"
@@ -2906,7 +2934,14 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 [np.cos(np.deg2rad(1.5)), 0.0, -np.sin(np.deg2rad(1.5)), 0.0]
             )
         if measure:
-            pitch, roll = np.deg2rad([-3 if tick >= active_start - 50 else -2, 1]) / 2
+            observed = {
+                "walk_measure_backward": -2.98,
+                "walk_measure_too_far": 3.5,
+            }.get(fault, 2.5)
+            pitch, roll = (
+                np.deg2rad([observed if tick >= active_start - 50 else 2.3, 1]) / 2
+            )
+            unsteady = fault == "walk_measure_unsteady" and tick >= active_start - 25
             quat = np.array(
                 [
                     np.cos(pitch) * np.cos(roll),
@@ -2934,12 +2969,16 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     if fault == "walk_zero_limit":
         workers["left_leg"].pos[3] = 615
         limits["left_knee_pitch"] = (510, 800)
+    if fault == "walk_measure_limit":
+        limits["left_hip_pitch"] = (0, 619)
 
     def confirm(prompt):
         assert not any(w.arm_done.is_set() for w in workers.values())
         assert all(m.name in prompt for ms in build.boards.values() for m in ms)
         if measure:
             assert "Type MEASURE" in prompt and "Type WALK" not in prompt
+            assert "policy home 598 → standing 620" in prompt
+            assert "policy home 421 → standing 399" in prompt
             assert "No steps" in prompt and "harness" in prompt
             return "WALK" if fault == "walk_measure_cancel" else "MEASURE"
         if walk:
@@ -3001,11 +3040,39 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     if walk:
         assert "imu_timing_events" in result
         if measure:
+            if fault == "walk_measure_limit":
+                assert not result["all_torque_enabled"] and not result["ticks"]
+                assert (
+                    "left_hip_pitch outside installed servo limits"
+                    in result["errors"][0]
+                )
+                return
             if fault == "walk_measure_cancel":
                 assert not result["all_torque_enabled"] and not result["ticks"]
                 assert "Cancelled" in result["errors"][0]
                 return
-            assert result["passed"] and result["release_verified"], result["errors"]
+            assert result["execution_passed"] and result["release_verified"], result[
+                "errors"
+            ]
+            assert result["passed"] == (fault == "walk_measure")
+            assert result["stability"]["passed"] == (fault != "walk_measure_unsteady")
+            assert result["pitch_in_range"] == (
+                fault not in ("walk_measure_backward", "walk_measure_too_far")
+            )
+            for motors in build.boards.values():
+                for motor in motors:
+                    row = result["joints"][motor.name]
+                    i = contract.actuator_names.index(motor.name)
+                    delta = {"left_hip_pitch": 22, "right_hip_pitch": -22}.get(
+                        motor.name, 0
+                    )
+                    assert (
+                        row["home"]
+                        == motor.units(home[i], contract.command_resolution_rad) + delta
+                    )
+                    assert row["back"] == motor.zero_unit
+            if fault != "walk_measure":
+                return
             assert set(result["phase_ticks"]) == {
                 "zero",
                 "verify_zero",
@@ -3017,15 +3084,19 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             assert "walk_command" not in result and "walk_metrics" not in result
             assert all("action" not in t for t in result["ticks"])
             angles = result["standing_orientation"]
-            assert angles["mean_pitch_deg"] == pytest.approx(-3)
+            assert angles["mean_pitch_deg"] == pytest.approx(2.5)
             assert angles["mean_roll_deg"] == pytest.approx(1)
             assert angles["std_roll_deg"] == pytest.approx(0, abs=1e-6)
-            assert angles["pitch_change_deg"] == pytest.approx(-1)
+            assert angles["pitch_change_deg"] == pytest.approx(0.2, abs=1e-6)
             assert angles["distinct_samples"] == angles["ticks"] == 50
             saved = json.loads(json.dumps(result, default=json_value, allow_nan=False))
             qualify_stand.assess(saved, build, contract, measure_stand=True)
             with pytest.raises(RuntimeError, match="mode mismatch"):
                 qualify_stand.assess(saved, build, contract, walk_policy=policy)
+            saved["forward_pose"]["hips"]["left_hip_pitch"]["target_units"] = 598
+            with pytest.raises(RuntimeError, match="Forward standing targets"):
+                qualify_stand.assess(saved, build, contract, measure_stand=True)
+            saved["forward_pose"]["hips"]["left_hip_pitch"]["target_units"] = 620
             saved["ticks"][-1]["action"] = [0] * 12
             with pytest.raises(RuntimeError, match="standing sequence"):
                 qualify_stand.assess(saved, build, contract, measure_stand=True)

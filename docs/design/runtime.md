@@ -656,6 +656,27 @@ changes authorization for walking.
 
 ### Measure the standing pose before taking a step
 
+`--measure-stand` tests a forward stance with a **+2° to +3° torso pitch**
+goal. It changes only the two hip pitch targets during the ramp from
+calibrated zero to standing. The pose remains fixed during the hold.
+Check the targets on the Pi confirmation screen before enabling torque.
+
+| WR2 servo | Policy home | Forward stance | Calibrated zero |
+|---|---:|---:|---:|
+| Left hip pitch, ID 10 | 598 | 620 | 528 |
+| Right hip pitch, ID 20 | 421 | 399 | 491 |
+
+The script computes targets from the bundle and installed servo mapping.
+The mirrored axes follow the joint signs used for hip pitch in
+[ToddlerBot's balance controller](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/policies/balance_pd.py).
+WR2 uses a fixed offset so we can measure the response without chasing
+IMU noise or servo backlash. The measured baseline in `20261227_034254_955778`
+was −2.98°. It provided 248 hold ticks before a right-leg feedback timeout.
+In WR2's nominal training simulation, a 22-count (5.28°) adjustment at
+each hip changed torso pitch from −0.86° to +4.67°. Applying that **change**
+to the measured baseline predicts +2.55° on hardware. The IMU reading is
+the acceptance measurement. Use `--dry-run` to inspect the local targets.
+
 Use the walking trial's overhead harness and level, nonslip floor. The
 suspended `--stand` test leaves the feet clear of the floor, so its angles
 can reflect the support. For a comparable loaded measurement, place both
@@ -674,8 +695,8 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
    1,500 read-only ticks as walking. The Pi discards the policy outputs.
 2. Review the positions and clear the limb path through full knee extension.
    Type **MEASURE** to authorize this one trial. Press Enter to cancel.
-3. WR2 moves to calibrated zero, verifies it, moves to the walking start
-   pose and verifies it. Keep hands clear. The Pi measures the torso during
+3. WR2 moves to calibrated zero, verifies it, moves to the forward stance
+   and verifies it. Keep hands clear. The Pi measures the torso during
    the five-second hold. **Torque releases immediately after the hold or on
    a fault.** The powered test never takes a step.
 
@@ -687,11 +708,14 @@ second's mean. Negative pitch means backward, positive pitch forward.
 Positive roll means right, negative roll left. A negative pitch change
 means WR2 leaned farther back over the hold.
 
-The existing final half-second stability check still applies. A steady
-lean can pass that check. Compare the angles across trials with similar
-harness loading. Record any visible contact or pull from the harness.
-The IMU alone cannot tell whether that lean caused a fall. This measurement
-leaves the walking qualification and IMU calibration unchanged.
+For a verified stance the final 50-tick mean pitch must be in range
+(`pitch_in_range`), the final half-second must pass the stability check,
+and the full motion, replay and torque release must pass. A partial recording
+can show the lean without qualifying the pose. The report saves the tested
+targets under `forward_pose`. Keep harness loading consistent between trials.
+`--stand`, `--walk`, servo zeros and IMU calibration stay unchanged. The
+walking policy still starts from its trained home. Its first command from
+the new pose needs separate testing against the step limits.
 
 ### 5. Supported walking policy test from the Mac
 

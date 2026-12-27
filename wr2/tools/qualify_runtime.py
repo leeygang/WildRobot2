@@ -389,6 +389,12 @@ def run(
                     ["--reviewed-delivery", reviewed_delivery]
                 )
     if dry_run:
+        if measure_stand:
+            from wr2.tools.qualify_stand import forward_stance
+
+            manifest["measure_stand"]["forward_pose"] = forward_stance(
+                build, bundle.contract
+            )
         if walk:
             manifest["supported_walk"]["mock"] = qualify_walk.mock_preview(policy)
         if stand:
@@ -523,7 +529,7 @@ def run(
         return 0
     if measure_stand:
         print(
-            "Fit the overhead harness. WR2 will move to calibrated zero, then stand for the measurement. "
+            "Fit the overhead harness. WR2 will move to calibrated zero, then bend at both hips to test a forward stance. "
             "No steps. The harness must catch WR2 when torque releases after the 5 s hold or on any fault.",
             flush=True,
         )
@@ -637,6 +643,7 @@ def run(
                 report["pose_verified"]
                 and report["command_trace_verified"]
                 and (not supported or report["stability"]["passed"])
+                and (not measure_stand or report["pitch_in_range"])
             ):
                 raise ValueError(
                     "Pi standing verdict differs from the recorded evidence"
@@ -693,6 +700,13 @@ def run(
         f"Saved {path}. Review before further motion. No arming permission was changed."
     )
     if measure_stand:
+        if "forward_pose" in report:
+            low, high = report["forward_pose"]["pitch_range_deg"]
+            accepted = status == 0 and report["passed"] and report["release_verified"]
+            print(
+                f"Forward stance {'VERIFIED' if accepted else 'UNVERIFIED'}  "
+                f"Target +{low:g}° to +{high:g}° with stable, verified standing. Walking targets unchanged."
+            )
         return (
             0 if status == 0 and report["passed"] and report["release_verified"] else 1
         )
@@ -724,7 +738,7 @@ def main():
     motion.add_argument(
         "--measure-stand",
         action="store_true",
-        help="Measure pitch and roll during the harnessed 5 s pre-walk hold, then release torque without stepping",
+        help="Test a forward hip adjustment for +2° to +3° pitch in a harnessed 5 s hold, then release without stepping",
     )
     motion.add_argument(
         "--walk",
