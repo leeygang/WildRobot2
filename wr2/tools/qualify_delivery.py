@@ -50,19 +50,27 @@ def check_buses(build, *, walk=False):
         with closing(ServoIO.wrap(servo_setup.open_bus(port))) as bus:
             for motor in motors:
                 sid = motor.servo_id
-                bounds = bus.read_angle_limits(sid)
-                mode = bus.read_motor_mode(sid)
-                if (
-                    bus.read_id(sid) != sid
-                    or not mode
-                    or mode[0] != 0
-                    or not bounds
-                    or not 0 <= bounds[0] < bounds[1] <= 1000
-                    or servo_setup.read_torque_state(bus, sid) is not False
-                ):
+                label = f"{role} {motor.name} (ID {sid})"
+                torque = servo_setup.read_torque_state(bus, sid)
+                if torque is None:
                     raise RuntimeError(
-                        f"Check ID, mode, limits and torque-off for {motor.name} (ID {sid})"
+                        f"{label} did not return a valid torque state. Check power and wiring."
                     )
+                if torque is not False:
+                    raise RuntimeError(
+                        f"{label} reports torque ON. Support WR2 and cut servo power."
+                    )
+                actual_id = bus.read_id(sid)
+                if actual_id != sid:
+                    raise RuntimeError(f"{label} ID read returned {actual_id!r}")
+                mode = bus.read_motor_mode(sid)
+                if not mode or mode[0] != 0:
+                    raise RuntimeError(
+                        f"{label} expected position mode 0, received {mode!r}"
+                    )
+                bounds = bus.read_angle_limits(sid)
+                if not bounds or not 0 <= bounds[0] < bounds[1] <= 1000:
+                    raise RuntimeError(f"{label} invalid angle limits {bounds!r}")
                 limits[motor.name] = bounds
                 if walk:
                     protection = bus.read_voltage_limits_v(sid)
@@ -856,7 +864,40 @@ def main():
             TypeError,
         ) as exc:
             parser.error(f"Standing preflight failed. No torque enabled. {exc}")
-    limits, voltage_limits = check_buses(build, walk=supported)
+    path = session / (
+        "standing_orientation.json"
+        if measure_stand
+        else "walk.json"
+        if walk
+        else "stand.json"
+        if args.stand
+        else "elbows.json"
+        if args.elbows
+        else "delivery.json"
+    )
+    try:
+        limits, voltage_limits = check_buses(build, walk=supported)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        # No worker was started. Do not claim to have released pre-existing torque.
+        with path.open("x") as stream:
+            json.dump(
+                dict(
+                    passed=False,
+                    completed=False,
+                    preflight_only=True,
+                    all_torque_enabled=False,
+                    release_verified=False,
+                    errors=[str(exc)],
+                    fault=dict(
+                        stage="bus_preflight",
+                        error_type=type(exc).__name__,
+                        message=str(exc),
+                    ),
+                ),
+                stream,
+            )
+        print_warning(f"Servo preflight failed before arming. {exc}")
+        return 1
     if supported:
         options["voltage_limits"] = voltage_limits
         options["diagnose_timing"] = args.diagnose_timing
@@ -870,17 +911,6 @@ def main():
             OnnxPolicy(bundle),
             action_delay_steps=bundle.contract.training_action_delay_steps,
         )
-    path = session / (
-        "standing_orientation.json"
-        if measure_stand
-        else "walk.json"
-        if walk
-        else "stand.json"
-        if args.stand
-        else "elbows.json"
-        if args.elbows
-        else "delivery.json"
-    )
     with path.open("x") as stream, output as send:
         if supported:
 
