@@ -225,10 +225,42 @@ def summarize(
         ):
             finding(f"Missing feedback on {role}")
             continue
-        if not np.all((ages >= 0) & (ages <= limits["max_position_age_s"][role])):
-            finding(f"Encoder age exceeded the limit on {role}")
-        if not np.all((health_ages >= 0) & (health_ages <= limits["max_health_age_s"])):
-            finding(f"Health age exceeded the limit on {role}")
+        for field, values, limit in (
+            ("Encoder", ages, limits["max_position_age_s"][role]),
+            ("Health", health_ages, limits["max_health_age_s"]),
+        ):
+            if not np.isfinite(values).all() or np.any(values < 0):
+                finding(f"Invalid {field.lower()} age on {role}")
+                continue
+            if not np.any(values > limit):
+                continue
+            if not (walk or diagnostic_only):
+                finding(f"{field} age exceeded the limit on {role}")
+                continue
+            # Group consecutive and recurring late samples by joint. A cached
+            # reading can appear on many control ticks.
+            per_joint = values.max(axis=2) if field == "Health" else values
+            for motor, series in zip(motors, per_joint.T):
+                late = np.flatnonzero(series > limit)
+                if late.size:
+                    peak = float(series.max())
+                    diagnostics.setdefault("warnings", []).append(
+                        dict(
+                            kind=f"stale_{field.lower()}",
+                            bus=role,
+                            joint=motor.name,
+                            id=motor.servo_id,
+                            first_tick=int(late[0]),
+                            ticks=int(late.size),
+                            max_age_s=peak,
+                            limit_s=limit,
+                            message=(
+                                f"{field} age on {role} {motor.name} (ID {motor.servo_id}) "
+                                f"peaked at {peak * 1000:.2f} ms (limit {limit * 1000:g} ms). "
+                                f"Late ticks {late.size}, first at tick {late[0]}."
+                            ),
+                        )
+                    )
         for motor, age in zip(motors, ages.max(axis=0)):
             positions[motor.name] = float(age)
         health[role] = float(health_ages.max())

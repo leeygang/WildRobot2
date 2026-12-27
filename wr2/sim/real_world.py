@@ -380,9 +380,12 @@ class RealWorld:
             worker.start()
         self.imu.start()
 
-    def read(self, *, suspended_stand=False, walk_voltage=None):
+    def read(self, *, suspended_stand=False, walk_voltage=None, read_only=False):
         timing, c = self.build.config["timing"], self.contract
         diagnostic = suspended_stand and self.armed
+        # Once initialized, keep the original timestamps for read-only review.
+        # wait_ready and the pre-arm checks still require fresh feedback.
+        allow_cached = diagnostic or (read_only and not self.armed)
         position, velocity = (
             # Keep the trained 21-joint observation layout. The two external
             # joints contribute zero position error and zero velocity.
@@ -401,7 +404,8 @@ class RealWorld:
                 state["bus_age_s"] = now - reply
                 state["poll_age_s"] = now - state.get("last_position_poll_s", reply)
                 check_stand_bus(role, state, limit)
-            bad = np.flatnonzero(~np.isfinite(ages) | (ages < 0) | (ages > limit))
+            invalid = ~np.isfinite(ages) | (ages < 0)
+            bad = np.flatnonzero(invalid if allow_cached else invalid | (ages > limit))
             if bad.size and not diagnostic:
                 details = []
                 for index in bad:
@@ -426,7 +430,10 @@ class RealWorld:
                 not np.isfinite(health).all()
                 or not np.isfinite(health_ages).all()
                 or np.any(health_ages < 0)
-                or (not diagnostic and np.any(health_ages > timing["max_health_age_s"]))
+                or (
+                    not allow_cached
+                    and np.any(health_ages > timing["max_health_age_s"])
+                )
             ):
                 raise RuntimeError(f"Missing or stale servo health on {role}")
             if np.any(health[:, 0] >= c.temperature_shutdown_c):

@@ -208,7 +208,10 @@ def run_trial(
         previous_target = start_position.copy()
         for index in range(max_steps + (0 if read_only else prepare_steps)):
             start = clock()
-            observation = backend.read()
+            if read_only and isinstance(backend, RealWorld):
+                observation = backend.read(read_only=True)
+            else:
+                observation = backend.read()
             observation.validate(len(c.actuator_names))
             tilt = float(
                 np.arccos(np.clip(-observation.projected_gravity_torso[2], -1, 1))

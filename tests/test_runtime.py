@@ -1487,11 +1487,44 @@ def test_hardware_stale_feedback_and_inclusive_temperature_stop(contract):
     def stale_ankle():
         result = snapshot(6)
         result["position_time_s"][-1] = time.monotonic() - 1.2
+        result["health_time_s"][-1, 1] = time.monotonic() - 3.1
         result["position_misses"] = [0] * 5 + [2]
         result["position_recoveries"] = [0] * 6
         return result
 
     workers["left_leg"].snapshot = stale_ankle
+    # The read-only loop can keep sampling a populated cache without
+    # manufacturing a new encoder or health timestamp.
+    with (
+        patch.object(backend, "start"),
+        patch.object(backend, "wait_ready", MockBackend(contract).read),
+        patch.object(backend, "close"),
+    ):
+        log = Log()
+        run_trial(
+            WalkPolicy(contract, Actor(), action_delay_steps=0),
+            backend,
+            [0, 0, 0],
+            max_steps=3,
+            logger=log,
+            read_only=True,
+            realtime=False,
+        )
+    assert [r["event"] for r in log.records] == [
+        "start",
+        "tick",
+        "tick",
+        "tick",
+        "complete",
+        "disabled",
+    ]
+    leg = log.records[1]["hardware"]["buses"]["left_leg"]
+    assert leg["position_age_s"][-1] >= 1.2 and leg["health_age_s"][-1, 1] >= 3.1
+    invalid = stale_ankle()
+    invalid["position_time_s"][0] = -np.inf
+    with patch.object(workers["left_leg"], "snapshot", return_value=invalid):
+        with pytest.raises(RuntimeError, match="Stale encoder"):
+            backend.read(read_only=True)
     with pytest.raises(
         RuntimeError, match=r"left_ankle_roll \(ID \d+\) age .* ms, missed reads 2"
     ):
@@ -1499,6 +1532,8 @@ def test_hardware_stale_feedback_and_inclusive_temperature_stop(contract):
     with pytest.raises(RuntimeError, match="Stale encoder"):
         backend.read(suspended_stand=True)  # The pre-arm check is still strict.
     backend.armed = True
+    with pytest.raises(RuntimeError, match="Stale encoder"):
+        backend.read(read_only=True)
     with pytest.raises(RuntimeError, match="Stale encoder"):
         backend.read()  # Walking and delivery keep their original limits.
     backend.read(suspended_stand=True)
@@ -2541,6 +2576,25 @@ def test_read_only_qualification_requires_real_feedback_and_complete_log(
     rows[0]["tempo_divisor"] = 2
     walking = check(rows, walk=True)
     assert walking["passed"]
+    late = json.loads(json.dumps(rows))
+    for i in (1, 2):
+        late[i]["hardware"]["buses"]["left_leg"]["position_age_s"][1:3] = [
+            0.10774,
+            0.10517,
+        ]
+    late[2]["hardware"]["buses"]["right_leg"]["health_age_s"][0][1] = 3.1
+    preflight = check(late, walk=True)
+    assert preflight["passed"] and not preflight["errors"]
+    assert preflight["max_position_age_s"]["left_hip_roll"] == 0.10774
+    assert len(preflight["warnings"]) == 3
+    roll, yaw, health = preflight["warnings"]
+    assert roll["joint"] == "left_hip_roll" and "107.74 ms" in roll["message"]
+    assert roll["ticks"] == 2 and roll["first_tick"] == 0
+    assert yaw["joint"] == "left_hip_yaw" and "105.17 ms" in yaw["message"]
+    assert health["joint"] == "right_hip_pitch" and "Health age" in health["message"]
+    assert not check(late)["passed"]  # Command delivery still requires fresh feedback.
+    late[1]["hardware"]["buses"]["left_leg"]["position_age_s"][1] = -0.1
+    assert not check(late, walk=True)["passed"]
     noisy = json.loads(json.dumps(rows))
     noisy[1]["hardware"]["buses"]["left_leg"]["position_age_s"][0] = 0.2
     noisy[1]["hardware"]["buses"]["right_leg"]["health_age_s"][0][1] = 9

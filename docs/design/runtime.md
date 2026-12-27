@@ -293,9 +293,18 @@ Each read or write gets one attempt and **up to three retries**. Stop requests,
 pending commands and the watchdog take priority. A moving target also has
 a retry deadline of one control period (20 ms) from submission. Torque release
 has its own retry budget during shutdown. Only a valid response updates the
-position timestamp. The leg and upper-body freshness limits remain 100 ms
-and 250 ms for preflight, delivery and general policy runs. The powered
-suspended standing test checks each board separately as described below.
+position timestamp. The leg and upper-body age limits are 100 ms and
+250 ms. After initialization, the read-only loop keeps collecting if
+valid cached servo readings exceed their age limits. During `--walk`
+preflight, both hosts treat late encoder and health readings as warnings.
+The Mac prints one warning per joint and reading type after collection.
+Look for `stale_encoder` and `stale_health` in `summary.json` for the first
+affected tick, number of late ticks, peak age and limit.
+
+The walking preflight still requires a complete trace and valid timestamps.
+The Pi checks fresh feedback again before enabling torque. Powered walking,
+delivery and elbow comparison retain their freshness requirements. The
+powered suspended standing test checks each board separately as described below.
 
 On a failed run, the summary retains metrics from completed ticks. The fault
 message gives the age at the rejected tick, which can be higher than the last
@@ -974,7 +983,7 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
    hosts check the same evidence digest, policy artifacts, hardware configuration,
    verified endpoints, command trace and torque release. The
    launcher publishes the committed revision and repeats 1,500 read-only
-   ticks at the forward command with the strict walking checks. All IMU
+   ticks at the forward command. Late servo readings produce warnings. All IMU
    samples must advance. Keep the installed `timing.qualified` unchanged.
    This takes about 30 seconds at 50 Hz. The Pi reads live encoders and
    the IMU, runs the same ONNX policy and discards its targets. This checks
