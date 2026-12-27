@@ -21,15 +21,33 @@ torso orientation. It cannot determine foot load or whole-body balance.
 
 In the powered setup trace the last 50 readings before the first adjustment
 averaged −1.18° at 620 / 399. The last 50 before saving averaged +8.22°
-at 655 / 364. The digital level read +8.1° at the saved pose.
-The simulation overpredicts torso pitch by 5.86° and 5.28° respectively.
-Both the native position actuators and the MJX training controller gave
-+13.50° at the saved pose. Replaying the final encoder readings through
+at 655 / 364. The digital level read +8.1° at the saved pose. These
+readings use gravity as the reference. The operator reported that the
+floor behind WR2 was 0.8° higher than the floor in front. With WR2's
+front-down-positive convention that gives +0.8° floor pitch and
++8.1° − 0.8° = +7.3° torso pitch relative to the floor.
+
+For a slope-matched check, rotate the MuJoCo floor and the grounded
+initial pose together about world +Y, leave gravity vertical and run
+the same five-second hold. The table compares final-second simulated
+pitch against the recorded hardware readings for each floor assumption.
+
+| Floor assumption | Simulated pitch | Sim minus IMU | Sim minus digital level |
+|---|---:|---:|---:|
+| Back higher by 0.8° (reported) | +14.41° | +6.19° | +6.31° |
+| Level | +13.50° | +5.28° | +5.40° |
+| Front higher by 0.8° | +12.59° | +4.37° | +4.49° |
+
+Both the native position actuators and the nominal training controller
+gave the same settled pitch to 0.01°. Replaying the final encoder readings through
 forward kinematics with each sole assumed flat predicts +12.99° on the
 left and +12.50° on the right. The discrepancy warrants checking the
 mechanical zero references, actual foot contact plane, loaded linkage
 deflection and the torso reference surface before changing the model.
-Subtracting 5.28° from the IMU would spoil its agreement with the level.
+Keep the IMU calibration unchanged. For the next supported walking trial,
+use 655 / 364 on a level surface and record the starting pitch, first-step
+response, foot slip, harness loading and return to stance before selecting
+a training change.
 
 ## Existing actor
 
