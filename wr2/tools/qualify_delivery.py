@@ -512,6 +512,7 @@ def run_check(
     hold_42=False,
     stand=False,
     walk=False,
+    measure_stand=False,
     diagnose_timing=False,
     progress=None,
     **kwargs,
@@ -524,18 +525,19 @@ def run_check(
         all_torque_enabled=False,
         shutdown_complete=False,
     )
+    supported = walk or measure_stand
     after_release = None
     stages = None
     try:
         try:
-            if sum((stand, elbows, hold_42, walk)) > 1:
+            if sum((stand, elbows, hold_42, walk, measure_stand)) > 1:
                 raise ValueError("Choose one powered qualification mode")
-            if walk and diagnose_timing:
+            if supported and diagnose_timing:
                 backend.imu.timing_events = deque(maxlen=64)
-            if stand or walk:
+            if stand or supported:
                 from wr2.tools import qualify_stand
 
-                if walk:
+                if supported:
                     from wr2.tools import qualify_walk
 
                     stages = qualify_walk.WalkStages(
@@ -543,6 +545,10 @@ def run_check(
                         backend.control_period_s,
                         kwargs.get("clock", time.monotonic),
                         progress,
+                    )
+                if measure_stand and not kwargs.get("stand_sha256"):
+                    raise ValueError(
+                        "Standing measurement requires verified standing evidence"
                     )
                 if walk and (
                     not isinstance(policy, qualify_walk.TrialPolicy)
@@ -558,6 +564,7 @@ def run_check(
                     limits,
                     report,
                     walk_policy=policy if walk else None,
+                    measure_stand=measure_stand,
                     stages=stages,
                     **kwargs,
                 )
@@ -568,7 +575,7 @@ def run_check(
             else:
                 exercise(backend, policy, limits, report, hold_42=hold_42, **kwargs)
         except (Exception, KeyboardInterrupt) as exc:
-            if walk and diagnose_timing:
+            if supported and diagnose_timing:
                 report["fault_time_s"] = time.monotonic()
                 poll = getattr(backend.imu, "last_poll", None)
                 if poll:
@@ -582,7 +589,7 @@ def run_check(
             if isinstance(exc, StaleImuError):
                 report["imu_fault"] = exc.details
             if (
-                walk
+                supported
                 and report["all_torque_enabled"]
                 and isinstance(exc, (ServoVoltageError, ServoStateError))
             ):
@@ -619,12 +626,12 @@ def run_check(
                 if stages:
                     stages.finish()
             finally:
-                if walk and diagnose_timing:
+                if supported and diagnose_timing:
                     report["imu_timing_events"] = list(backend.imu.timing_events)
                 report["delivery_trace"] = {
                     role: w.delivery_trace for role, w in backend.workers.items()
                 }
-                if walk:
+                if supported:
                     report["delivery_progress"] = {}
                     for role, worker in backend.workers.items():
                         monitor = getattr(worker, "delivery_progress", None)
@@ -634,7 +641,7 @@ def run_check(
         for worker in backend.workers.values():
             if worker.error:
                 raise RuntimeError(worker.error)
-        if stand or walk:
+        if stand or supported:
             if stages:
                 stages.begin("replay")
             qualify_stand.assess(
@@ -642,6 +649,7 @@ def run_check(
                 backend.build,
                 backend.contract,
                 walk_policy=policy if walk else None,
+                measure_stand=measure_stand,
             )
         elif not elbows:
             assess(backend, report)
@@ -663,7 +671,7 @@ def run_check(
         for role, w in backend.workers.items()
         if isinstance(getattr(w, "bus", None), ServoIO)
     }
-    if (stand or walk) and "warnings" in report:
+    if (stand or supported) and "warnings" in report:
         for role, counts in report["io_retries"].items():
             if counts["read"] or counts["write"]:
                 report["warnings"].append(dict(kind="io_retries", bus=role, **counts))
@@ -690,23 +698,18 @@ def run_check(
         except (ValueError, RuntimeError) as exc:
             report["errors"].append(str(exc))
     report["passed"] = not report["errors"] and report["release_verified"]
-    if stand or walk:
+    if stand or supported:
         report["completed"] = report["passed"]
         report["passed"] = (
             report["completed"]
             and report["pose_verified"]
             and report["command_trace_verified"]
         )
-        if walk:
-            window = [t for t in report.get("ticks", ()) if t["phase"] == "stand"][
-                -HOLD:
-            ]
-            if window:
-                report["standing_orientation"] = dict(
-                    mean_roll_deg=float(np.mean([t["roll_deg"] for t in window])),
-                    mean_pitch_deg=float(np.mean([t["pitch_deg"] for t in window])),
-                    ticks=len(window),
-                )
+        if report["ticks"] and "standing_orientation" not in report:
+            orientation = qualify_stand.standing_orientation(report["ticks"])
+            if orientation:
+                report["standing_orientation"] = orientation
+        if supported:
             report["execution_passed"] = report["passed"]
             report["passed"] = (
                 report["execution_passed"] and report["stability"]["passed"]
@@ -723,6 +726,7 @@ def main():
     mode.add_argument("--elbows", action="store_true")
     mode.add_argument("--hold-42", action="store_true")
     mode.add_argument("--stand", action="store_true")
+    mode.add_argument("--measure-stand", metavar="STAND_SHA256")
     mode.add_argument(
         "--walk",
         metavar="STAND_SHA256",
@@ -743,10 +747,13 @@ def main():
     bundle = PolicyBundle.load(session / "bundle")
     build = HardwareBuild.load(session / "motors.yml", bundle.contract)
     walk = args.walk is not None
+    measure_stand = args.measure_stand is not None
+    supported = walk or measure_stand
     policy = None
-    if walk:
+    if supported:
         from wr2.tools import qualify_walk
 
+    if walk:
         policy = qualify_walk.load_policy(
             bundle, speed=args.speed, tempo=args.tempo or qualify_walk.DEFAULT_TEMPO
         )
@@ -755,7 +762,7 @@ def main():
         build,
         bundle.contract,
         stand=args.stand,
-        walk=walk,
+        walk=supported,
         walk_policy=policy,
     )["passed"]:
         parser.error("Read-only qualification failed")
@@ -767,7 +774,7 @@ def main():
         signal.signal(sig, stop)
     options = {}
     output = nullcontext()
-    if walk:
+    if supported:
         from wr2.tools.stand_feedback import terminal_stream
 
         output = terminal_stream()
@@ -776,7 +783,7 @@ def main():
             flush=True,
         )
         options = qualify_walk.evidence(session.parent, build, bundle)
-        if options["stand_sha256"] != args.walk:
+        if options["stand_sha256"] != (args.walk if walk else args.measure_stand):
             parser.error(
                 "Pi standing evidence differs from the Mac. No torque enabled."
             )
@@ -798,8 +805,8 @@ def main():
             TypeError,
         ) as exc:
             parser.error(f"Standing preflight failed. No torque enabled. {exc}")
-    limits, voltage_limits = check_buses(build, walk=walk)
-    if walk:
+    limits, voltage_limits = check_buses(build, walk=supported)
+    if supported:
         options["voltage_limits"] = voltage_limits
         options["diagnose_timing"] = args.diagnose_timing
     elif args.elbows:
@@ -813,7 +820,9 @@ def main():
             action_delay_steps=bundle.contract.training_action_delay_steps,
         )
     path = session / (
-        "walk.json"
+        "standing_orientation.json"
+        if measure_stand
+        else "walk.json"
         if walk
         else "stand.json"
         if args.stand
@@ -822,7 +831,7 @@ def main():
         else "delivery.json"
     )
     with path.open("x") as stream, output as send:
-        if walk:
+        if supported:
 
             def confirm(prompt):
                 # Queue the prompt behind startup messages so it stays readable.
@@ -842,23 +851,26 @@ def main():
             hold_42=args.hold_42,
             stand=args.stand,
             walk=walk,
+            measure_stand=measure_stand,
             **options,
         )
         json.dump(result, stream, default=json_value, allow_nan=False)
     label = "Elbow comparison" if args.elbows else "Delivery test"
-    if walk:
+    if measure_stand:
+        label = "Standing measurement and stability checks"
+    elif walk:
         label = "Walking execution and final stance checks"
     elif args.stand:
         label = "Suspended standing test"
     elif args.hold_42:
         label = "18-servo delivery with ID 42 holding home"
     if (
-        walk
+        supported
         and result["passed"]
         and any(w["kind"] == "servo_voltage" for w in result["warnings"])
     ):
         print_warning(
-            "Supported walk completed with voltage warnings. Inspect the power system before further motion."
+            f"{label} completed with voltage warnings. Inspect the power system before further motion."
         )
     elif args.stand and result["completed"] and not result["passed"]:
         print_warning(

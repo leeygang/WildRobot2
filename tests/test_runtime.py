@@ -1861,6 +1861,8 @@ def test_delivery_uses_only_bounded_targets_and_requires_clean_release(
         ("diagnostic", True, True),
         ("walk", False, False),
         ("walk", True, True),
+        ("measure_stand", False, False),
+        ("measure_stand", True, True),
         ("review", False, False),
         ("review", True, True),
     ],
@@ -1871,6 +1873,7 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
     from wr2.tools import qualify_runtime as runtime
 
     calls = []
+    supported = request_motion in ("walk", "measure_stand")
     evidence = {"delivery_session": "prior", "delivery_review": {"session": "latest"}}
 
     class Pi:
@@ -1887,6 +1890,7 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
                 "elbows.json",
                 "stand.json",
                 "walk.json",
+                "standing_orientation.json",
             ):
                 local.write_text(
                     json.dumps(
@@ -1937,8 +1941,10 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
 
     def summarize(*args, stand=False, walk=False, walk_policy=None):
         assert stand == (request_motion in ("stand", "review", "diagnostic"))
-        assert walk == (request_motion == "walk")
-        if walk:
+        assert walk == supported
+        if request_motion == "measure_stand":
+            assert walk_policy is None
+        elif walk:
             assert walk_policy.walk_command == [0.045, 0, 0]
             assert walk_policy.tempo_divisor == 1
         return {"passed": passed, "errors": []}
@@ -1953,11 +1959,12 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
     mode = {request_motion: True} if request_motion else {}
     if request_motion == "diagnostic":
         mode = dict(stand=True)
-    if request_motion == "walk":
+    if supported:
         evidence.update(stand_session="stand", stand_sha256="matching")
         monkeypatch.setattr(
             "wr2.tools.qualify_walk.evidence", lambda *a, **kw: evidence
         )
+    if request_motion == "walk":
         mode.update(speed=0.045, tempo="normal")
         monkeypatch.setattr("wr2.tools.qualify_walk.OnnxPolicy", lambda b: Actor())
         monkeypatch.setattr("builtins.input", lambda prompt: "yes")
@@ -1968,16 +1975,14 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
             "wr2.tools.qualify_stand.delivery_evidence", lambda *a, **kw: evidence
         )
         mode = dict(stand=True, reviewed_delivery="latest")
-    trace = request_motion in (None, "walk")
+    trace = request_motion is None or supported
     assert runtime.run("fixture", tmp_path, diagnose_timing=trace, **mode) == int(
         not passed
     )
     assert "--read-only" in calls[0][-1]
     assert ("--diagnose-timing" in calls[0][-1]) == trace
     assert len(calls) == 1 + int(launch)
-    assert len(reviewed) == int(
-        launch and (mode.get("stand", False) or request_motion == "walk")
-    )
+    assert len(reviewed) == int(launch and (mode.get("stand", False) or supported))
     if request_motion == "walk":
         assert (
             "--walk-preflight normal --action-delay-steps 0 --command 0.045 0.0 0.0"
@@ -1994,7 +1999,13 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
         assert ("--hold-42" in calls[1][-1]) == (request_motion == "hold_42")
         assert ("--stand" in calls[1][-1]) == mode.get("stand", False)
         assert ("--walk matching" in calls[1][-1]) == (request_motion == "walk")
-        assert ("--diagnose-timing" in calls[1][-1]) == (request_motion == "walk")
+        assert ("--diagnose-timing" in calls[1][-1]) == supported
+        if request_motion == "measure_stand":
+            assert "--measure-stand matching" in calls[1][-1]
+            assert "--walk" not in calls[1][-1]
+            assert "--speed" not in calls[1][-1]
+            assert "standing_orientation.json" in capsys.readouterr().out
+            assert not list(tmp_path.rglob("walk_review.json"))
         if request_motion == "walk":
             assert "--speed 0.045 --tempo normal" in calls[1][-1]
         assert ("--reviewed-delivery latest" in calls[1][-1]) == (
@@ -2051,10 +2062,32 @@ def test_hold_42_is_only_a_delivery_modifier():
         run("fixture", None, delivery=True, reviewed_delivery="latest")
     with pytest.raises(ValueError, match="either"):
         run("fixture", None, walk=True, stand=True)
+    with pytest.raises(ValueError, match="either"):
+        run("fixture", None, walk=True, measure_stand=True)
+    with pytest.raises(ValueError, match="require --walk"):
+        run("fixture", None, measure_stand=True, speed=0.05)
     with pytest.raises(ValueError, match="require --walk"):
         run("fixture", None, speed=0.05)
     with pytest.raises(ValueError, match="require --walk"):
         run("fixture", None, stand=True, tempo="half")
+
+
+def test_standing_angles_only_count_distinct_hold_samples():
+    from wr2.tools.qualify_stand import standing_orientation
+
+    first = dict(phase="stand", imu={"sample_count": 5}, pitch_deg=-4, roll_deg=1)
+    last = dict(phase="stand", imu={"sample_count": 6}, pitch_deg=-2, roll_deg=-1)
+    report = standing_orientation(
+        [{"phase": "prepare"}, first, first, last, {"phase": "walk"}]
+    )
+    assert report == dict(
+        ticks=3,
+        distinct_samples=2,
+        mean_pitch_deg=-3,
+        mean_roll_deg=0,
+        std_pitch_deg=1,
+        std_roll_deg=1,
+    )
 
 
 def test_trial_speed_and_tempo_are_independent(contract):
@@ -2488,6 +2521,8 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "walk_imu_ramp",
         "walk_imu_active",
         "walk_imu_handoff",
+        "walk_measure",
+        "walk_measure_cancel",
         "walk_limit",
         "walk_late",
         "walk_stale",
@@ -2515,6 +2550,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     from wr2.policies.run_policy import json_value
 
     walk = bool(fault and fault.startswith("walk"))
+    measure = fault in ("walk_measure", "walk_measure_cancel")
 
     # The deployed bundle uses a deeper knee bend than the generic test model.
     home = list(contract.observation_home_rad)
@@ -2869,6 +2905,16 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             quat = np.array(
                 [np.cos(np.deg2rad(1.5)), 0.0, -np.sin(np.deg2rad(1.5)), 0.0]
             )
+        if measure:
+            pitch, roll = np.deg2rad([-3 if tick >= active_start - 50 else -2, 1]) / 2
+            quat = np.array(
+                [
+                    np.cos(pitch) * np.cos(roll),
+                    np.cos(pitch) * np.sin(roll),
+                    np.sin(pitch) * np.cos(roll),
+                    -np.sin(pitch) * np.sin(roll),
+                ]
+            )
         return ImuReading(
             quat,
             np.array([0.0, 0.2, 0.0]) if unsteady else np.zeros(3),
@@ -2892,6 +2938,10 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     def confirm(prompt):
         assert not any(w.arm_done.is_set() for w in workers.values())
         assert all(m.name in prompt for ms in build.boards.values() for m in ms)
+        if measure:
+            assert "Type MEASURE" in prompt and "Type WALK" not in prompt
+            assert "No steps" in prompt and "harness" in prompt
+            return "WALK" if fault == "walk_measure_cancel" else "MEASURE"
         if walk:
             assert "Type WALK" in prompt and "harness" in prompt
             assert "Zero" in prompt and "Standing" in prompt
@@ -2926,10 +2976,11 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
     progress = []
     result = qualify_delivery.run_check(
         backend,
-        policy if walk else None,
+        policy if walk and not measure else None,
         limits,
         stand=not walk,
-        walk=walk,
+        walk=walk and not measure,
+        measure_stand=measure,
         diagnose_timing=walk,
         progress=progress.append,
         voltage_limits={name: (9.0, 13.0) for name in limits} if walk else None,
@@ -2949,6 +3000,36 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         assert not progress and "stages" not in result
     if walk:
         assert "imu_timing_events" in result
+        if measure:
+            if fault == "walk_measure_cancel":
+                assert not result["all_torque_enabled"] and not result["ticks"]
+                assert "Cancelled" in result["errors"][0]
+                return
+            assert result["passed"] and result["release_verified"], result["errors"]
+            assert set(result["phase_ticks"]) == {
+                "zero",
+                "verify_zero",
+                "prepare",
+                "verify",
+                "stand",
+            }
+            assert len(result["ticks"]) == active_start
+            assert "walk_command" not in result and "walk_metrics" not in result
+            assert all("action" not in t for t in result["ticks"])
+            angles = result["standing_orientation"]
+            assert angles["mean_pitch_deg"] == pytest.approx(-3)
+            assert angles["mean_roll_deg"] == pytest.approx(1)
+            assert angles["std_roll_deg"] == pytest.approx(0, abs=1e-6)
+            assert angles["pitch_change_deg"] == pytest.approx(-1)
+            assert angles["distinct_samples"] == angles["ticks"] == 50
+            saved = json.loads(json.dumps(result, default=json_value, allow_nan=False))
+            qualify_stand.assess(saved, build, contract, measure_stand=True)
+            with pytest.raises(RuntimeError, match="mode mismatch"):
+                qualify_stand.assess(saved, build, contract, walk_policy=policy)
+            saved["ticks"][-1]["action"] = [0] * 12
+            with pytest.raises(RuntimeError, match="standing sequence"):
+                qualify_stand.assess(saved, build, contract, measure_stand=True)
+            return
         if fault.startswith("walk_imu_"):
             assert result["release_verified"], result["errors"]
             if fault in ("walk_imu_active", "walk_imu_ramp"):

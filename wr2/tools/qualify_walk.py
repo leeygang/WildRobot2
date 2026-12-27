@@ -38,20 +38,20 @@ class WalkStages:
 
     labels = {
         "startup": "Read the current pose with torque off",
-        "confirm": "Wait for WALK and recheck the pose",
+        "confirm": "Wait for confirmation and recheck the pose",
         "arm": "Enable torque at measured positions",
         "zero": "Move all 19 servos to calibrated zero",
         "verify_zero": "Verify calibrated zero",
         "prepare": "Move into the bent-knee standing pose",
         "verify": "Verify standing targets",
-        "stand": "Hold standing before policy control",
+        "stand": "Hold standing and measure torso pitch and roll",
         "walk": "Walking policy controls the 12 leg joints",
         "return_stand": "Ease the leg targets back to standing",
         "hold_stand": "Hold standing and measure stability before release",
         "release": "Release torque and verify all buses",
         "close": "Close devices",
         "post_release_imu": "Record IMU only after torque release",
-        "replay": "Verify recorded commands and policy outputs",
+        "replay": "Verify recorded commands and feedback",
     }
 
     def __init__(self, report, period, clock, send):
@@ -325,10 +325,11 @@ def evidence(root, build, bundle, *, host=None):
     )
 
 
-def preview(policy, report, rows, zero_steps, steps):
-    c = policy.contract
+def preview(c, policy, report, rows, zero_steps, steps):
+    measuring = policy is None
+    title = "STANDING MEASUREMENT ONLY" if measuring else "SUPPORTED WALK"
     lines = [
-        "SUPPORTED WALK. Use an overhead harness that can take the full weight at any moment.",
+        f"{title}. Use an overhead harness that can take the full weight at any moment.",
         "Support the torso upright over a level, nonslip surface. Allow full knee extension and forward travel.",
         "Check that every limb can move freely to zero from its present pose. Clear any obstruction before proceeding.",
         "Keep hands clear, secure head and neck, stop other controllers and keep a physical power cutoff in reach.",
@@ -339,7 +340,7 @@ def preview(policy, report, rows, zero_steps, steps):
         f"{r['id']:2}   {name:23}  {r['measured']:6g}    {r['back']:4}       {r['home']:4}"
         for name, r in rows.items()
     )
-    if "delivery_review" in report:
+    if "delivery_review" in report and not measuring:
         name = report["delivery_review"]["joint"]
         lines.append(
             f"Previously reviewed short travel on {name}. This joint will now follow the walking policy."
@@ -348,15 +349,31 @@ def preview(policy, report, rows, zero_steps, steps):
         [
             f"Move all 19 servos to calibrated zero over {zero_steps * c.control_period_s:.2f}s, then verify for 1s.",
             f"After zero is verified, move to standing over {steps * c.control_period_s:.2f}s, verify for 1s and hold for 5s.",
-            f"Then {WALK_TICKS} policy ticks at 50 Hz. {policy.description}",
-            "Ease back to standing over 0.5 s and hold for 1 s before torque release.",
-            "The policy controls 12 leg joints. Waist and arms including ID 42 hold home.",
+        ]
+    )
+    if measuring:
+        lines.extend(
+            [
+                "Keep both soles flat. Avoid pulling the torso forward, backward or sideways.",
+                "Measure pitch and roll for the 5 s hold. No steps. Torque releases immediately after the hold.",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                f"Then {WALK_TICKS} policy ticks at 50 Hz. {policy.description}",
+                "Ease back to standing over 0.5 s and hold for 1 s before torque release.",
+                "The policy controls 12 leg joints. Waist and arms including ID 42 hold home.",
+            ]
+        )
+    lines.extend(
+        [
             f"While powered, readings outside {c.voltage_range_v[0]:g}–{c.voltage_range_v[1]:g} V warn.",
             f"EEPROM voltage faults, temperature at {c.temperature_shutdown_c:g}°C or torque loss warn and release torque.",
             "After verified release on these faults, IMU recording continues for one second.",
-            "A fault releases torque immediately, possibly mid-step. Keep the harness in place through release.",
+            "A fault releases torque immediately. Keep the harness in place through release.",
             "Confirm the harness can catch WR2. Ctrl-C requests shutdown. Use the physical cutoff for an emergency.",
-            "Type WALK to authorize this one trial, or press Enter to cancel: ",
+            f"Type {'MEASURE' if measuring else 'WALK'} to authorize this one trial, or press Enter to cancel: ",
         ]
     )
     return "\n".join(lines)

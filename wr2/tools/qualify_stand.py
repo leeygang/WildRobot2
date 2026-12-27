@@ -686,6 +686,42 @@ def _hold_feedback(backend, voltage, report, sequence, clock, sleep):
     return obs
 
 
+def standing_orientation(ticks):
+    """Compare first and last seconds of the fixed standing pose at 50 Hz."""
+    hold = [t for t in ticks if t["phase"] == "stand"]
+    if not hold:
+        return None
+
+    # A cached IMU sample must not receive extra weight in the average.
+    def angles(window):
+        unique = {
+            t["imu"]["sample_count"]: (t["pitch_deg"], t["roll_deg"]) for t in window
+        }
+        values = np.asarray(list(unique.values()))
+        if not np.isfinite(values).all():
+            raise ValueError("Invalid standing pitch or roll")
+        return values
+
+    tail = angles(hold[-HOLD:])
+    pitch, roll = tail.mean(axis=0)
+    pitch_std, roll_std = tail.std(axis=0)
+    result = dict(
+        ticks=min(len(hold), HOLD),
+        distinct_samples=len(tail),
+        mean_pitch_deg=float(pitch),
+        mean_roll_deg=float(roll),
+        std_pitch_deg=float(pitch_std),
+        std_roll_deg=float(roll_std),
+    )
+    if len(hold) >= 2 * HOLD:
+        start = angles(hold[:HOLD]).mean(axis=0)
+        result.update(
+            pitch_change_deg=float(pitch - start[0]),
+            roll_change_deg=float(roll - start[1]),
+        )
+    return result
+
+
 def exercise(
     backend,
     limits,
@@ -694,6 +730,7 @@ def exercise(
     delivery_session,
     delivery_review=None,
     walk_policy=None,
+    measure_stand=False,
     voltage_limits=None,
     stand_session=None,
     stand_sha256=None,
@@ -728,22 +765,29 @@ def exercise(
             f"on {delivery_review['joint']}. Prior pass {delivery_session}.\n"
             f"Deviation over {TOLERANCE} units will isolate this joint and generate a warning.\n"
         )
-    walking = walk_policy is not None
+    walking = walk_policy is not None or measure_stand
     walk_voltage = None
     if walking:
         from wr2.tools import qualify_walk
 
         stages.begin("startup")
         report.update(
-            scope="One harness-supported forward policy trial. No independent balance qualification.",
+            scope="Harness-supported standing measurement only. No steps."
+            if measure_stand
+            else "One harness-supported forward policy trial. No independent balance qualification.",
             return_pose=None,
             stand_session=stand_session,
             stand_sha256=stand_sha256,
-            walk_command=walk_policy.walk_command,
-            tempo=walk_policy.tempo,
-            tempo_divisor=walk_policy.tempo_divisor,
             voltage_limits_v=voltage_limits,
         )
+        if measure_stand:
+            report["measure_stand"] = True
+        else:
+            report.update(
+                walk_command=walk_policy.walk_command,
+                tempo=walk_policy.tempo,
+                tempo_divisor=walk_policy.tempo_divisor,
+            )
     backend.start()
     backend.wait_ready()
     _, _, _, before = plan(
@@ -758,6 +802,7 @@ def exercise(
     if walking:
         stages.begin("confirm")
         prompt = qualify_walk.preview(
+            c,
             walk_policy,
             report,
             before,
@@ -772,7 +817,8 @@ def exercise(
             hold,
             zero_home_steps,
         )
-    if confirm(prompt).strip() != ("WALK" if walking else "ARM"):
+    confirmation = "MEASURE" if measure_stand else "WALK" if walking else "ARM"
+    if confirm(prompt).strip() != confirmation:
         if walking:
             stages.finish("cancelled", "No torque enabled.")
         raise RuntimeError("Cancelled before torque enable")
@@ -908,7 +954,7 @@ def exercise(
             observation_s=obs.time_s,
             tilt_rad=float(np.arccos(np.clip(-obs.projected_gravity_torso[2], -1, 1))),
         )
-        if walking and phase == "stand":
+        if phase == "stand":
             roll, pitch, _ = np.degrees(torso_euler(obs.torso_to_world_quat_wxyz))
             diag.update(
                 roll_deg=float(roll),
@@ -924,7 +970,7 @@ def exercise(
         finish_tick(begin, period, timing["command_timeout_s"], clock, sleep)
         if walking and index == sequence.phases[phase] and phase in sequence.unverified:
             stages.finish("unverified", ", ".join(sequence.unverified[phase]))
-    if walking:
+    if walking and not measure_stand:
         qualify_walk.active(
             backend,
             walk_policy,
@@ -936,18 +982,20 @@ def exercise(
         )
 
 
-def assess(report, build, c, *, walk_policy=None):
+def assess(report, build, c, *, walk_policy=None, measure_stand=False):
     """Replay the fixed, bounded schedule. Completion and verification are distinct."""
     ticks = report["ticks"]
     timing = build.config["timing"]
-    walking = walk_policy is not None
+    if report.get("measure_stand", False) != measure_stand:
+        raise RuntimeError("Standing measurement mode mismatch")
+    walking = walk_policy is not None or measure_stand
     sequence = StandSequence(build, c, report, prepare_only=walking)
     prep_ticks = sum(sequence.phases.values())
     if walking:
         from wr2.tools import qualify_walk
 
     if len(ticks) != prep_ticks + (
-        sum(qualify_walk.PHASE_TICKS.values()) if walking else 0
+        sum(qualify_walk.PHASE_TICKS.values()) if walk_policy is not None else 0
     ):
         raise RuntimeError("Incomplete motion sequence")
     for event in report["encoder_events"]:
@@ -982,7 +1030,10 @@ def assess(report, build, c, *, walk_policy=None):
     retry_writes = defaultdict(dict)
     for i, (phase, index) in enumerate(sequence.schedule()):
         t = ticks[i]
-        if t["phase"] != phase:
+        if t["phase"] != phase or (
+            measure_stand
+            and any(key in t for key in ("action", "actor_input", "command"))
+        ):
             raise RuntimeError("Incorrect suspended standing sequence")
         resend = sequence.step(phase, index, i, t["buses"])
         for role, motors in build.boards.items():
@@ -1030,7 +1081,7 @@ def assess(report, build, c, *, walk_policy=None):
     report["phase_ticks"] = sequence.phases.copy()
     if walking:
         if sequence.unverified:
-            raise RuntimeError("Walking began without verified standing")
+            raise RuntimeError("Standing targets did not verify")
         recovery = report.get("imu_hold_recovery")
         if recovery:
             i = recovery["tick"]
@@ -1039,8 +1090,12 @@ def assess(report, build, c, *, walk_policy=None):
             )
         elif "imu_hold_wait" in report or ticks[prep_ticks - 1]["imu"].get("hold_gap"):
             raise RuntimeError("Missing IMU recovery in standing trace")
-        qualify_walk.verify(report, build, walk_policy)
-        report["phase_ticks"].update(qualify_walk.PHASE_TICKS)
+        if measure_stand:
+            report["standing_orientation"] = standing_orientation(ticks)
+            report["stability"] = qualify_walk.assess_stability(report, build)
+        else:
+            qualify_walk.verify(report, build, walk_policy)
+            report["phase_ticks"].update(qualify_walk.PHASE_TICKS)
     tick_times = [t["tick_s"] for t in ticks]
     intervals = np.diff(tick_times)
     report["max_tick_interval_s"] = float(intervals.max())
@@ -1117,7 +1172,7 @@ def assess(report, build, c, *, walk_policy=None):
         if np.abs(changes[:prep_ticks]).max() > 1:
             raise RuntimeError(f"Standing command step exceeds one unit on {role}")
         if (
-            walking
+            walk_policy is not None
             and np.abs(changes[prep_ticks:]).max() * c.command_resolution_rad
             > walk_policy.max_target_step_rad + 1e-7
         ):

@@ -258,6 +258,7 @@ def run(
     walk=False,
     speed=None,
     tempo=None,
+    measure_stand=False,
 ):
     if not walk and (speed is not None or tempo is not None):
         raise ValueError("--speed and --tempo require --walk")
@@ -265,11 +266,12 @@ def run(
         raise ValueError("--reviewed-delivery requires --stand")
     if hold_42 and not delivery:
         raise ValueError("--hold-42 requires --delivery")
-    if sum((delivery, elbows, stand, walk)) > 1:
+    if sum((delivery, elbows, stand, walk, measure_stand)) > 1:
         raise ValueError(
-            "Choose either delivery, the elbow comparison, suspended standing or supported walking"
+            "Choose either delivery, elbow comparison, suspended standing, standing measurement or supported walking"
         )
-    powered = delivery or elbows or stand or walk
+    supported = walk or measure_stand
+    powered = delivery or elbows or stand or supported
     bundle = PolicyBundle.load(bundle_path)
     root = launcher.ROOT
     if git(root, "status", "--porcelain", "--", *SOURCES):
@@ -298,17 +300,19 @@ def run(
     ]
     if diagnose_timing:
         command.append("--diagnose-timing")
-    if dry_run or walk:
+    if dry_run or supported:
         build = HardwareBuild.load(
             root / "wr2/descriptions/wr2/motors.yml", bundle.contract
         )
-    if walk:
+    if supported:
         from wr2.tools import qualify_walk
 
         tempo = qualify_walk.DEFAULT_TEMPO if tempo is None else tempo
-        policy = qualify_walk.load_policy(bundle, speed=speed, tempo=tempo)
+        policy = (
+            qualify_walk.load_policy(bundle, speed=speed, tempo=tempo) if walk else None
+        )
         evidence = qualify_walk.evidence(root / base, build, bundle, host=host)
-        forward = policy.walk_command
+        forward = policy.walk_command if walk else qualify_walk.command(bundle.contract)
         command.extend(
             [
                 "--walk-preflight",
@@ -341,9 +345,19 @@ def run(
             manifest["delivery_command"].append("--elbows")
         if hold_42:
             manifest["delivery_command"].append("--hold-42")
+        if supported and diagnose_timing:
+            manifest["delivery_command"].append("--diagnose-timing")
+        if measure_stand:
+            manifest["delivery_command"].extend(
+                ["--measure-stand", evidence["stand_sha256"]]
+            )
+            manifest["measure_stand"] = dict(
+                **evidence,
+                startup="Measured pose → calibrated zero → verified standing → 5 s hold → torque release",
+                policy_ticks=0,
+                report="standing_orientation.json",
+            )
         if walk:
-            if diagnose_timing:
-                manifest["delivery_command"].append("--diagnose-timing")
             manifest["delivery_command"].extend(
                 [
                     "--walk",
@@ -400,7 +414,7 @@ def run(
         f"Read-only run on {remote.target}. Support WR2, power the servos and stop other controllers.",
         flush=True,
     )
-    if walk:
+    if supported:
         print(
             f"[deploy] START  Prepare {sha[:8]} and match the Pi hardware to the standing record.",
             flush=True,
@@ -416,7 +430,7 @@ def run(
     remote.copy(local / "motors.yml", str(output / "motors.yml"), download=True)
     build = HardwareBuild.load(local / "motors.yml", bundle.contract)
     if (
-        walk
+        supported
         and qualify_walk.evidence(root / base, build, bundle, host=host) != evidence
     ):
         raise LoopError("Standing evidence changed before preflight")
@@ -445,7 +459,7 @@ def run(
         "run_config.json",
     ):
         remote.copy(bundle.root / name, str(output / "bundle" / name))
-    if walk:
+    if supported:
         print(
             f"[deploy] DONE  Policy and hardware snapshot ready. Local results in {local}\n"
             f"[read_only] START  {STEPS} ticks at 50 Hz, about {STEPS / 50:g} s. Live sensors and inference, torque off.",
@@ -478,13 +492,13 @@ def run(
         build,
         bundle.contract,
         stand=stand,
-        walk=walk,
+        walk=supported,
         walk_policy=policy if walk else None,
     )
     if status:
         result["passed"] = False
         result["errors"].append(f"Pi command exited with status {status}")
-    if walk:
+    if supported:
         stage = result.get("read_only_stage")
         detail = ""
         if stage:
@@ -507,6 +521,12 @@ def run(
     if not powered:
         print("Read-only check complete. Torque was not enabled.")
         return 0
+    if measure_stand:
+        print(
+            "Fit the overhead harness. WR2 will move to calibrated zero, then stand for the measurement. "
+            "No steps. The harness must catch WR2 when torque releases after the 5 s hold or on any fault.",
+            flush=True,
+        )
     if walk:
         print(
             f"Matched standing test {evidence['stand_session']}. Fit the overhead harness before confirming. "
@@ -534,7 +554,9 @@ def run(
         ["ssh", *remote.options, "-t", remote.target, command]
     ).returncode
     path = local / (
-        "walk.json"
+        "standing_orientation.json"
+        if measure_stand
+        else "walk.json"
         if walk
         else "stand.json"
         if stand
@@ -542,8 +564,8 @@ def run(
         if elbows
         else "delivery.json"
     )
-    if walk:
-        print("[collect] START  Download walk.json from the Pi.", flush=True)
+    if supported:
+        print(f"[collect] START  Download {path.name} from the Pi.", flush=True)
     if (
         remote.python(
             "from pathlib import Path; import sys; p=Path(sys.argv[1]); print(int(p.is_file() and p.stat().st_size>0))",
@@ -556,7 +578,7 @@ def run(
         )
     remote.copy(path, str(output / path.name), download=True)
     report = json.loads(path.read_text())
-    if walk:
+    if supported:
         print(f"[collect] DONE  Saved {path}", flush=True)
     if "post_release_imu" in report:
         print(
@@ -587,26 +609,34 @@ def run(
                 f"at target {warning['target_units']}. See encoder_events."
             )
     completed = (
-        report.get("completed", report["passed"]) if stand or walk else report["passed"]
+        report.get("completed", report["passed"])
+        if stand or supported
+        else report["passed"]
     )
-    if (stand or walk) and completed:
+    if (stand or supported) and completed:
         from wr2.tools.qualify_stand import assess
 
         try:
-            if walk:
+            if supported:
                 print(
-                    "[Mac replay] START  Check the policy outputs and servo commands.",
+                    "[Mac replay] START  Check recorded feedback and commands.",
                     flush=True,
                 )
-            if (walk or reviewed_delivery is not None) and any(
+            if (supported or reviewed_delivery is not None) and any(
                 report.get(k, {}) != value for k, value in evidence.items()
             ):
                 raise ValueError("Pi standing evidence differs from the Mac")
-            assess(report, build, bundle.contract, walk_policy=policy if walk else None)
+            assess(
+                report,
+                build,
+                bundle.contract,
+                walk_policy=policy if walk else None,
+                measure_stand=measure_stand,
+            )
             if report["passed"] != (
                 report["pose_verified"]
                 and report["command_trace_verified"]
-                and (not walk or report["stability"]["passed"])
+                and (not supported or report["stability"]["passed"])
             ):
                 raise ValueError(
                     "Pi standing verdict differs from the recorded evidence"
@@ -615,8 +645,8 @@ def run(
             raise LoopError(
                 f"Motion trace verification failed for {path}. {exc}"
             ) from exc
-        if walk:
-            print("[Mac replay] DONE  Walking trace verified.", flush=True)
+        if supported:
+            print("[Mac replay] DONE  Motion trace verified.", flush=True)
         if not report["passed"]:
             print_warning(
                 f"Diagnostic completed without a full pass. Review {path.name} before further motion."
@@ -640,9 +670,32 @@ def run(
             indent=2,
         )
     )
+    angles = report.get("standing_orientation")
+    if angles:
+        print(
+            f"Standing pose over the last {angles['ticks']} recorded hold ticks "
+            f"({angles['distinct_samples']} distinct IMU samples)"
+        )
+        for axis, positive, negative in (
+            ("pitch", "forward", "backward"),
+            ("roll", "right", "left"),
+        ):
+            angle = angles[f"mean_{axis}_deg"]
+            direction = positive if angle > 0 else negative if angle < 0 else "level"
+            print(
+                f"  {axis.capitalize()} {angle:+.2f}° ({direction}), standard deviation {angles[f'std_{axis}_deg']:.2f}°"
+            )
+        if "pitch_change_deg" in angles:
+            print(
+                f"  Change from first to last second  pitch {angles['pitch_change_deg']:+.2f}°, roll {angles['roll_change_deg']:+.2f}°"
+            )
     print(
         f"Saved {path}. Review before further motion. No arming permission was changed."
     )
+    if measure_stand:
+        return (
+            0 if status == 0 and report["passed"] and report["release_verified"] else 1
+        )
     if walk:
         outcome = qualify_walk.physical_review(report, status)
         write_json(local / "walk_review.json", outcome)
@@ -667,6 +720,11 @@ def main():
         "--stand",
         action="store_true",
         help="After read-only timing, offer one attended suspended home pose, hold and return",
+    )
+    motion.add_argument(
+        "--measure-stand",
+        action="store_true",
+        help="Measure pitch and roll during the harnessed 5 s pre-walk hold, then release torque without stepping",
     )
     motion.add_argument(
         "--walk",
@@ -702,7 +760,7 @@ def main():
     parser.add_argument(
         "--diagnose-timing",
         action="store_true",
-        help="Trace slow ICM polls, SPI reads and garbage collection in the read-only stage and powered --walk",
+        help="Trace slow ICM polls, SPI reads and garbage collection in the read-only stage and powered --walk or --measure-stand",
     )
     parser.add_argument(
         "--dry-run",
@@ -722,6 +780,7 @@ def main():
                 args.diagnose_timing,
                 stand=args.stand,
                 walk=args.walk,
+                measure_stand=args.measure_stand,
                 speed=args.speed,
                 tempo=args.tempo,
                 reviewed_delivery=args.reviewed_delivery,
