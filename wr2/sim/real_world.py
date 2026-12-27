@@ -161,6 +161,10 @@ class WalkVoltageMonitor:
             )
 
 
+class StaleEncoderError(RuntimeError):
+    """Some encoders are late while others on the same bus are current."""
+
+
 class StaleImuError(RuntimeError):
     """Keep the rejected observation separate from the last completed tick."""
 
@@ -400,7 +404,11 @@ class RealWorld:
                             f"recovered by retry {state['position_recoveries'][index]}"
                         )
                     details.append(detail)
-                raise RuntimeError(
+                partial = bad.size < len(ages) and np.all(
+                    np.isfinite(ages) & (ages >= 0)
+                )
+                error = StaleEncoderError if partial else RuntimeError
+                raise error(
                     f"Stale encoder feedback on {role} (limit {limit * 1000:g} ms): "
                     + " | ".join(details)
                 )

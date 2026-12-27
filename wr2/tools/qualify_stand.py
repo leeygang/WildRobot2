@@ -21,7 +21,12 @@ from wr2.sensing.icm45686_imu import (
     MAX_SAMPLE_GAP_S,
     STILL_RATE_RAD_S,
 )
-from wr2.sim.real_world import StaleImuError, WalkVoltageMonitor, check_stand_bus
+from wr2.sim.real_world import (
+    StaleEncoderError,
+    StaleImuError,
+    WalkVoltageMonitor,
+    check_stand_bus,
+)
 from wr2.tools.qualify_delivery import (
     HOLD,
     RIGHT_ELBOW,
@@ -47,7 +52,7 @@ FORWARD_PITCH_DEG = (2.0, 3.0)
 LEVEL_PROMPT = (
     "Torque ON. Enter signed pitch in degrees, then press Enter.\n"
     "+0.8 forward (front lower) | -0.8 backward (front higher) | 0 level | q quit\n"
-    "Torque releases after capture or quit."
+    "Torque stays ON for a retry. Capture, q or a fault releases torque."
 )
 
 
@@ -642,31 +647,40 @@ def _hold_deadline(rejected, period):
     return stamp + min(MAX_HOLD_GAP_S, rejected["limit_s"] + period)
 
 
-def _check_hold_recovery(previous, current, rejected, period):
-    imu = current["imu"]
+def _fresh_for_hold(previous, current, rejected, period):
+    """Use the recovery freshness rule on every retry and during replay."""
     stamp = current["observation_s"]
     ages = np.asarray(current["imu_age_s"])
-    gap = imu.get("hold_gap")
-    if (
-        previous["phase"] != "stand"
-        or current["phase"] != "stand"
-        or np.linalg.norm(previous["gyro_rad_s"]) > STILL_RATE_RAD_S
-        or np.linalg.norm(current["gyro_rad_s"]) > STILL_RATE_RAD_S
-        or max(ages) > period
-        or imu["sample_count"] <= previous["imu"]["sample_count"]
-        or np.any(
-            stamp - ages
-            <= previous["observation_s"] - np.asarray(previous["imu_age_s"])
+    count = current["imu"]["sample_count"]
+    if max(ages) > period or count <= previous["imu"]["sample_count"]:
+        return False
+    times = stamp - ages
+    if np.any(times <= previous["observation_s"] - np.asarray(previous["imu_age_s"])):
+        return False
+    return rejected is None or (
+        count > rejected["sample_count"]
+        and np.all(times > rejected["checked_s"] - np.asarray(rejected["age_s"]))
+    )
+
+
+def _check_hold_recovery(previous, current, rejected, period):
+    if previous["phase"] != "stand" or current["phase"] != "stand":
+        raise RuntimeError("IMU recovery outside standing hold")
+    for tick in (previous, current):
+        rate = np.linalg.norm(tick["gyro_rad_s"])
+        if rate > STILL_RATE_RAD_S:
+            raise RuntimeError(f"Motion during IMU recovery: {rate:.4f} rad/s")
+    gap = current["imu"].get("hold_gap")
+    if gap and gap["gap_s"] > MAX_HOLD_GAP_S:
+        raise RuntimeError(f"IMU recovery gap too long: {gap['gap_s'] * 1000:.2f} ms")
+    if rejected is not None and current["observation_s"] > _hold_deadline(
+        rejected, period
+    ):
+        raise RuntimeError("IMU recovery exceeded the original hold deadline")
+    if not _fresh_for_hold(previous, current, rejected, period):
+        raise RuntimeError(
+            f"IMU recovery sample {current['imu']['sample_count']} is not fresh, ages {current['imu_age_s']} s"
         )
-        or (gap is not None and gap["gap_s"] > MAX_HOLD_GAP_S)
-    ):
-        raise RuntimeError("IMU recovery requires a fresh, stationary sample")
-    if rejected is not None and (
-        stamp > _hold_deadline(rejected, period)
-        or imu["sample_count"] <= rejected["sample_count"]
-        or np.any(stamp - ages <= rejected["checked_s"] - np.asarray(rejected["age_s"]))
-    ):
-        raise RuntimeError("IMU recovery failed to advance within the hold deadline")
 
 
 def _hold_feedback(backend, voltage, report, sequence, clock, sleep):
@@ -674,8 +688,36 @@ def _hold_feedback(backend, voltage, report, sequence, clock, sleep):
     previous = report["ticks"][-1]
     tick = len(report["ticks"])
     rejected = None
+    start = clock()
+    period = backend.control_period_s
     try:
         obs = checked_feedback(backend, walk_voltage=voltage)
+    except StaleEncoderError as exc:
+        # Only a fixed measurement pose may wait for a partial encoder
+        # refresh. Re-read the entire observation, never retimestamp the cache.
+        if not report.get("measure_stand"):
+            raise
+        while clock() < start + period:
+            sleep(0.001)
+            try:
+                obs = checked_feedback(backend, walk_voltage=voltage)
+            except StaleEncoderError:
+                continue
+            if (
+                obs.time_s > start + period
+                or np.linalg.norm(obs.angular_velocity_torso_rad_s) > STILL_RATE_RAD_S
+            ):
+                raise exc
+            break
+        else:
+            raise
+        elapsed = obs.time_s - start
+        sequence.warning(
+            "encoder_recovered",
+            f"{exc}. Fresh feedback after {elapsed * 1000:.2f} ms.",
+            tick=tick,
+            elapsed_s=elapsed,
+        )
     except StaleImuError as exc:
         rejected = exc.details
         age = max(rejected["age_s"])
@@ -689,13 +731,24 @@ def _hold_feedback(backend, voltage, report, sequence, clock, sleep):
             tick=tick,
             **rejected,
         )
+        rejected["skipped_polls"] = 0
         while clock() < deadline:
             sleep(min(0.001, max(0, deadline - clock())))
             try:
                 obs = checked_feedback(backend, walk_voltage=voltage)
             except StaleImuError:
                 continue
-            break
+            # A buffered report can clear the normal 50 ms gate yet still
+            # predate the pause. Keep waiting within the original deadline.
+            diag = backend.last_diagnostics
+            diag["observation_s"] = obs.time_s
+            if np.linalg.norm(obs.angular_velocity_torso_rad_s) > STILL_RATE_RAD_S:
+                raise RuntimeError("Motion during IMU recovery")
+            if _fresh_for_hold(previous, diag, rejected, period):
+                break
+            rejected["skipped_polls"] += 1
+            rejected["last_skipped_age_s"] = float(max(diag["imu_age_s"]))
+            rejected["last_skipped_count"] = diag["imu"]["sample_count"]
         else:
             raise
 
@@ -765,20 +818,20 @@ def _level_input(poll, ready, stages, clock):
         return None
 
 
-def _level_feedback(backend, voltage, submitted, previous_count, clock, sleep):
+def _level_feedback(backend, voltage, obs, submitted, previous_count, clock, sleep):
     """Keep full safety checks while waiting for the first new ICM snapshot."""
     deadline = submitted + backend.control_period_s
-    while clock() < deadline:
-        obs = checked_feedback(backend, walk_voltage=voltage)
+    while True:
         diag = backend.last_diagnostics
         if (
             obs.time_s - max(diag["imu_age_s"]) >= submitted
             and diag["imu"]["sample_count"] > previous_count
-            and obs.time_s <= deadline
         ):
             return obs
+        if clock() >= deadline:
+            raise RuntimeError("IMU did not advance after the digital level entry")
         sleep(0.0005)
-    raise RuntimeError("IMU did not advance after the digital level entry")
+        obs = checked_feedback(backend, walk_voltage=voltage)
 
 
 def level_comparison(entry, tick, period):
@@ -1021,24 +1074,10 @@ def exercise(
             level_entry = _level_input(
                 poll_level, phase == "stand" and index > hold, stages, clock
             )
-            if level_entry is not None:
-                report["level_input"] = level_entry
-            elif phase == "stand" and index == sequence.phases[phase]:
-                sequence.phases[phase] += 1
-                report["hold_ticks"] = sequence.phases[phase]
         tick = len(ticks)
         if ticks and begin - ticks[-1]["tick_s"] > deadline:
             sequence.warning("late_tick", f"Late {phase} tick {tick}.", tick=tick)
-        if level_entry is not None:
-            obs = _level_feedback(
-                backend,
-                walk_voltage,
-                level_entry["submitted_s"],
-                last_sample,
-                clock,
-                sleep,
-            )
-        elif can_wait:
+        if can_wait:
             obs = _hold_feedback(backend, walk_voltage, report, sequence, clock, sleep)
             if "imu_hold_recovery" in report:
                 # Start the accepted tick at the fresh observation. Preserve the
@@ -1049,6 +1088,39 @@ def exercise(
             obs = checked_feedback(
                 backend, suspended_stand=not walking, walk_voltage=walk_voltage
             )
+        if level_entry is not None:
+            submitted = level_entry["submitted_s"]
+            obs = _level_feedback(
+                backend, walk_voltage, obs, submitted, last_sample, clock, sleep
+            )
+            if obs.time_s - submitted > period or begin > submitted:
+                if (
+                    not can_wait
+                    or max(backend.last_diagnostics["imu_age_s"]) > period
+                    or np.linalg.norm(obs.angular_velocity_torso_rad_s)
+                    > STILL_RATE_RAD_S
+                ):
+                    raise RuntimeError(
+                        "Late level entry without fresh stationary feedback"
+                    )
+                sequence.warning(
+                    "level_retry",
+                    "Timing mismatch. Reading discarded. Torque ON. Enter a new signed angle or q.",
+                    tick=tick,
+                    elapsed_s=obs.time_s - submitted,
+                )
+                level_entry = None
+                begin = obs.time_s
+            else:
+                report["level_input"] = level_entry
+        if (
+            measure_stand
+            and phase == "stand"
+            and index == sequence.phases[phase]
+            and level_entry is None
+        ):
+            sequence.phases[phase] += 1
+            report["hold_ticks"] = sequence.phases[phase]
         diag = backend.last_diagnostics
         if (
             walking

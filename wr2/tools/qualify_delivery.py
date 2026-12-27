@@ -3,6 +3,7 @@
 import argparse
 from collections import deque
 from contextlib import closing, nullcontext
+import gc
 import json
 from pathlib import Path
 import signal
@@ -528,6 +529,7 @@ def run_check(
     supported = walk or measure_stand
     after_release = None
     stages = None
+    restore_gc = False
     try:
         try:
             if sum((stand, elbows, hold_42, walk, measure_stand)) > 1:
@@ -559,6 +561,12 @@ def run_check(
                     raise ValueError(
                         "Walking requires verified standing evidence and a real-time policy"
                     )
+                # Full collections of the retained trace took 47–113 ms on the
+                # Pi. Defer cyclic scans until the hardware workers have closed.
+                restore_gc = gc.isenabled()
+                if restore_gc:
+                    gc.disable()
+                report["cyclic_gc_deferred"] = True
                 qualify_stand.exercise(
                     backend,
                     limits,
@@ -575,6 +583,15 @@ def run_check(
             else:
                 exercise(backend, policy, limits, report, hold_42=hold_42, **kwargs)
         except (Exception, KeyboardInterrupt) as exc:
+            if supported:
+                report["fault"] = dict(
+                    stage=stages.current["stage"]
+                    if stages and stages.current
+                    else None,
+                    tick=len(report["ticks"]),
+                    error_type=type(exc).__name__,
+                    message=str(exc),
+                )
             if supported and diagnose_timing:
                 report["fault_time_s"] = time.monotonic()
                 poll = getattr(backend.imu, "last_poll", None)
@@ -626,6 +643,8 @@ def run_check(
                 if stages:
                     stages.finish()
             finally:
+                if restore_gc:
+                    gc.enable()
                 if supported and diagnose_timing:
                     report["imu_timing_events"] = list(backend.imu.timing_events)
                 report["delivery_trace"] = {
