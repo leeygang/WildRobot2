@@ -189,6 +189,35 @@ class ServoIO:
             verify="torque enable" if loaded else "torque unload",
         )
 
+    def release_all(self, servo_ids, *, retry_delay_s):
+        """Send torque-off to the entire bus before waiting for any reply."""
+        checks = {sid: [] for sid in servo_ids}
+        pending = list(checks)
+        for attempt in range(RETRIES + 1):
+            if attempt:
+                time.sleep(retry_delay_s)
+                self.write_retries += len(pending)
+                self.read_retries += len(pending)
+            # One raw write/read pair per round. Torque-off is idempotent.
+            # A silent servo must never delay the first unload of its peers.
+            for sid in pending:
+                row = {"loaded": None}
+                checks[sid].append(row)
+                try:
+                    if self.raw.set_loaded(sid, False) is False:
+                        row["write_error"] = "Incomplete torque-off write"
+                except Exception as exc:
+                    row["write_error"] = str(exc)
+            for sid in pending:
+                try:
+                    checks[sid][-1]["loaded"] = self.raw.read_loaded(sid)
+                except Exception as exc:
+                    checks[sid][-1]["read_error"] = str(exc)
+            pending = [sid for sid in pending if checks[sid][-1]["loaded"] is not False]
+            if not pending:
+                break
+        return checks
+
     def write_id(self, old_id: int, new_id: int, *, sleep_fn=time.sleep) -> None:
         def confirmed():
             sleep_fn(0.2)

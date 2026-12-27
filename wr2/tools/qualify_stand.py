@@ -683,9 +683,8 @@ def _check_hold_recovery(previous, current, rejected, period):
         )
 
 
-def _hold_feedback(backend, voltage, report, sequence, clock, sleep):
-    """Wait for fresh feedback once, without resubmitting or advancing the pose."""
-    previous = report["ticks"][-1]
+def _preparation_feedback(backend, voltage, report, sequence, phase, clock, sleep):
+    """Wait for a fresh observation without advancing the current command."""
     tick = len(report["ticks"])
     rejected = None
     start = clock()
@@ -693,32 +692,38 @@ def _hold_feedback(backend, voltage, report, sequence, clock, sleep):
     try:
         obs = checked_feedback(backend, walk_voltage=voltage)
     except StaleEncoderError as exc:
-        # Only a fixed measurement pose may wait for a partial encoder
-        # refresh. Re-read the entire observation, never retimestamp the cache.
+        # Re-read the entire observation before advancing. The measurement
+        # ramp changes by at most one count every TICKS_PER_STEP ticks.
         if not report.get("measure_stand"):
             raise
-        while clock() < start + period:
-            sleep(0.001)
+        ramp = phase in ("zero", "prepare")
+        deadline = start + period * (TICKS_PER_STEP if ramp else 1)
+        while clock() < deadline:
+            sleep(min(0.001, max(0, deadline - clock())))
             try:
                 obs = checked_feedback(backend, walk_voltage=voltage)
             except StaleEncoderError:
                 continue
-            if (
-                obs.time_s > start + period
-                or np.linalg.norm(obs.angular_velocity_torso_rad_s) > STILL_RATE_RAD_S
+            if obs.time_s > deadline or (
+                not ramp
+                and np.linalg.norm(obs.angular_velocity_torso_rad_s) > STILL_RATE_RAD_S
             ):
                 raise exc
             break
         else:
             raise
         elapsed = obs.time_s - start
+        backend.last_diagnostics["encoder_wait_s"] = elapsed
         sequence.warning(
             "encoder_recovered",
             f"{exc}. Fresh feedback after {elapsed * 1000:.2f} ms.",
             tick=tick,
+            phase=phase,
             elapsed_s=elapsed,
         )
     except StaleImuError as exc:
+        if phase != "stand":
+            raise
         rejected = exc.details
         age = max(rejected["age_s"])
         deadline = _hold_deadline(rejected, backend.control_period_s)
@@ -744,7 +749,7 @@ def _hold_feedback(backend, voltage, report, sequence, clock, sleep):
             diag["observation_s"] = obs.time_s
             if np.linalg.norm(obs.angular_velocity_torso_rad_s) > STILL_RATE_RAD_S:
                 raise RuntimeError("Motion during IMU recovery")
-            if _fresh_for_hold(previous, diag, rejected, period):
+            if _fresh_for_hold(report["ticks"][-1], diag, rejected, period):
                 break
             rejected["skipped_polls"] += 1
             rejected["last_skipped_age_s"] = float(max(diag["imu_age_s"]))
@@ -752,6 +757,8 @@ def _hold_feedback(backend, voltage, report, sequence, clock, sleep):
         else:
             raise
 
+    if phase != "stand":
+        return obs
     diag = backend.last_diagnostics
     imu = diag["imu"]
     gap = imu.get("hold_gap")
@@ -762,7 +769,9 @@ def _hold_feedback(backend, voltage, report, sequence, clock, sleep):
             observation_s=obs.time_s,
             gyro_rad_s=obs.angular_velocity_torso_rad_s,
         )
-        _check_hold_recovery(previous, diag, rejected, backend.control_period_s)
+        _check_hold_recovery(
+            report["ticks"][-1], diag, rejected, backend.control_period_s
+        )
         report["imu_hold_recovery"] = sequence.warning(
             "imu_recovered",
             f"Stationary hold tick {tick}: IMU recovered. Fresh sample age {max(diag['imu_age_s']) * 1000:.2f} ms.",
@@ -1077,12 +1086,17 @@ def exercise(
         tick = len(ticks)
         if ticks and begin - ticks[-1]["tick_s"] > deadline:
             sequence.warning("late_tick", f"Late {phase} tick {tick}.", tick=tick)
-        if can_wait:
-            obs = _hold_feedback(backend, walk_voltage, report, sequence, clock, sleep)
+        if can_wait or (measure_stand and phase != "stand"):
+            obs = _preparation_feedback(
+                backend, walk_voltage, report, sequence, phase, clock, sleep
+            )
+            if "encoder_wait_s" in backend.last_diagnostics and level_entry is None:
+                # Pace the next command from recovery, without a catch-up tick.
+                begin = obs.time_s
             if "imu_hold_recovery" in report:
                 # Start the accepted tick at the fresh observation. Preserve the
                 # attempted read time and never compress the next command.
-                report["imu_hold_recovery"]["attempt_s"] = begin
+                report["imu_hold_recovery"]["attempt_s"] = attempt
                 begin = obs.time_s
         else:
             obs = checked_feedback(

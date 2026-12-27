@@ -2157,6 +2157,23 @@ def check_short_return_review(result, build, contract):
         review_return(log, build, contract)
 
 
+@pytest.mark.parametrize("answers,code,calls", [(["q"], 1, 1), (["", "r"], 0, 2)])
+def test_measurement_cli_waits_for_operator_after_failure(
+    monkeypatch, answers, code, calls
+):
+    from wr2.tools import qualify_runtime
+
+    monkeypatch.setattr(sys, "argv", ["qualify_runtime", "--measure-stand"])
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    with (
+        patch.object(qualify_runtime, "run", side_effect=[1, 0]) as run,
+        patch("builtins.input", side_effect=answers),
+    ):
+        with pytest.raises(SystemExit) as exit:
+            qualify_runtime.main()
+        assert exit.value.code == code and run.call_count == calls
+
+
 def test_hold_42_is_only_a_delivery_modifier():
     from wr2.tools.qualify_runtime import run
 
@@ -2685,6 +2702,8 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "walk_measure",
         "walk_measure_gc",
         "walk_measure_encoder_delay",
+        "walk_measure_ramp_delay",
+        "walk_measure_ramp_and_release_fault",
         "walk_measure_encoder_stalled",
         "walk_measure_late_level",
         "walk_measure_backward",
@@ -2798,6 +2817,21 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 )
             )
             stamps = np.full(n, now - int(stale))
+            # 20261227_050343_969012: ID 11 was late 14 ticks into preparation.
+            if (
+                fault
+                in ("walk_measure_ramp_delay", "walk_measure_ramp_and_release_fault")
+                and self.armed
+                and self.motors[1].name == "left_hip_roll"
+                and len(self.delivery_trace) == zero_duration + 14
+            ):
+                if not hasattr(self, "gap_start"):
+                    self.gap_start = now
+                if (
+                    fault == "walk_measure_ramp_and_release_fault"
+                    or now - self.gap_start < 0.031
+                ):
+                    stamps[1] = self.gap_start - 0.10387
             if (
                 fault in ("walk_measure_encoder_delay", "walk_measure_encoder_stalled")
                 and self.armed
@@ -3023,7 +3057,10 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         def join(self):
             self.closed = True
             self.gc_at_join = gc.isenabled()
-            if fault in ("unload", "walk_torque_unverified_release"):
+            if fault in ("unload", "walk_torque_unverified_release") or (
+                fault == "walk_measure_ramp_and_release_fault"
+                and self.motors[1].name == "left_hip_roll"
+            ):
                 raise RuntimeError("Unload unverified")
             if fault == "missing_command":
                 self.delivery_trace.pop()
@@ -3282,6 +3319,18 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 assert not result["all_torque_enabled"] and not result["ticks"]
                 assert "Cancelled" in result["errors"][0]
                 return
+            if fault == "walk_measure_ramp_and_release_fault":
+                assert not result["passed"] and not result["release_verified"]
+                assert result["fault"]["stage"] == "prepare"
+                assert len(result["ticks"]) == zero_duration + 14
+                assert "left_hip_roll" in result["errors"][0]
+                assert (
+                    result["errors"][1]
+                    == result["shutdown_error"]
+                    == "Unload unverified"
+                )
+                assert "level_input" not in result
+                return
             assert result["release_verified"] and any(
                 "[level] START" in msg for msg in progress
             )
@@ -3322,6 +3371,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                     "walk_measure_gc",
                     "walk_measure_late_level",
                     "walk_measure_encoder_delay",
+                    "walk_measure_ramp_delay",
                 )
             )
             if fault == "walk_measure_gc":
@@ -3341,6 +3391,23 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 assert result["imu_hold_recovery"]["recovered_s"] - imu.before_gc < 0.07
             if fault == "walk_measure_encoder_delay":
                 assert any(w["kind"] == "encoder_recovered" for w in result["warnings"])
+            if fault == "walk_measure_ramp_delay":
+                event = next(
+                    w for w in result["warnings"] if w["kind"] == "encoder_recovered"
+                )
+                assert (
+                    event["phase"] == "prepare" and 0.031 <= event["elapsed_s"] <= 0.04
+                )
+                tick = event["tick"]
+                assert (
+                    result["ticks"][tick]["buses"]["left_leg"]["position_age_s"][1]
+                    < 0.1
+                )
+                assert (
+                    result["ticks"][tick + 1]["tick_s"]
+                    - result["ticks"][tick]["observation_s"]
+                    >= 0.01999
+                )
             if fault == "walk_measure_late_level":
                 assert any(w["kind"] == "level_retry" for w in result["warnings"])
                 assert result["level_comparison"]["level_pitch_deg"] == 2.7

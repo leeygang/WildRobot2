@@ -585,6 +585,14 @@ def run(
         )
     remote.copy(path, str(output / path.name), download=True)
     report = json.loads(path.read_text())
+    if measure_stand and not report.get("shutdown_complete"):
+        print_warning("Shutdown unconfirmed. Support WR2 and cut servo power now.")
+    if report.get("fault") and report.get("shutdown_error"):
+        fault = report["fault"]
+        print_warning(
+            f"Initial fault during {fault['stage']} at tick {fault['tick']}: {fault['message']}"
+        )
+        print_warning(f"Shutdown also failed: {report['shutdown_error']}")
     if supported:
         print(f"[collect] DONE  Saved {path}", flush=True)
     if "post_release_imu" in report:
@@ -602,6 +610,11 @@ def run(
             print_warning(
                 f"{warning['joint']} (ID {warning['id']}) encoder peaked at "
                 f"{warning['peak_age_s'] * 1000:.2f} ms, {outcome}."
+            )
+        elif warning["kind"] == "release_recovered":
+            print_warning(
+                f"{warning['bus']} ID {warning['id']} confirmed torque off on "
+                f"attempt {warning['attempts']}."
             )
         elif warning["kind"] == "io_retries":
             print_warning(
@@ -674,6 +687,7 @@ def run(
                 not in (
                     "ticks",
                     "delivery_trace",
+                    "release_checks",
                     "samples",
                     "strokes",
                     "post_release_imu",
@@ -707,6 +721,8 @@ def run(
         f"Saved {path}. Review before further motion. No arming permission was changed."
     )
     if measure_stand:
+        if any(stage["status"] == "cancelled" for stage in report.get("stages", [])):
+            return 2
         if pair := report.get("level_comparison"):
             print(
                 f"At entry  level {pair['level_pitch_deg']:+.2f}°, "
@@ -801,8 +817,8 @@ def main():
     )
     args = parser.parse_args()
     try:
-        raise SystemExit(
-            run(
+        while True:
+            status = run(
                 args.host,
                 args.bundle,
                 args.dry_run,
@@ -817,7 +833,29 @@ def main():
                 tempo=args.tempo,
                 reviewed_delivery=args.reviewed_delivery,
             )
-        )
+            if (
+                status != 1
+                or not args.measure_stand
+                or args.dry_run
+                or not sys.stdin.isatty()
+            ):
+                raise SystemExit(status)
+            print_warning(
+                "Measurement incomplete. No automatic rearming. Check the fault and verify torque is off."
+            )
+            while True:
+                try:
+                    choice = (
+                        input("r = fresh preflight and measurement | q = quit: ")
+                        .strip()
+                        .lower()
+                    )
+                except (EOFError, KeyboardInterrupt):
+                    raise SystemExit(status) from None
+                if choice == "q":
+                    raise SystemExit(status)
+                if choice == "r":
+                    break
     except (
         RuntimeError,
         OSError,
