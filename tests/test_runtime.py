@@ -24,7 +24,7 @@ from wr2.actuation.htd45h import (
     SerialTransportConfig,
     build_packet,
 )
-from wr2.actuation.servo_worker import ServoCalibration, ServoWorker
+from wr2.actuation.servo_worker import DeliveryProgress, ServoCalibration, ServoWorker
 from wr2.policies.bundle import LAYOUT, PolicyBundle, PolicyContract, file_sha256
 from wr2.policies.run_policy import MockBackend, SessionLog, run_trial
 from wr2.policies.walk import WalkPolicy
@@ -318,6 +318,181 @@ def test_only_requested_servo_reissues_unchanged_target_in_delivery():
     assert [values for op, _, values in bus.calls if op == "move"] == [(20, 481, 20)]
     assert worker.delivery_trace[0]["retry_ids"] == (20,)
     assert worker.duplicate_writes_skipped == 1
+
+
+def test_walk_watchdog_tracks_the_oldest_inflight_write(monkeypatch):
+    # The controller can post sequence 1 while the bus is stuck on sequence 0.
+    bus = Bus()
+    worker = ServoWorker(
+        "right_leg",
+        bus,
+        [ServoCalibration("knee", 23, 1, 500)],
+        command_timeout_s=0.1,
+        health_interval_s=1,
+        move_time_ms=20,
+    )
+    worker.delivery_progress = DeliveryProgress(worker.name, 0.02, 0.1)
+    worker.delivery_trace = []
+    worker.armed = True
+    worker.last_sent = {23: 500}
+    now = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked_move(*args):
+        entered.set()
+        release.wait(2)
+
+    bus.move = blocked_move
+    worker.submit([501])
+    worker.start()
+    try:
+        assert entered.wait(1)
+        now[0] = 1.020
+        worker.submit([502])
+        now[0] = 1.039
+        snapshot = worker.snapshot()["delivery_progress"]
+        assert snapshot["outstanding"] == [0, 1] and snapshot["oldest_submit_s"] == 1.0
+        assert snapshot["submitted"] == 1 and snapshot["completed"] == -1
+        with pytest.raises(RuntimeError, match="backlog"):
+            worker.submit([503])
+        assert worker.replaced_targets == 0 and worker.pending[0] == (502,)
+        now[0] = 1.040
+        with pytest.raises(
+            RuntimeError, match="right_leg delivery watchdog expired on sequence 0"
+        ):
+            worker.snapshot()
+    finally:
+        worker.stop()
+        release.set()
+        worker.join()
+    assert "delivery watchdog" in worker.error and not bus.loaded
+    assert len(worker.delivery_trace) == 1
+
+
+def test_late_walk_completion_survives_newer_completion_between_polls(monkeypatch):
+    events = []
+    bus = Bus()
+    worker = ServoWorker(
+        "left_leg",
+        bus,
+        [ServoCalibration("hip", 10, 1, 500)],
+        command_timeout_s=0.1,
+        health_interval_s=1,
+        move_time_ms=20,
+    )
+    worker.delivery_progress = DeliveryProgress(worker.name, 0.02, 0.1, events.append)
+    worker.delivery_trace = []
+    worker.armed = True
+    worker.last_sent = {10: 500}
+    now = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+    def move(sid, value, duration):
+        if value == 501:
+            now[0] = 1.020
+            worker.submit([502])
+            now[0] = 1.021638
+        else:
+            now[0] = 1.026
+
+    def read(sid):
+        if len(worker.delivery_trace) == 2:
+            worker.stop()
+        return 500
+
+    bus.move = move
+    bus.read_position = read
+    worker.submit([501])
+    now[0] = 1.005693
+    worker.run()
+    assert not worker.error and not worker.shutdown_errors
+    assert len(events) == 1 and "21.64 ms" in events[0]
+    assert [row["sequence"] for row in worker.delivery_trace] == [0, 1]
+    (late,) = worker.delivery_progress.late_writes
+    assert late["queue_s"] == pytest.approx(0.005693)
+    assert late["write_s"] == pytest.approx(0.015945)
+    assert late["recovered_sequence"] == 1 and late["recovered_s"] == 1.026
+    assert worker.snapshot()["delivery_progress"]["outstanding"] == []
+
+
+def test_walk_watchdog_boundaries_and_sequence_integrity():
+    monitor = DeliveryProgress("left_leg", 0.020, 0.100)
+    for i, delay in enumerate((0.02, 0.021, 0.023, 0.019)):
+        submitted = 1 + i * 0.02
+        seq = monitor.submit(submitted, queued=False)
+        monitor.complete(
+            dict(
+                sequence=seq,
+                submit_s=submitted,
+                start_s=submitted + 0.005,
+                finish_s=submitted + delay,
+                writes=1,
+            )
+        )
+    assert [(w["sequence"], w["recovered_sequence"]) for w in monitor.late_writes] == [
+        (1, 3),
+        (2, 3),
+    ]
+    monitor.submit(2.0, queued=False)
+    with pytest.raises(RuntimeError, match="backlog"):
+        monitor.submit(2.01, queued=True)
+    with pytest.raises(RuntimeError, match="Unexpected delivery sequence"):
+        monitor.complete(
+            dict(sequence=5, submit_s=2.0, start_s=2.0, finish_s=2.01, writes=1)
+        )
+    shorter = DeliveryProgress("right_leg", 0.020, 0.030)
+    shorter.submit(0.0, queued=False)
+    with pytest.raises(RuntimeError, match="watchdog"):
+        shorter.check(0.030)
+
+
+def test_walk_backlog_on_right_blocks_new_targets_on_every_bus(contract):
+    workers = {}
+    for role in ("left_leg", "right_leg", "upper_body"):
+        worker = ServoWorker(
+            role,
+            Bus(),
+            [ServoCalibration(role, 1, 1, 500)],
+            command_timeout_s=0.1,
+            health_interval_s=1,
+            move_time_ms=20,
+        )
+        worker.armed = True
+        worker.delivery_progress = DeliveryProgress(role, 0.02, 0.1)
+        workers[role] = worker
+    backend = RealWorld(
+        contract, make_hardware(contract), workers=workers, imu=object()
+    )
+    workers["right_leg"].submit([502])
+    with pytest.raises(RuntimeError, match="right_leg delivery backlog"):
+        backend._submit_units({role: [503] for role in workers}, ())
+    assert workers["left_leg"].pending is None and workers["upper_body"].pending is None
+    assert workers["right_leg"].pending[0] == (502,)
+
+
+def test_walk_interrupted_batch_does_not_report_completion():
+    bus = Bus()
+    worker = ServoWorker(
+        "right_leg",
+        bus,
+        [ServoCalibration("knee", 23, 1, 500), ServoCalibration("ankle", 24, 1, 500)],
+        command_timeout_s=0.1,
+        health_interval_s=1,
+        move_time_ms=20,
+    )
+    worker.delivery_progress = DeliveryProgress(worker.name, 0.02, 0.1)
+    worker.delivery_trace = []
+    worker.armed = True
+    with pytest.raises(RuntimeError, match="Incomplete walking command"):
+        worker.submit([501])
+    worker.submit([501, 502])
+    bus.move = lambda *args: worker.stop()
+    worker.run()
+    assert worker.delivery_trace == [] and worker.write_commands == 1
+    assert worker.delivery_progress.snapshot()["outstanding"] == [0]
+    assert worker.delivery_progress.completed == -1
+    assert not bus.loaded and not worker.shutdown_errors
 
 
 def test_bus_watchdog_unloads_without_a_running_policy():
@@ -2291,6 +2466,8 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "review_drift",
         "walk",
         "walk_custom",
+        "walk_delivery_jitter",
+        "walk_delivery_timeout",
         "walk_displaced",
         "walk_zero_stuck",
         "walk_zero_retry",
@@ -2486,11 +2663,34 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             self.armed = True
             self.arm_done.set()
 
+        def check_submission(self):
+            self.delivery_progress.check_slot(clock.now, queued=False)
+
         def submit(self, units, *, retry_ids=()):
             i = len(self.delivery_trace)
             if fault == "interrupt" and i == 20:
                 raise KeyboardInterrupt()
             latency = 0.004
+            queue = 0.001
+            if walk:
+                seq = self.delivery_progress.submit(clock.now, queued=False)
+                role = self.delivery_progress.role
+                if fault == "walk_delivery_jitter" and role != "upper_body":
+                    if i == active_start:
+                        # First two leg batches from run 20261227_004704_278344.
+                        queue, latency = (
+                            (0.005693, 0.021638)
+                            if role == "left_leg"
+                            else (0.004018, 0.021311)
+                        )
+                    elif i == active_start + 1:
+                        queue, latency = 0.0056, 0.00604
+                if (
+                    fault == "walk_delivery_timeout"
+                    and role == "right_leg"
+                    and i == active_start
+                ):
+                    latency = 0.041
             if fault == "late" and i == 5:
                 latency = 0.026
             if (
@@ -2504,10 +2704,15 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                     + len(retry_ids),
                     retry_ids=retry_ids,
                     submit_s=clock.now,
-                    start_s=clock.now + 0.001,
+                    start_s=clock.now + queue,
                     finish_s=clock.now + latency,
                 )
             )
+            if walk:
+                self.delivery_trace[-1]["sequence"] = seq
+                warning = self.delivery_progress.complete(self.delivery_trace[-1])
+                if warning and self.delivery_progress.warn:
+                    self.delivery_progress.warn(warning)
             self.last_sent = np.array(units)
             for j, m in enumerate(self.motors):
                 self.pos[j] = units[j]
@@ -2861,7 +3066,13 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 and "hold_stand" not in stages
             )
             return
-        elif fault not in ("walk", "walk_displaced", "walk_zero_retry", "walk_custom"):
+        elif fault not in (
+            "walk",
+            "walk_displaced",
+            "walk_zero_retry",
+            "walk_custom",
+            "walk_delivery_jitter",
+        ):
             assert not result["passed"]
             expected = {
                 "walk_unverified": "Unverified standing",
@@ -2869,12 +3080,35 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 "walk_limit": "Unsafe walking command",
                 "walk_invalid": "non-finite",
                 "walk_late": "deadline",
+                "walk_delivery_timeout": "delivery watchdog",
                 "walk_stale": "Stale encoder",
             }
             assert expected[fault] in result["errors"][0]
             assert len(result["ticks"]) < active_start + 50
             return
         assert result["passed"], result["errors"]
+        if fault == "walk_delivery_jitter":
+            events = [w for w in result["warnings"] if w["kind"] == "late_write"]
+            assert {w["bus"] for w in events} == {"left_leg", "right_leg"}
+            assert (
+                len(events) == 2
+                and len([m for m in messages if "completed in" in m]) == 2
+            )
+            for event in events:
+                assert (
+                    event["sequence"] == active_start
+                    and event["recovered_sequence"] == active_start + 1
+                )
+                assert event["queue_s"] + event["write_s"] == pytest.approx(
+                    event["elapsed_s"]
+                )
+                assert event["writes"] > 0
+            for state in result["delivery_progress"].values():
+                assert (
+                    state["completed"] == state["submitted"] == len(result["ticks"]) - 1
+                )
+                assert state["outstanding"] == []
+            assert not result["position_retries"]
         assert list(stages) == [
             "startup",
             "confirm",
@@ -2943,6 +3177,11 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         assert active[0]["target_units"]["left_leg"][3] > 660
         saved = json.loads(json.dumps(result, default=json_value, allow_nan=False))
         qualify_stand.assess(saved, build, contract, walk_policy=policy)
+        if fault == "walk_delivery_jitter":
+            saved["warnings"].pop()
+            with pytest.raises(RuntimeError, match="late delivery warnings"):
+                qualify_stand.assess(saved, build, contract, walk_policy=policy)
+            return
         if fault == "walk_custom":
             for other in (
                 qualify_walk.TrialPolicy(contract, Actor(), speed=0.055),

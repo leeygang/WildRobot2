@@ -125,8 +125,9 @@ verifies the physical `imu.axis_map` in `motors.yml` and measures a fixed
 
 Three bus owners operate independently at 115200 baud with a 6/6/7-servo split.
 They round-robin encoders, stagger temperature/voltage/torque-enable reads and
-accept only the latest queued target. Identical targets can skip redundant
-writes; no nonzero deadband changes policy outputs. Encoder velocities use the
+keep one pending target per board. The supported walk stops before replacing
+an outstanding queued target. Identical targets can skip redundant writes.
+Encoder velocities use the
 actual intervals between successful replies. The command duration is 20 ms,
 matching WR2's low-load qualification protocol. Command submission, completion
 and queue latency are recorded separately.
@@ -748,6 +749,47 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
 6. Once release is verified and the Mac has replayed the trial, secure WR2
    and switch motor power off. If the automatic checks passed, answer the
    physical review prompt. Press Enter if the outcome was unclear.
+
+#### Delivery timing during the supported walk
+
+From zeroing through the final hold, each board numbers its submissions
+starting at zero. A batch covers one control tick on one board. The bus
+owner records completion only after processing every target in the batch.
+These timestamps measure host-side I/O. HTD move writes have no servo
+acknowledgement. Check encoder feedback separately for physical motion.
+
+| Condition at 50 Hz | Response |
+|---|---|
+| Completion within 20 ms of submission | Continue normally. |
+| A moving batch completes after 20 ms and before 40 ms | Warn in yellow and continue. Keep the original 50 Hz schedule. Do not resend a completed move. |
+| The oldest unfinished batch reaches 40 ms, or a batch finishes at or beyond 40 ms | Stop motion and request torque release. |
+| Another submission would overwrite the pending batch | Stop before replacing that command. |
+
+The provisional delivery watchdog allows one extra period beyond the
+20 ms target. It uses the shorter of two control periods and the configured
+command timeout. Only one command can be in flight and one waiting.
+Submitting a newer target cannot reset the oldest command's timer.
+The controller checks progress when reading feedback and before dispatch.
+The bus owner checks while delivering and at completion. Linux scheduling
+and blocking serial calls can delay detection and release.
+
+In `walk.json`, `delivery_progress` shows the last submitted and completed
+sequence numbers, outstanding sequences, oldest outstanding timestamp,
+watchdog limit and late write count for each bus. Every `late_write`
+warning includes queue time, write time and total elapsed time. The first
+subsequent batch processed within 20 ms supplies `recovered_sequence` and
+`recovered_s`, even if unchanged targets required no writes. Missing recovery
+fields mean no such completion was recorded. The Mac and Pi replay every
+sequence and compare the timings and warnings. Missing or partial batches
+cannot pass verification.
+
+This applies only to `--walk`. The standalone delivery test keeps its
+20 ms acceptance criterion. The walking control loop retains its 25 ms
+deadline, the separate command watchdog and the existing feedback,
+hardware, tilt and release checks. WR2 follows WildRobot's per-board
+workers and separate queue/write timing. [ToddlerBot's Dynamixel
+client](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_control/dynamixel_client.cpp)
+uses a grouped position write. WR2 still sends individual HTD commands.
 
 #### Exit criteria
 

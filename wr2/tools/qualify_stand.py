@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import yaml
 
+from wr2.actuation.servo_worker import DeliveryProgress
 from wr2.sim.real_world import WalkVoltageMonitor, check_stand_bus
 from wr2.sensing.icm45686_imu import MAX_SAMPLE_GAP_S
 from wr2.tools.qualify_delivery import (
@@ -714,9 +715,13 @@ def exercise(
         endpoint_outliers=sequence.outliers,
         unverified_joints=sequence.unverified,
     )
-    for worker in backend.workers.values():
+    for role, worker in backend.workers.items():
         worker.delivery_trace = []
-        if not walking:
+        if walking:
+            worker.delivery_progress = DeliveryProgress(
+                role, period, timing["command_timeout_s"], warn
+            )
+        else:
             worker.position_check = StandEncoderCheck(
                 limits, sequence.protected, report["encoder_events"], period
             )
@@ -725,7 +730,7 @@ def exercise(
     backend._hold_start_pose(obs, zero_first=walking)
     report["all_torque_enabled"] = True
     ticks = report["ticks"]
-    checked = dict.fromkeys(backend.workers, 0)
+    checked = {} if walking else dict.fromkeys(backend.workers, 0)
     last_sample = None
     target = start.copy()
     joints = [
@@ -744,7 +749,8 @@ def exercise(
             backend, suspended_stand=not walking, walk_voltage=walk_voltage
         )
         diag = backend.last_diagnostics
-        for role, worker in backend.workers.items():
+        for role in checked:
+            worker = backend.workers[role]
             end = len(worker.delivery_trace)
             for i in range(checked[role], end):
                 batch = worker.delivery_trace[i]
@@ -918,9 +924,29 @@ def assess(report, build, c, *, walk_policy=None):
     if times[-1] <= times[0] or counts[-1] <= counts[0]:
         raise RuntimeError("No IMU progress during suspended standing")
     report["imu_hz"] = float((counts[-1] - counts[0]) / (times[-1] - times[0]))
-    report["command_trace_verified"] = True
+    report["command_trace_verified"] = False
+    trace_ok = True
     for role, motors in build.boards.items():
         batches = report["delivery_trace"][role]
+        if walking:
+            progress = DeliveryProgress(
+                role, c.control_period_s, timing["command_timeout_s"]
+            )
+            for i, batch in enumerate(batches):
+                if i and batches[i - 1]["finish_s"] > batch["start_s"]:
+                    raise RuntimeError(f"Overlapping delivery on {role}")
+                if i >= 2 and batches[i - 2]["finish_s"] > batch["submit_s"]:
+                    raise RuntimeError(f"Delivery backlog on {role}")
+                progress.submit(batch["submit_s"], queued=False)
+                progress.complete(batch)
+            if progress.late_writes != [
+                w
+                for w in report["warnings"]
+                if w["kind"] == "late_write" and w["bus"] == role
+            ]:
+                raise RuntimeError(f"Inconsistent late delivery warnings on {role}")
+            if progress.snapshot() != report["delivery_progress"][role]:
+                raise RuntimeError(f"Delivery progress differs from trace on {role}")
         # Match actual batches to their submission ticks even after a replaced
         # queue entry. A missing batch invalidates qualification, not cleanup.
         submitted = (
@@ -929,8 +955,10 @@ def assess(report, build, c, *, walk_policy=None):
         )
         if np.any(submitted < 0) or np.any(np.diff(submitted) <= 0):
             raise RuntimeError(f"Invalid standing command timestamps on {role}")
+        if walking and not np.array_equal(submitted, np.arange(len(ticks))):
+            raise RuntimeError(f"Missing walking command on {role}")
         if len(batches) != len(ticks):
-            report["command_trace_verified"] = False
+            trace_ok = False
             if not any(
                 w["kind"] == "missing_command" and w["bus"] == role
                 for w in report["warnings"]
@@ -1005,4 +1033,5 @@ def assess(report, build, c, *, walk_policy=None):
             max_voltage_v=float(health[:, :, 1].max()),
             max_temperature_c=float(health[:, :, 0].max()),
         )
+    report["command_trace_verified"] = trace_ok
     report["pose_verified"] = not sequence.unverified
