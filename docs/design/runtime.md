@@ -384,6 +384,34 @@ actions are not sent to hardware; it is a timing test, not a balance evaluation.
 They never enable, disable or move servos, including on exit. Fresh valid
 encoder, gyro/quaternion and health samples are required before startup succeeds.
 
+#### Compare Python and Rust without commanding the motors
+
+After [deploying and testing the Rust build](../../scripts/deploy_wrdev.sh),
+keep WR2 supported with feet unloaded, torque off and all three servo buses
+and the IMU powered. Stop other USB and SPI controllers. From the Mac run
+
+```bash
+bash scripts/compare_wrdev.sh
+```
+
+The launcher reads the verified Pi build path and binary digest from
+`build/wrdev/deploy.log`. It uses the installed motor configuration and
+standing pose, falling back to the deployed session pose if there is no
+installed pose. Both runners use the same ONNX Runtime library, policy bundle,
+0.06 × scale forward command, half tempo, zero software delay and 50 Hz tick.
+Python runs first and last, with two Rust runs between them to balance
+time-order effects. Each run records 1,500 ticks and replays them offline.
+The comparison leaves existing torque unchanged and never sends a target.
+
+Look in `results/runtime/comparison/<run>/` for the collection log and
+`traces/comparison.json`. Review each trial's qualification errors and
+warnings alongside the pooled metrics. The analyzer measures absolute tick
+period error, feedback age at observation assembly and the spacing of new
+encoder timestamps seen by the policy. A cached reading counts toward
+repetition, never as a new sample. Periods never cross process boundaries.
+The policy time includes observation processing and target generation.
+This test cannot measure command delivery or authorize powered operation.
+
 ### 3. Supported command delivery from the Mac
 
 The read-only pass checks the input side. The optional delivery stage
