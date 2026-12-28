@@ -1,0 +1,134 @@
+# WR2 Rust runtime
+
+The `wr2` executable runs the exported Paper walking policy on a CPU. It uses
+the existing WR2 bundle, robot description, `motors.yml` and optional adjacent
+`standing_pose.json`. Training and export remain in Python. This is an
+experimental hardware backend. A successful replay does not qualify the robot.
+
+## Build and test on a development machine
+
+Run the examples from the repository root. Build with Rust 1.91 or newer and
+a C compiler. The model description is embedded at compile time. Rebuild after
+changing the model. The [ort binding](https://ort.pyke.io/) loads the native
+ONNX Runtime library dynamically. Use the same CPU library as the reference
+runner (1.23.2 on the Python 3.10 Pi environment, API 22 or newer required).
+You can supply the absolute path to a standalone library or use the installed
+Python wheel to locate it.
+
+```sh
+cargo wr2-build
+cargo wr2-test
+export ORT_DYLIB_PATH="$(.venv/bin/python -c 'from pathlib import Path; import onnxruntime as ort; print(next((Path(ort.__file__).parent / "capi").glob("libonnxruntime.*")).resolve())')"
+BUNDLE=results/runtime/wr2_cad20261220_restored40m
+WR2=runtime/target/$(rustc -vV | sed -n 's/^host: //p')/debug/wr2
+"$WR2" run --bundle "$BUNDLE" --dry-run --max-steps 500 --command 0.04 0 0
+"$WR2" qualify walk --bundle "$BUNDLE" --dry-run --tempo half
+"$WR2" qualify stand --bundle "$BUNDLE" --dry-run
+.venv/bin/python runtime/tests/parity.py --bundle "$BUNDLE" --binary "$WR2"
+```
+
+The Cargo aliases use the dev profile and an explicit target. In a checkout
+without the aliases, run `cargo build --locked --manifest-path runtime/Cargo.toml --target host-tuple`
+and substitute `test` for `build` to run the tests. With an ARM64 Linux Rust
+standard library and an ARM64 C toolchain, `cargo wr2-check` checks the Linux
+drivers locally. This leaves final linking and device timing to separate checks.
+
+The binary does not require a Python interpreter to run. The parity test uses
+the Python runtime as an independent reference. Pass `--hardware-config PATH`
+to the test or a preview to check calibrated integer targets and use the saved
+stance without touching any devices. Use a matching bundle from the
+[export guide](../docs/design/runtime.md#export-on-the-trainingdevelopment-machine).
+Dry runs use ideal target following without wall-clock pacing. They do not
+measure robot balance or scheduling latency.
+
+## Replay
+
+```sh
+SESSION=results/runtime/qualification/20261228_012644_256490
+"$WR2" replay --bundle "$BUNDLE" --session "$SESSION/ticks.jsonl"
+"$WR2" replay --bundle "$BUNDLE" --session "$SESSION/walk.json"
+```
+
+A directory selects `walk.json` when present, otherwise `ticks.jsonl`.
+Use the archived hardware config and pose next to those files. The replay
+accepts both Python and Rust trial JSONL. It recomputes the 15-frame actor
+input, ONNX action, applied action, requested joint positions and final
+targets with absolute tolerance 1e-5. For supported walk reports, it checks
+the active phase, cubic return and hold against all 19 integer targets
+exactly, including isolated stale-joint holds and slew-limited recovery.
+It reports the original stance outcome separately. A match cannot change
+that outcome or authorize movement.
+
+## Raspberry Pi
+
+Build from the matching checkout on 64-bit Linux with `cargo build --release
+--locked --manifest-path runtime/Cargo.toml`. Set `ORT_DYLIB_PATH` on the Pi.
+Keep the robot supported with an independent physical cutoff accessible.
+Stop other serial and SPI owners before opening devices.
+
+```sh
+WR2=runtime/target/release/wr2
+CONFIG=wr2/descriptions/wr2/motors.yml
+"$WR2" qualify walk --read-only --bundle "$BUNDLE" --hardware-config "$CONFIG" --tempo half
+"$WR2" run --read-only --bundle "$BUNDLE" --hardware-config "$CONFIG" --max-steps 1500
+```
+
+Read-only sessions poll the three HTD buses and SPI sensor, run inference
+and record predictions. They never send motor targets or torque changes,
+including during shutdown. `qualify walk` uses the supported 0.06 × scale
+forward command by default, zero added delay and the selected tempo.
+`--speed` is in physical m/s. Inference still runs every 20 ms at half tempo.
+The default output is a new JSONL file under `results/runtime/`. Use `--log`
+to select a new path. The hardware records retain the bus order, individual
+measurement timestamps, missing samples, voltage in volts and IMU ages used
+by the existing Python read-only analyzer.
+
+## Powered operation
+
+Keep the [existing attended Python qualification procedure](../docs/design/runtime.md#read-only-qualification-and-supported-trials)
+for delivery evidence, suspended standing, supported walking and physical
+review. The Rust `qualify` commands provide previews and read-only diagnostics.
+The Rust `run` command implements the separate general bounded trial from
+`wr2.policies.run_policy`. It requires an explicit mode. Neither an earlier
+Python pass nor these offline tests establish Rust timing or physical safety.
+Do not reuse a timing qualification from a different runtime.
+
+For the general powered path, `--armed` requires the calibrated configuration,
+qualified timing, an attended terminal and explicit confirmation. Use
+`--stand-only` for a bounded standing session. Walking requires an explicit
+`--action-delay-steps 0` or `1` based on measured latency. As in the Python
+general runner, a session interpolates from the measured pose, holds before
+walking and releases at its step limit. That release can occur mid-stride.
+There is no automatic rearming. Cut power if release cannot be verified.
+
+Every bus owns one serial port, at most one active batch and one pending
+batch. Publication across boards is atomic. The worker checks the oldest
+outstanding submission against the shorter of 40 ms and the command timeout.
+A missed or ambiguous write faults the general runner. It does not retry a
+stale movement. The general path requires fresh data for every joint and
+nominal voltage. Software watchdogs cannot protect against power loss, a
+stalled kernel driver or abrupt process termination.
+
+## Implementation and references
+
+* [Application](src/main.rs), [agent](src/agent.rs) and [telemetry](src/telemetry.rs)
+  handle lifecycle, scheduling, signals and the bounded log queue.
+* [Policy](src/policy.rs) and [configuration](src/config.rs) preserve the
+  [Python transition](../wr2/policies/walk.py), the two initial phase-zero
+  frames and the training-delay-plus-two feedback history.
+* [Robot](src/robot.rs) separates radians from electrical units. Its physical
+  and mock backends share the same command validation path.
+* [Bus owners](src/worker.rs) and [HTD framing](src/htd.rs) retain per-ID
+  reads, independent board ownership and verified release. The
+  [ToddlerBot paper, Appendix 8.6](https://arxiv.org/html/2502.00893v4)
+  describes 2 Mbaud Dynamixel feedback. WR2's 115200 baud HTD bus requires
+  asynchronous polling, so a cached position keeps its last reply time.
+* [ICM-45686 and legacy BNO085 acquisition](src/imu/linux.rs) share the
+  existing SPI device lock. ICM polls the data-ready register. The native
+  [Fusion estimator](src/imu/fusion.rs) uses measured intervals, calibrated
+  bias and mount, NWU axes and the existing 200 Hz settings.
+* `vendor/fusion/` contains unmodified C sources and headers from the
+  [x-io Fusion 1.2.11 source distribution](https://pypi.org/project/imufusion/1.2.11/),
+  verified against the SHA-256 in `uv.lock` and distributed under its
+  [MIT license](vendor/fusion/LICENSE.md). The build defines
+  `FUSION_USE_NORMAL_SQRT` to match the Python wheel.

@@ -1,0 +1,271 @@
+use crate::{
+    config::{Contract, Hardware, Joints, PERIOD},
+    policy::Walk,
+    robot::{RobotBackend, Snapshot, check_snapshot, validate_command},
+    telemetry::{Log, Tick},
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::json;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mode {
+    Stand,
+    Walk,
+    ReadOnly,
+    PreviewWalk,
+    PreviewStand,
+}
+
+pub struct Agent<'a> {
+    pub policy: Walk,
+    pub command: [f32; 3],
+    pub mode: Mode,
+    pub steps: usize,
+    pub home: Joints,
+    pub hardware: Option<&'a Hardware>,
+    pub realtime: bool,
+    pub origin: Instant,
+    pub stop: &'a AtomicBool,
+    pub log: &'a Log,
+}
+
+impl Agent<'_> {
+    pub fn run(&mut self, robot: &mut impl RobotBackend) -> Result<()> {
+        let read_only = self.mode == Mode::ReadOnly;
+        let result = self.execute(robot);
+        let end = self.now();
+        // No filesystem, terminal or logger operation can delay the release request.
+        let shutdown = robot.close(result.is_ok() && !read_only);
+        if let Err(e) = &result {
+            let _ = self
+                .log
+                .event(json!({"event":"fault","time_s":end,"reason":e.to_string()}));
+        }
+        if let Err(e) = shutdown {
+            let _ = self
+                .log
+                .event(json!({"event":"shutdown_fault","reason":e.to_string()}));
+            anyhow::bail!("trial error {:?}, shutdown error {e:#}", result.err());
+        }
+        if result.is_ok() {
+            self.log.event(json!({"event":"complete","time_s":end}))?;
+        }
+        self.log
+            .event(json!({"event":"disabled","time_s":self.now()}))?;
+        result
+    }
+
+    fn now(&self) -> f64 {
+        self.origin.elapsed().as_secs_f64()
+    }
+
+    fn ready(&self, robot: &mut impl RobotBackend) -> Result<Snapshot> {
+        let start = Instant::now();
+        loop {
+            ensure!(!self.stop.load(Ordering::Acquire), "startup stopped");
+            let result = robot.snapshot().and_then(|s| {
+                check_snapshot(
+                    &s,
+                    self.hardware,
+                    &self.policy.c,
+                    false,
+                    self.mode == Mode::ReadOnly,
+                )?;
+                Ok(s)
+            });
+            if result.is_ok() || start.elapsed() >= Duration::from_secs(5) {
+                return result;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn execute(&mut self, robot: &mut impl RobotBackend) -> Result<()> {
+        let read_only = self.mode == Mode::ReadOnly;
+        let preview = matches!(self.mode, Mode::PreviewWalk | Mode::PreviewStand);
+        let stand = matches!(self.mode, Mode::Stand | Mode::PreviewStand);
+        let c = &self.policy.c;
+        c.command(self.command)?;
+        ensure!(
+            self.steps > 0 && (!stand || self.command == [0.; 3]),
+            "invalid trial length or standing command"
+        );
+        let initial = self.ready(robot)?;
+        let measured = initial.observation.joint_position_rad;
+        let start_pose = std::array::from_fn(|i| measured[i].clamp(c.lower_rad[i], c.upper_rad[i]));
+        let ramp = (2. * c.normalization_scale / PERIOD).ceil() as usize;
+        let hold = (5. * c.normalization_scale / PERIOD).ceil() as usize;
+        let prep = if read_only || preview {
+            0
+        } else if stand {
+            ramp
+        } else {
+            ramp.checked_add(hold)
+                .context("preparation duration overflow")?
+        };
+        let post = if self.mode == Mode::PreviewWalk {
+            125
+        } else {
+            0
+        };
+        let mut previous = start_pose;
+        let mut previous_start: Option<f64> = None;
+        let total = prep
+            .checked_add(self.steps)
+            .and_then(|n| n.checked_add(post))
+            .context("trial length overflow")?;
+        self.log.event(
+            json!({"event":"start","read_only":read_only,"stand_only":stand,
+            "contract":"wr2_paper_euler_v1","action_delay_steps":self.policy.delay,
+            "tempo_divisor":self.policy.tempo,"max_steps":self.steps,
+            "model_sha256":c.model_sha256,"preview":preview,"standing_target":self.home,"initial_target":start_pose,"total_ticks":total}),
+        )?;
+        if !read_only {
+            let hold = validate_command(
+                c,
+                self.hardware,
+                &initial,
+                measured,
+                start_pose,
+                initial.observation_time_s,
+            )?;
+            ensure!(
+                !self.stop.load(Ordering::Acquire),
+                "cancelled before arming"
+            );
+            robot.arm(hold)?;
+        }
+        for index in 0..total {
+            ensure!(!self.stop.load(Ordering::Acquire), "session interrupted");
+            let start = self.now();
+            if self.realtime
+                && let (Some(h), Some(prior)) = (self.hardware, previous_start)
+            {
+                ensure!(
+                    start - prior < h.timing.command_timeout_s,
+                    "control loop stalled"
+                );
+            }
+            previous_start = Some(start);
+            let feedback = robot.snapshot()?;
+            check_snapshot(
+                &feedback,
+                self.hardware,
+                &self.policy.c,
+                !read_only,
+                read_only,
+            )?;
+            let after_read = self.now();
+            let (state, target, output) = if index < prep || stand {
+                let q = prepare(&self.policy.c, start_pose, self.home, previous, index);
+                (if index < prep { "prepare" } else { "stand" }, q, None)
+            } else if index < prep + self.steps {
+                if index == prep {
+                    let q = if read_only || preview {
+                        self.policy.c.quantize(self.home)
+                    } else {
+                        previous
+                    };
+                    self.policy.reset(q);
+                }
+                let out = self.policy.step(&feedback.observation, self.command)?;
+                (
+                    if read_only {
+                        "disabled"
+                    } else if preview {
+                        "walk"
+                    } else {
+                        "active"
+                    },
+                    out.target_rad,
+                    Some(out),
+                )
+            } else {
+                let n = index - prep - self.steps;
+                if n < 25 {
+                    ("return_stand", returning(&self.policy, self.home, n), None)
+                } else {
+                    ("hold_stand", self.policy.c.quantize(self.home), None)
+                }
+            };
+            let inferred = self.now();
+            let mut sequence = None;
+            let mut target_units = None;
+            if !read_only {
+                let cmd = validate_command(
+                    &self.policy.c,
+                    self.hardware,
+                    &feedback,
+                    previous,
+                    target,
+                    start,
+                )?;
+                target_units = cmd.units();
+                ensure!(
+                    !self.stop.load(Ordering::Acquire),
+                    "interrupted before submission"
+                );
+                sequence = robot.submit(cmd)?;
+                previous = target;
+            }
+            let submitted = self.now();
+            self.log.tick(Tick {
+                event: "tick",
+                index,
+                state,
+                command: self.command,
+                time_s: start,
+                feedback,
+                read_s: after_read - start,
+                inference_s: inferred - after_read,
+                submit_s: submitted - inferred,
+                sequence,
+                target_units,
+                target_rad: output.is_none().then_some(target),
+                output,
+            })?;
+            if self.realtime {
+                let h = self.hardware.context("missing timing configuration")?;
+                let elapsed = self.now() - start;
+                ensure!(
+                    read_only || elapsed <= PERIOD + h.timing.max_cycle_overrun_s,
+                    "control deadline exceeded"
+                );
+                if elapsed < PERIOD {
+                    thread::sleep(Duration::from_secs_f64(PERIOD - elapsed));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn prepare(
+    c: &Contract,
+    start: Joints,
+    home: Joints,
+    previous: Joints,
+    index: usize,
+) -> Joints {
+    let ramp = (2. * c.normalization_scale / PERIOD).ceil();
+    let fraction = ((index + 1) as f64 / ramp).min(1.) as f32;
+    let limit = c.max_target_step_rad as f32;
+    std::array::from_fn(|i| {
+        let request = start[i] + fraction * (home[i] - start[i]);
+        let step = (request - previous[i]).clamp(-limit, limit);
+        (previous[i] + step).clamp(c.lower_rad[i], c.upper_rad[i])
+    })
+}
+
+pub fn returning(w: &Walk, home: Joints, index: usize) -> Joints {
+    let u = ((index + 1) as f64 / 25.).min(1.);
+    let a = (u * u * (3. - 2. * u)) as f32;
+    w.c.quantize(std::array::from_fn(|i| {
+        w.previous[i] + a * (home[i] - w.previous[i])
+    }))
+}
