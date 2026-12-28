@@ -853,7 +853,7 @@ def main(*, setup_stand=False):
         stand=args.stand,
         walk=supported,
         walk_policy=policy,
-        diagnostic_only=args.stand or measure_stand,
+        diagnostic_only=args.stand or supported,
     )["passed"]:
         parser.error("Read-only qualification failed")
 

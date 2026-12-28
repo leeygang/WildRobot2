@@ -6,7 +6,10 @@ import time
 
 import numpy as np
 
-from wr2.actuation.servo_io import RETRIES, ServoIO
+from wr2.actuation.servo_io import RETRIES, IncompleteWrite, SafetyTimeout, ServoIO
+
+
+READ_RETRY_AGE_S = 0.200
 
 
 @dataclass(frozen=True)
@@ -170,6 +173,8 @@ class ServoWorker:
         self.health_time = np.full((n, 3), -np.inf)
         self.health_misses = np.zeros((n, 3), dtype=int)
         self.read_only = False
+        self.walk_step_units = None
+        self.uncertain_moves = {}
         self.pending = None
         self.last_submit_s = None
         self.last_write_s = None
@@ -374,21 +379,20 @@ class ServoWorker:
                 )
             self.position[index], self.position_time[index] = position, now
 
-    def _poll(self, read, sid, prior_misses):
+    def _poll(self, read, sid, prior_misses, cached_s):
         """Only periodic feedback may turn a transport timeout into a missed sample."""
-        if self.read_only and not self.armed:
-            # The owner counts timeouts together with unanswered reads. Leave
-            # the last valid sample untouched and continue the polling sweep.
-            return read(sid, prior_misses=prior_misses, on_timeout=lambda *_: None)
-        if self.feedback_warning is None:
-            return read(sid, prior_misses=prior_misses)
+        streaming = self.read_only or self.walk_step_units is not None
+        recent = streaming and time.monotonic() <= cached_s + READ_RETRY_AGE_S
+        retries = 0 if recent else RETRIES
 
         def timed_out(servo_id, attempt):
+            if self.feedback_warning is None:
+                return  # Read-only review uses the per-field miss counters.
             field = read.__name__.removeprefix("read_")
             self.feedback_warning(
                 "feedback_timeout",
                 f"{self.name} ID {servo_id} {field} request timed out "
-                f"(attempt {attempt}/{RETRIES + 1}). Keeping the previous feedback timestamp.",
+                f"(attempt {attempt}/{retries + 1}). Keeping the previous feedback timestamp.",
                 bus=self.name,
                 id=servo_id,
                 field=field,
@@ -397,7 +401,47 @@ class ServoWorker:
                 command_pending=self.pending is not None,
             )
 
-        return read(sid, prior_misses=prior_misses, on_timeout=timed_out)
+        value = read(
+            sid,
+            prior_misses=prior_misses,
+            retries=retries,
+            on_timeout=timed_out if streaming or self.feedback_warning else None,
+        )
+        return value, retries
+
+    def _walk_move(self, motor, value, sequence):
+        """After a missed write, only the next tick's safe target can supersede it."""
+        sid = motor.servo_id
+        now = time.monotonic()
+        last = self.last_sent[sid]
+        first, low, high = self.uncertain_moves.get(sid, (now, last, last))
+        # A timed-out frame might have reached the servo. Bound the step
+        # from every possible target, including the last successful write.
+        if max(abs(value - low), abs(value - high)) > self.walk_step_units:
+            raise RuntimeError(
+                f"Unsafe walking command step for {motor.name} after a missed write"
+            )
+        if now - first >= self.command_timeout_s:
+            raise RuntimeError(f"Lost command delivery to {motor.name}")
+        try:
+            self.bus.move_once(sid, value, self.move_time_ms)
+        except SafetyTimeout:
+            raise
+        except (TimeoutError, IncompleteWrite, BlockingIOError) as exc:
+            self.uncertain_moves[sid] = (first, min(low, value), max(high, value))
+            if self.feedback_warning:
+                self.feedback_warning(
+                    "missed_write",
+                    f"{self.name} ID {sid} missed sequence {sequence} ({exc}). Using the next cycle's target.",
+                    bus=self.name,
+                    tick=sequence,
+                    id=sid,
+                    joint=motor.name,
+                    target_units=value,
+                )
+            return False
+        self.uncertain_moves.pop(sid, None)
+        return True
 
     def run(self):
         cursor = health_cursor = health_skips = 0
@@ -445,6 +489,7 @@ class ServoWorker:
                         self.command_timeout_s, self.move_time_ms / 1000
                     )
                     writes_before = self.write_commands
+                    missed_ids = []
                     if delivery_start - submitted > self.command_timeout_s:
                         raise RuntimeError("Queued command expired")
                     for motor, value in zip(self.motors, units):
@@ -462,9 +507,14 @@ class ServoWorker:
                             raise RuntimeError("Command expired during target delivery")
                         if (
                             motor.servo_id in retry_ids
+                            or motor.servo_id in self.uncertain_moves
                             or self.last_sent.get(motor.servo_id) != value
                         ):
-                            self.bus.move(motor.servo_id, value, self.move_time_ms)
+                            if self.walk_step_units is None:
+                                self.bus.move(motor.servo_id, value, self.move_time_ms)
+                            elif not self._walk_move(motor, value, sequence):
+                                missed_ids.append(motor.servo_id)
+                                continue
                             with self.lock:
                                 self.last_sent[motor.servo_id] = value
                                 self.write_commands += 1
@@ -490,6 +540,8 @@ class ServoWorker:
                             )
                             if self.delivery_progress is not None:
                                 batch["sequence"] = sequence
+                            if missed_ids:
+                                batch["missed_ids"] = missed_ids
                             if self.delivery_trace is not None:
                                 self.delivery_trace.append(batch)
                             if self.delivery_progress is not None:
@@ -502,8 +554,11 @@ class ServoWorker:
                         continue
                 motor = self.motors[cursor]
                 begin = time.monotonic()
-                position = self._poll(
-                    self.bus.read_position, motor.servo_id, prior_misses
+                position, retries = self._poll(
+                    self.bus.read_position,
+                    motor.servo_id,
+                    prior_misses,
+                    self.position_time[cursor],
                 )
                 missing_reply = position is None
                 now = time.monotonic()
@@ -529,7 +584,7 @@ class ServoWorker:
                 )
                 if interrupted:
                     prior_misses += self.bus.last_read_misses
-                    if prior_misses <= RETRIES:
+                    if prior_misses <= retries:
                         # Deliver the pending target first, then resume this ID
                         # before another full sweep can age out its feedback.
                         continue
@@ -555,17 +610,21 @@ class ServoWorker:
                         self.bus.read_voltage_v,
                         self.bus.read_loaded,
                     )[field]
-                    value = self._poll(read, sid, health_misses)
+                    value, retries = self._poll(
+                        read, sid, health_misses, self.health_time[index, field]
+                    )
                     if self.bus.last_read_misses:
                         with self.lock:
-                            self.health_misses[index, field] += self.bus.last_read_misses
+                            self.health_misses[index, field] += (
+                                self.bus.last_read_misses
+                            )
                     if value is not None:
                         with self.lock:
                             self.health[index, field] = value
                             self.health_time[index, field] = time.monotonic()
                     elif self.pending is not None or self.arm_target is not None:
                         health_misses += self.bus.last_read_misses
-                        if health_misses <= RETRIES:
+                        if health_misses <= retries:
                             continue  # Service the command, then resume this health field.
                     health_misses = 0
                     health_cursor = (health_cursor + 1) % (len(self.motors) * 3)

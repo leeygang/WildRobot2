@@ -10,7 +10,7 @@ import yaml
 
 from wr2.policies.bundle import OnnxPolicy, file_sha256
 from wr2.policies.walk import WalkPolicy, torso_euler
-from wr2.sensing.icm45686_imu import STILL_RATE_RAD_S
+from wr2.sensing.icm45686_imu import MAX_SAMPLE_GAP_S, STILL_RATE_RAD_S
 from wr2.sim.interface import RobotObservation
 from wr2.sim.real_world import HardwareBuild, ServoVoltageError
 from wr2.sim.standing_pose import validate_pose
@@ -500,6 +500,7 @@ def preview(c, policy, report, rows, zero_steps, steps):
             [
                 policy.description,
                 TRIAL_TIMING,
+                "One write per changed target. Feedback retries require missing data or a cache older than 200 ms.",
                 "The policy controls 12 leg joints. Waist and arms including ID 42 hold home.",
             ]
         )
@@ -532,20 +533,23 @@ def _check_pose(build, buses, report, *, starting):
 
 def _check_imu_progress(previous, diag, stamp, period):
     current, last = diag["imu"], previous["imu"]
-    if current["sample_count"] <= last["sample_count"]:
-        raise RuntimeError("Walking IMU did not advance")
+    repeated = current["sample_count"] == last["sample_count"]
+    times = stamp - np.asarray(diag["imu_age_s"])
+    prior = previous["observation_s"] - np.asarray(previous["imu_age_s"])
     if current.get("hold_gap") != last.get("hold_gap"):
         raise RuntimeError("IMU gap outside stationary hold")
     if previous["phase"] == "stand" and (
-        max(diag["imu_age_s"]) > period
-        or np.any(
-            stamp - np.asarray(diag["imu_age_s"])
-            <= previous["observation_s"] - np.asarray(previous["imu_age_s"])
-        )
+        max(diag["imu_age_s"]) > period or repeated or np.any(times <= prior)
     ):
         raise RuntimeError(
             "Walking handoff requires a fresh IMU sample within one control period"
         )
+    if repeated:
+        if not np.allclose(times, prior, rtol=0, atol=1e-9):
+            raise RuntimeError("Inconsistent cached walking IMU timestamps")
+    elif current["sample_count"] < last["sample_count"] or np.any(times <= prior):
+        raise RuntimeError("Walking IMU did not advance")
+    return repeated
 
 
 def active(
@@ -566,7 +570,9 @@ def active(
     c = backend.contract
     report["action_delay_steps"] = policy.action_delay_steps
     period = c.control_period_s
-    deadline = period + backend.build.config["timing"]["max_cycle_overrun_s"]
+    timing = backend.build.config["timing"]
+    nominal = period + timing["max_cycle_overrun_s"]
+    deadline = min(2 * period, timing["command_timeout_s"])
     policy.standing_target = backend.build.standing_pose_rad or c.observation_home_rad
     policy.reset()
     ticks = report["ticks"]
@@ -575,8 +581,15 @@ def active(
             detail = policy.description if phase == "walk" else ""
             stages.begin(phase, PHASE_TICKS[phase], detail)
         start = clock()
-        if start - ticks[-1]["tick_s"] > deadline:
+        interval = start - ticks[-1]["tick_s"]
+        if interval >= timing["command_timeout_s"]:
             raise RuntimeError("Walking control interval exceeded the deadline")
+        if interval > nominal:
+            walk_voltage.warning(
+                "late_tick",
+                f"Late {phase} tick {len(ticks)} ({interval * 1000:.2f} ms).",
+                tick=len(ticks),
+            )
         obs = checked_feedback(backend, walk_voltage=walk_voltage)
         diag = backend.last_diagnostics
         _check_pose(
@@ -585,7 +598,12 @@ def active(
             report,
             starting=phase == "walk" and index == 0,
         )
-        _check_imu_progress(ticks[-1], diag, obs.time_s, period)
+        if _check_imu_progress(ticks[-1], diag, obs.time_s, period):
+            walk_voltage.warning(
+                "imu_repeat",
+                f"Cached IMU sample at tick {len(ticks)}.",
+                tick=len(ticks),
+            )
         before = clock()
         target, values = trial_step(policy, obs, phase, index)
         inferred = clock()
@@ -605,10 +623,16 @@ def active(
                     )
                 ):
                     raise RuntimeError(f"Unsafe walking command for {m.name}")
-        if clock() - start > deadline:
+        expires = min(
+            start + deadline,
+            obs.time_s
+            - max(diag["imu_age_s"])
+            + min(timing["max_imu_age_s"], MAX_SAMPLE_GAP_S),
+        )
+        if clock() >= expires:
             raise RuntimeError("Walking deadline exceeded before submission")
         # Deliver the exact units checked above without a second conversion.
-        backend._submit_units(units, (), deadline_s=start + deadline)
+        backend._submit_units(units, (), deadline_s=expires)
         diag.update(
             phase=phase,
             tick_s=start,
@@ -624,7 +648,11 @@ def active(
             **values,
         )
         ticks.append(diag)
-        finish_tick(start, period, deadline, clock, sleep)
+        # A late submission must not compress two targets into a burst.
+        end = clock()
+        finish_tick(
+            end if end - start >= period else start, period, deadline, clock, sleep
+        )
 
 
 def _gyro_rms(ticks):
@@ -707,7 +735,7 @@ def verify(report, build, policy):
     cmd = policy.walk_command
     ticks = report["ticks"][-sum(PHASE_TICKS.values()) :]
     timing = build.config["timing"]
-    deadline = c.control_period_s + timing["max_cycle_overrun_s"]
+    deadline = timing["command_timeout_s"]
     previous = report["ticks"][-len(ticks) - 1]
     if (
         report["walk_command"] != cmd
@@ -724,7 +752,7 @@ def verify(report, build, policy):
             and any(k in t for k in ("action", "command", "actor_input"))
         ):
             raise RuntimeError("Unexpected walking phase or command")
-        if t["tick_s"] - previous["tick_s"] > deadline:
+        if t["tick_s"] - previous["tick_s"] >= deadline:
             raise RuntimeError("Walking control timing or IMU progress failed")
         _check_imu_progress(previous, t, t["observation_s"], c.control_period_s)
         previous = t

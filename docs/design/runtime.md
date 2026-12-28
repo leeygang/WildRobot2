@@ -265,7 +265,7 @@ startup). It returns the configuration snapshot, manifest, raw ticks and
 `summary.json` under `results/runtime/qualification/<session>/` on the Mac.
 The report checks the 19 encoder ages, health ages, torque states, IMU sample rate and
 freshness, inference and loop timing, zero servo target submissions and
-clean shutdown. In standalone diagnostics, `--stand` and `--measure-stand`,
+clean shutdown. In standalone diagnostics, `--stand`, `--measure-stand` and `--walk`,
 all sensor readings and timing findings are warnings. This includes a
 tick interval over 25 ms, stale feedback, repeated samples and an early
 sensor fault with a clean shutdown. `diagnostic_only` in `summary.json`
@@ -289,10 +289,10 @@ release blocks arming. The reset leaves servo zeros, EEPROM and policy
 targets unchanged. The Pi measures the starting pose again before motion.
 
 Runtime and alignment share [ServoIO](../../wr2/actuation/servo_io.py).
-Each read or write gets one attempt and **up to three retries**. Stop requests,
-pending commands and the watchdog take priority. A moving target also has
-a retry deadline of one control period (20 ms) from submission. Torque release
-has its own retry budget during shutdown. Only a valid response updates the
+The default is one attempt and up to three retries. Walking uses
+[single-attempt streaming writes and cache-aware polling](#walking-servo-requests).
+Stop requests, pending commands and the watchdog take priority.
+Torque release has its own retry budget. Only a valid response updates the
 position timestamp. The leg and upper-body age limits are 100 ms and
 250 ms. After initialization, the read-only loop keeps collecting if
 valid cached servo readings exceed their age limits. During `--walk`
@@ -301,7 +301,7 @@ The Mac prints one warning per joint and reading type after collection.
 Look for `stale_encoder` and `stale_health` in `summary.json` for the first
 affected tick, number of late ticks, peak age and limit.
 
-If a servo does not reply after three retries, the read-only worker keeps
+If a servo does not reply within its retry budget, the read-only worker keeps
 polling the other servos and returns to that ID on the next sweep.
 `missed_replies` counts unanswered attempts, including timeouts. A cached
 reading keeps its actual timestamp. When the first reply is still missing
@@ -318,7 +318,8 @@ also continues after missing replies. WR2 uses the policy home for a neutral
 input because a raw HTD encoder value of zero represents an endpoint.
 The read-only process discards all targets and cannot enable torque.
 
-The walking preflight still requires a complete trace and valid timestamps.
+Walking preflight checks the integrity of the log and reports incomplete
+sensor collection as a warning when shutdown is confirmed.
 The Pi checks fresh feedback again before enabling torque. Powered walking,
 delivery and elbow comparison retain their freshness requirements. The
 powered suspended standing test checks each board separately as described below.
@@ -340,8 +341,9 @@ the Mac.
 uv run --extra dev python -m wr2.tools.qualify_runtime --host wrdev.local --diagnose-timing
 ```
 
-The read-only IMU age and sample gap thresholds remain 50 ms. Walking,
-delivery and the elbow comparison require a new sample every tick.
+The read-only IMU age and sample gap thresholds remain 50 ms. The walking
+preflight reports repeated samples as warnings. Delivery and the elbow
+comparison require a new sample every tick.
 `max_imu_age_s` covers completed ticks. `imu_fault.age_s` records the
 ages rejected by the runtime. `imu_stalled_ticks` lists zero-based indices
 where the sample counter or timestamp failed to advance. A sample gap
@@ -1000,8 +1002,8 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
    hosts check the same evidence digest, policy artifacts, hardware configuration,
    verified endpoints, command trace and torque release. The
    launcher publishes the committed revision and repeats 1,500 read-only
-   ticks at the forward command. Late or missing servo readings produce warnings. All IMU
-   samples must advance. Keep the installed `timing.qualified` unchanged.
+   ticks at the forward command. Sensor and timing findings produce warnings.
+   Keep the installed `timing.qualified` unchanged.
    This takes about 30 seconds at 50 Hz. The Pi reads live encoders and
    the IMU, runs the same ONNX policy and discards its targets. This checks
    current timing and feedback before torque enable. Voltage under load,
@@ -1015,9 +1017,10 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
    This includes the reviewed hip roll and right elbow 42. A passive
    position within installed travel but outside the policy range can move
    only toward zero. Each command changes by at most one encoder unit
-   every two ticks (6°/s). The one-second zero check requires the last
-   three distinct readings per joint to be within five units. If any joint
-   fails, WR2 releases torque before the standing ramp. Otherwise WR2
+   every two ticks (6°/s). The one-second zero check examines the last
+   three distinct readings per joint. Leg errors outside five units but
+   within the 15-unit handoff limit produce a warning. WR2 withholds motion
+   when it cannot verify a safe transition. Otherwise WR2
    moves from zero to standing at the same speed, checks home for one
    second and holds for five. All phases proceed automatically.
 4. The Pi resets the policy history and runs the twelve leg outputs,
@@ -1046,11 +1049,11 @@ stage. A completed tick records submission. Use `delivery_trace` and
 | Stage | Conditions that block progress or stop motion |
 |---|---|
 | Mac launch and deployment | Invalid arguments, missing attended terminal, uncommitted runtime sources, SSH or deployment errors, incompatible policy or calibration, or standing evidence that fails replay or differs between hosts. |
-| Read-only preflight | Incomplete or inconsistent 1,500-tick log, unexpected motor commands, unclean shutdown, wrong inference workload, cycle over 25 ms, IMU outside 160–240 Hz, gap or age over 50 ms, or a repeated IMU count or timestamp. Invalid data, a failed worker, overheating or voltage outside 9.6–12.6 V can also end preflight. Missing and late servo replies are warnings. |
+| Read-only preflight | Unexpected motor commands, unclean shutdown, an invalid session or inference workload, cancellation or a failed deployment. Sensor and timing findings warn. A hot servo produces a warning while the unarmed logger continues monitoring. The independent pre-arm temperature check remains mandatory. |
 | Before torque enable | Busy or inaccessible port, wrong ID or mode, unreadable limits, unconfirmed torque-off reset, missing fresh feedback, invalid zero or target, unsafe tilt, cancellation, or movement over five encoder units during confirmation. The initial pose need not match standing. |
-| Arming and preparation | A worker fails to arm within two seconds, zeroing moves outside its bounded path, or a joint cannot verify zero. Unverified standing endpoints withhold walking. Brief position errors can warn, hold the affected joint or trigger retries before endpoint verification. |
+| Arming and preparation | A worker fails to arm within two seconds, zeroing moves outside its bounded path, or a joint cannot verify a safe handoff. Brief tracking errors can warn or hold the affected joint. Walking preparation sends no extra position correction strokes. |
 | All powered phases | Bus or IMU failure, stale or invalid feedback, installed travel violation, torso tilt ≥0.50 rad (28.65°), unexpected torque loss, temperature ≥80°C, voltage outside the servo's EEPROM limits, or an unrecovered command or write error. Encoder freshness limits are 100 ms per leg and 250 ms for the upper body. The health limit is 5 s. The stationary pre-walk IMU recovery exception is described below. |
-| Walking, return and final hold | The handoff lacks a new IMU sample within 20 ms, the IMU stops advancing, a control tick exceeds 25 ms, or the policy or target violates a finite-value, range or step limit. At handoff each leg joint must be within 15 units of standing. Upper-body joints must stay within five units of home throughout these phases. |
+| Walking, return and final hold | The handoff lacks a new IMU sample within 20 ms, the input expires or regresses, a target takes 40 ms to prepare, or the policy violates a finite-value, range or step limit. At handoff each leg joint must be within 15 units of standing. Upper-body joints must stay within five units of home throughout these phases. |
 | Command delivery | A queue that clears in time produces a warning. The oldest outstanding command reaching 40 ms, a command watchdog timeout (100 ms), replacement, or a sequence error stops motion. See [delivery timing](#delivery-timing-during-the-supported-walk). |
 
 Ctrl-C, terminal hangup and termination signals also request shutdown on
@@ -1102,7 +1105,31 @@ counts retries that returned data which failed the recovery freshness check.
 `imu_hold_recovery` records the new reading even if the worker recovered
 between control ticks. Both the Pi and Mac check the recorded recovery.
 The first walking command requires another new sample at most 20 ms old.
-Ramps, active walking, return and final hold retain the 50 ms limit.
+Ramps, active walking, return and final hold retain the 50 ms limit. After
+the handoff, a repeated IMU sample with the same count and timestamps
+produces a warning while it remains fresh.
+
+#### Walking servo requests
+
+* The regular poll still runs for each position, temperature, voltage and
+  torque field. For read-only collection and `--walk`, the worker checks that
+  servo's timestamp for that field before polling. If the cached value is at
+  most 200 ms old, one query is enough. With no value or one older than
+  200 ms, up to three retries are available. This applies to retries only.
+  The controller still requires current feedback for safe motion.
+* During powered walking preparation, walking, return and hold, each changed
+  target gets one write per cycle. On a timeout, short write or temporary
+  busy response, the worker logs `missed_write` and records the ID in
+  `delivery_trace` under `missed_ids`. It skips the stored-command query
+  and sends the next cycle's target, even if it equals the last successful
+  one. There is no queue of old retries.
+* The servo might have received a timed-out command. The new target must
+  respect the step limit from every possible prior target. An unsafe step,
+  a disconnect or 100 ms of unsuccessful delivery to that joint ends motion.
+  Replay checks the write counts against the missed IDs and warnings. An
+  unresolved final write leaves command delivery unverified.
+* The initial hold before torque enable, torque operations, EEPROM checks,
+  release verification and separate servo setup retain their retry rules.
 
 #### Delivery timing during the supported walk
 
@@ -1142,14 +1169,16 @@ warning includes queue time, write time and total elapsed time. The first
 subsequent batch processed within 20 ms supplies `recovered_sequence` and
 `recovered_s`, even if unchanged targets required no writes. Missing recovery
 fields mean no such completion was recorded. The Mac and Pi replay every
-sequence and compare the timings and warnings. Missing or partial batches
-cannot pass verification.
+sequence and compare the timings and warnings. Missing batches and
+unexplained partial writes cannot pass verification.
 
 These delivery deadlines apply to `--walk` and `--measure-stand`.
 The standalone delivery test keeps its
-20 ms acceptance criterion. The walking control loop retains its 25 ms
-deadline, the separate command watchdog and the existing feedback,
-hardware, tilt and release checks. WR2 follows WildRobot's per-board
+20 ms acceptance criterion. Walking control intervals over 25 ms warn.
+If a target takes a full period to prepare, the controller allows another
+period after submission to avoid a burst. The controller discards an
+unsafe target when its IMU sample expires or preparation reaches 40 ms.
+WR2 follows WildRobot's per-board
 workers and separate queue/write timing. [ToddlerBot waits for all
 controllers](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_mch.cpp#L266-L282)
 on each dispatch. Its [Dynamixel
@@ -1168,12 +1197,9 @@ During `--stand`, `--measure-stand` and `--walk`, a periodic query timeout
 produces a yellow `feedback_timeout` warning. The report records the bus,
 servo ID, field, attempt number, time and whether a command was pending.
 The worker keeps the last valid value and its original timestamp. It
-services any queued command before retrying the interrupted query, with
-up to three retries total. Unchanged targets still skip the motor write.
-The observation must still satisfy the applicable feedback age checks.
-Move writes, torque changes and their confirmation reads retain the
-existing verification rules. Disconnects and expired safety deadlines
-remain faults.
+services queued commands first. The [walking retry rules](#walking-servo-requests)
+apply to `--walk`. A valid observation must still satisfy the applicable
+feedback age checks. Disconnects and expired safety deadlines remain faults.
 
 #### Exit criteria
 
@@ -1278,8 +1304,8 @@ trace cannot isolate the cause of the backward lean. New reports include
 the observed encoder interval, final pitch and peak pitch rate in
 `walk_metrics`.
 
-**Voltage reporting during a supported walk.** The read-only preflight and
-the checks before torque enable still require 9.6–12.6 V. Before arming,
+**Voltage reporting during a supported walk.** Read-only preflight warns on
+voltage excursions. The live checks before torque enable require 9.6–12.6 V. Before arming,
 the Pi also reads each servo's EEPROM voltage protection limits and records
 them in `voltage_limits_v`. Missing or invalid settings block arming.
 

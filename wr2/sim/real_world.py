@@ -346,6 +346,7 @@ class RealWorld:
         self.control_period_s = contract.control_period_s
         self.armed = False
         self.read_only = False
+        self._temperature_warnings = set()
         self._zeroing_units = None
         self.zero_yaw = None
         self.last_diagnostics = {}
@@ -446,18 +447,31 @@ class RealWorld:
                 not allow_cached and np.any(health_ages > timing["max_health_age_s"])
             ):
                 raise RuntimeError(f"Missing or stale servo health on {role}")
+            # The unarmed logger records excursions for the preflight summary.
+            # The separate live check before arming and every powered read stop.
             if np.any(health[:, 0] >= c.temperature_shutdown_c):
-                raise ServoStateError(
+                hot = ServoStateError(
                     role,
                     worker.motors,
                     state,
                     now,
                     temperature_limit=c.temperature_shutdown_c,
                 )
+                if not read_only:
+                    raise hot
+                for reading in hot.readings:
+                    if reading["id"] not in self._temperature_warnings:
+                        self._temperature_warnings.add(reading["id"])
+                        print(
+                            f"WARNING {reading['joint']} (ID {reading['id']}) "
+                            f"at {reading['temperature_c']:g}°C. Support WR2 and cut motor power.",
+                            flush=True,
+                        )
             if self.armed and walk_voltage is not None:
                 walk_voltage.check(role, worker.motors, state)
-            elif np.any(health[:, 1] < c.voltage_range_v[0]) or np.any(
-                health[:, 1] > c.voltage_range_v[1]
+            elif not read_only and (
+                np.any(health[:, 1] < c.voltage_range_v[0])
+                or np.any(health[:, 1] > c.voltage_range_v[1])
             ):
                 raise ServoVoltageError(
                     role, worker.motors, state, now, c.voltage_range_v

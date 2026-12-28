@@ -208,6 +208,18 @@ def summarize(
         missing_health = np.isnan(states) | np.isnan(stamps) | np.isnan(health_ages)
         for i, motor in enumerate(motors):
             name = f"{role} {motor.name} (ID {motor.servo_id})"
+            peak = np.fmax.reduce(states[:, i, 0])
+            if peak >= contract.temperature_shutdown_c:
+                finding(
+                    f"{name} reached {peak:g}°C (shutdown at {contract.temperature_shutdown_c:g}°C). "
+                    "Keep WR2 supported and cut motor power to cool the servo."
+                )
+            low, high = contract.voltage_range_v
+            volts = states[:, i, 1]
+            if np.any((volts < low) | (volts > high)):
+                finding(
+                    f"{name} reported voltage outside {low:g}–{high:g} V during preflight."
+                )
             missing = np.isnan(ages[:, i]) | missing_health[:, i].any(axis=1)
             if missing.any():
                 count = int(missing.sum())
@@ -675,7 +687,7 @@ def run(
         stand=stand,
         walk=supported,
         walk_policy=policy if walk else None,
-        diagnostic_only=stand or measure_stand or not powered,
+        diagnostic_only=stand or supported or not powered,
     )
     if status and not (
         status == 1

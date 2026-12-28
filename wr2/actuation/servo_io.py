@@ -34,11 +34,20 @@ class ServoIO:
     def _can_retry(self):
         return self.retry_allowed is None or self.retry_allowed()
 
-    def _read(self, operation, sid, *, warn=False, prior_misses=0, on_timeout=None):
+    def _read(
+        self,
+        operation,
+        sid,
+        *,
+        warn=False,
+        prior_misses=0,
+        on_timeout=None,
+        retries=RETRIES,
+    ):
         # A worker can yield the bus to a command between attempts. Count
         # only new misses here, but resume the original retry budget.
         self.last_read_misses = 0
-        for attempt in range(prior_misses, RETRIES + 1):
+        for attempt in range(prior_misses, retries + 1):
             if attempt:
                 if warn:
                     print(
@@ -55,7 +64,7 @@ class ServoIO:
                 # counts as a miss even when a queued target preempts retry.
                 if on_timeout is not None and isinstance(exc, TimeoutError):
                     on_timeout(sid, attempt + 1)
-                elif attempt == RETRIES or not self._can_retry():
+                elif attempt == retries or not self._can_retry():
                     raise
                 value = None
             if value is not None:  # Zero position and torque-off are valid.
@@ -66,11 +75,12 @@ class ServoIO:
         return None
 
     def read_position(
-        self, servo_id: int, *, prior_misses=0, on_timeout=None
+        self, servo_id: int, *, prior_misses=0, on_timeout=None, retries=RETRIES
     ) -> int | None:
         return self._read(
             self.raw.read_position,
             servo_id,
+            retries=retries,
             prior_misses=prior_misses,
             on_timeout=on_timeout,
         )
@@ -84,32 +94,41 @@ class ServoIO:
         return getattr(self.raw, "last_position_frame", None)
 
     def read_loaded(
-        self, servo_id: int, *, warn=False, prior_misses=0, on_timeout=None
+        self,
+        servo_id: int,
+        *,
+        warn=False,
+        prior_misses=0,
+        on_timeout=None,
+        retries=RETRIES,
     ) -> bool | None:
         return self._read(
             self.raw.read_loaded,
             servo_id,
+            retries=retries,
             warn=warn,
             prior_misses=prior_misses,
             on_timeout=on_timeout,
         )
 
     def read_voltage_v(
-        self, servo_id: int, *, prior_misses=0, on_timeout=None
+        self, servo_id: int, *, prior_misses=0, on_timeout=None, retries=RETRIES
     ) -> float | None:
         return self._read(
             self.raw.read_voltage_v,
             servo_id,
+            retries=retries,
             prior_misses=prior_misses,
             on_timeout=on_timeout,
         )
 
     def read_temperature_c(
-        self, servo_id: int, *, prior_misses=0, on_timeout=None
+        self, servo_id: int, *, prior_misses=0, on_timeout=None, retries=RETRIES
     ) -> int | None:
         return self._read(
             self.raw.read_temperature_c,
             servo_id,
+            retries=retries,
             prior_misses=prior_misses,
             on_timeout=on_timeout,
         )
@@ -157,6 +176,11 @@ class ServoIO:
             if attempt == RETRIES or not self._can_retry():
                 raise error
             self.write_retries += 1
+
+    def move_once(self, servo_id: int, position: int, duration_ms: int) -> None:
+        """Stream one setpoint without a retry or a stored-command query."""
+        if self.raw.move(servo_id, position, duration_ms) is False:
+            raise IncompleteWrite(f"Servo {servo_id} write failed")
 
     def move(self, servo_id: int, position: int, duration_ms: int) -> None:
         # Timed position commands have no ACK. Only read the stored command

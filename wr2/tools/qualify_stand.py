@@ -408,6 +408,7 @@ class StandSequence:
         self.settled = {}
         self.outliers = {}
         self.prepare_only = prepare_only
+        self.streaming = "walk_command" in report
         self.hip_signs = {
             m.name: m.direction * (-1 if m.name == "left_hip_pitch" else 1)
             for group in build.boards.values()
@@ -511,6 +512,7 @@ class StandSequence:
         error = abs(raw - target)
         protect_home = (
             name == self.reviewed
+            and not self.streaming
             and (not self.prepare_only or phase in ("verify", "stand"))
         ) or (name == RIGHT_ELBOW and phase in ("stand", "return", "settle"))
         if age > limit:
@@ -578,7 +580,8 @@ class StandSequence:
         # Home verification and hold share one retry budget per joint.
         key = (name, phase in ("verify_zero", "settle"))
         if (
-            not can_retry
+            self.streaming
+            or not can_retry
             or (phase != "verify_zero" and name in self.protected)
             or len(window) < STABLE_READINGS
             or any(abs(v - goal) <= TOLERANCE for v in window)
@@ -608,7 +611,7 @@ class StandSequence:
         window.clear()
         return True
 
-    def _endpoint(self, name, goal, phase, tick):
+    def _endpoint(self, role, name, goal, phase, tick):
         readings = list(self.windows[name])
         complete = len(readings) == STABLE_READINGS
         self.settled.setdefault(phase, {})[name] = (
@@ -617,6 +620,22 @@ class StandSequence:
         misses = sum(abs(v - goal) > TOLERANCE for v in readings)
         allowed = int(phase in ("verify", "stand") and name not in self.protected)
         if not complete or misses > allowed:
+            if (
+                self.streaming
+                and complete
+                and role != "upper_body"
+                and all(abs(v - goal) <= MAX_TRACKING_UNITS for v in readings)
+            ):
+                self.outliers.setdefault(phase, {})[name] = readings
+                self.warning(
+                    "endpoint_outlier",
+                    f"{name} outside precision tolerance but within the walking handoff limit. Continuing.",
+                    joint=name,
+                    phase=phase,
+                    tick=tick,
+                    readings=readings,
+                )
+                return
             self.unverified.setdefault(phase, []).append(name)
             self.warning(
                 "unverified",
@@ -690,7 +709,7 @@ class StandSequence:
                     ):
                         resend.append(name)
                 if index == count and not moving:
-                    self._endpoint(name, goal, phase, tick)
+                    self._endpoint(role, name, goal, phase, tick)
         if (
             phase == "stand"
             and self.last_adjustment is not None
@@ -1079,6 +1098,10 @@ def exercise(
                 tempo=walk_policy.tempo,
                 tempo_divisor=walk_policy.tempo_divisor,
             )
+            for worker in backend.workers.values():
+                worker.walk_step_units = round(
+                    walk_policy.max_target_step_rad / c.command_resolution_rad
+                )
     backend.start()
     backend.wait_ready()
     _, _, _, before = plan(
@@ -1643,13 +1666,38 @@ def assess(
         ):
             raise RuntimeError(f"Walking command step exceeds policy limit on {role}")
         previous = np.array(starts)
+        uncertain = set()
+        missed_writes = []
         for i, batch in zip(submitted, batches):
             ids = retry_writes[role].get(i, ())
-            if tuple(batch.get("retry_ids", ())) != ids or batch[
-                "writes"
-            ] != np.count_nonzero(commands[i] - previous) + len(ids):
+            failed = batch.get("missed_ids", [])
+            expected = {
+                motor.servo_id
+                for j, motor in enumerate(motors)
+                if commands[i, j] != previous[j] or motor.servo_id in uncertain
+            }
+            if (
+                tuple(batch.get("retry_ids", ())) != ids
+                or (failed and walk_policy is None)
+                or len(set(failed)) != len(failed)
+                or not set(failed) <= expected
+                or batch["writes"] + len(failed) != len(expected) + len(ids)
+            ):
                 raise RuntimeError(f"Partial or unexpected standing write on {role}")
-            previous = commands[i]
+            uncertain = set(failed)
+            for j, motor in enumerate(motors):
+                if motor.servo_id in uncertain:
+                    missed_writes.append((i, motor.servo_id, commands[i, j]))
+                else:
+                    previous[j] = commands[i, j]
+        if missed_writes != [
+            (w["tick"], w["id"], w["target_units"])
+            for w in report["warnings"]
+            if w["kind"] == "missed_write" and w["bus"] == role
+        ]:
+            raise RuntimeError(f"Inconsistent missed writes on {role}")
+        if uncertain:
+            trace_ok = False
         states = [t["buses"][role] for t in ticks]
         health = np.array([s["health"] for s in states])
         if (

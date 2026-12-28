@@ -293,7 +293,7 @@ def run_trial(
             )
             elapsed = clock() - start
             if realtime:
-                if elapsed > c.control_period_s + max_cycle_overrun_s:
+                if not read_only and elapsed > c.control_period_s + max_cycle_overrun_s:
                     raise RuntimeError("Control deadline exceeded")
                 # No compressed catch-up ticks after a late iteration.
                 sleep(max(0, c.control_period_s - elapsed))

@@ -638,6 +638,79 @@ def test_read_only_worker_leaves_torque_unchanged():
     assert not any(call[0] in ("move", "load") for call in bus.calls)
 
 
+@pytest.mark.parametrize("field", ["position", "temperature_c", "voltage_v", "loaded"])
+@pytest.mark.parametrize("stamp, attempts", [(1.0, 1), (0.999, 4), (-np.inf, 4)])
+def test_walk_poll_retry_budget_uses_field_timestamp(
+    monkeypatch, field, stamp, attempts
+):
+    monkeypatch.setattr(time, "monotonic", lambda: 1.2)
+    bus = Bus()
+    worker = ServoWorker(
+        "left_leg",
+        bus,
+        [ServoCalibration("hip", 11, 1, 500)],
+        command_timeout_s=0.1,
+        health_interval_s=1,
+        move_time_ms=20,
+    )
+    worker.walk_step_units = 13
+    calls = []
+    setattr(bus, "read_" + field, lambda sid: calls.append(sid))
+    value, retries = worker._poll(getattr(worker.bus, "read_" + field), 11, 0, stamp)
+    assert value is None and calls == [11] * attempts
+    assert retries == worker.bus.read_retries == attempts - 1
+
+
+@pytest.mark.parametrize("next_value", [500, 504, 506, 520])
+def test_walk_missed_move_uses_only_next_safe_setpoint(monkeypatch, next_value):
+    monkeypatch.setattr(time, "monotonic", lambda: 1.0)
+    bus = Bus()
+    worker = ServoWorker(
+        "left_leg",
+        bus,
+        [ServoCalibration("hip", 11, 1, 500)],
+        command_timeout_s=0.1,
+        health_interval_s=1,
+        move_time_ms=20,
+    )
+    worker.walk_step_units = 13
+    worker.delivery_progress = DeliveryProgress(worker.name, 0.02, 0.1)
+    worker.delivery_trace = []
+    worker.armed = True
+    worker.last_sent[11] = 500
+    calls, warnings = [], []
+    worker.feedback_warning = lambda kind, message, **details: warnings.append(
+        (kind, details)
+    )
+
+    def move(sid, units, duration):
+        calls.append(units)
+        if len(calls) == 1:
+            worker.submit([next_value])
+            raise TimeoutError("command timeout")
+        assert worker.last_sent[sid] == 500
+
+    def read(sid):
+        worker.stop()
+        return 500
+
+    bus.move = move
+    bus.read_position = read
+    bus.read_move_time = lambda sid: pytest.fail("Unexpected command readback")
+    worker.submit([504])
+    worker.run()
+    assert worker.bus.write_retries == 0
+    assert len(warnings) == 1 and warnings[0][0] == "missed_write"
+    assert worker.delivery_trace[0]["writes"] == 0
+    assert worker.delivery_trace[0]["missed_ids"] == [11]
+    if next_value == 520:
+        assert calls == [504] and "Unsafe walking command" in worker.error
+    else:
+        assert worker.error is None and calls == [504, next_value]
+        assert worker.delivery_trace[1]["writes"] == 1
+        assert not worker.uncertain_moves
+
+
 def test_read_only_worker_resumes_after_exhausted_feedback_retries():
     bus = Bus()
     worker = ServoWorker(
@@ -649,14 +722,15 @@ def test_read_only_worker_resumes_after_exhausted_feedback_retries():
         move_time_ms=20,
     )
     worker.read_only = True
-    worker.record_position(0, 508, 1.0)
+    worker.record_position(0, 508, time.monotonic() - 1)
+    stamp = worker.position_time[0]
     attempts = []
 
     def position(sid):
         attempts.append(sid)
         if len(attempts) <= 4:
             raise TimeoutError("query timeout")
-        assert worker.snapshot()["position_time_s"][0] == 1.0
+        assert worker.snapshot()["position_time_s"][0] == stamp
         worker.stop()
         return 509
 
@@ -1586,7 +1660,7 @@ def test_per_servo_direction_override_is_rejected(contract, tmp_path):
         HardwareBuild.load(path, contract)
 
 
-def test_hardware_stale_feedback_and_inclusive_temperature_stop(contract):
+def test_hardware_stale_feedback_and_inclusive_temperature_stop(contract, capsys):
     from wr2.policies.run_policy import json_value
 
     build = make_hardware(contract)
@@ -1707,6 +1781,14 @@ def test_hardware_stale_feedback_and_inclusive_temperature_stop(contract):
     workers["left_leg"].snapshot = lambda: snapshot(6, temperature=80)
     with pytest.raises(RuntimeError, match="temperature shutdown"):
         backend.read()
+    with pytest.raises(RuntimeError, match="temperature shutdown"):
+        backend.read(read_only=True)  # Already armed.
+    backend.armed = False
+    for _ in range(2):
+        backend.read(read_only=True)
+    assert capsys.readouterr().out.count("WARNING left_hip_roll ") == 1
+    with pytest.raises(RuntimeError, match="temperature shutdown"):
+        backend.read()  # Fresh independent check before arming.
 
 
 def test_three_bus_runner_starts_and_unloads_all_bus_owners(contract):
@@ -2379,9 +2461,7 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
         *args, stand=False, walk=False, walk_policy=None, diagnostic_only=False
     ):
         assert stand == (request_motion in ("stand", "review", "diagnostic"))
-        assert diagnostic_only == (
-            stand or request_motion in (None, "measure_stand", "setup_stand")
-        )
+        assert diagnostic_only == (stand or supported or request_motion is None)
         assert walk == supported
         if request_motion in ("measure_stand", "setup_stand"):
             assert walk_policy is None
@@ -2624,6 +2704,25 @@ def test_standing_angles_only_count_distinct_hold_samples():
     )
 
 
+def test_walk_can_reuse_the_same_fresh_imu_after_handoff():
+    from wr2.tools.qualify_walk import _check_imu_progress
+
+    prior = dict(
+        phase="walk",
+        imu=dict(sample_count=50),
+        observation_s=1.0,
+        imu_age_s=[0.001] * 2,
+    )
+    repeat = dict(imu=dict(sample_count=50), imu_age_s=[0.021] * 2)
+    assert _check_imu_progress(prior, repeat, 1.02, 0.02)
+    with pytest.raises(RuntimeError, match="handoff"):
+        _check_imu_progress(dict(prior, phase="stand"), repeat, 1.02, 0.02)
+    with pytest.raises(RuntimeError, match="timestamps"):
+        _check_imu_progress(prior, repeat, 1.03, 0.02)
+    with pytest.raises(RuntimeError, match="did not advance"):
+        _check_imu_progress(prior, dict(repeat, imu=dict(sample_count=49)), 1.02, 0.02)
+
+
 def test_trial_speed_and_tempo_are_independent(contract):
     from wr2.tools.qualify_walk import TrialPolicy, trial_step
 
@@ -2737,6 +2836,14 @@ def test_read_only_qualification_requires_real_feedback_and_complete_log(
     rows[0]["tempo_divisor"] = 2
     walking = check(rows, walk=True)
     assert walking["passed"]
+    hot = json.loads(json.dumps(rows))
+    hot[2]["hardware"]["buses"]["left_leg"]["health"][1][0] = 80
+    hot[2]["hardware"]["buses"]["right_leg"]["health"][2][1] = 8.9
+    review = check(hot, walk=True, diagnostic_only=True)
+    assert review["passed"] and review["ticks"] == 4
+    assert any("80°C" in w["message"] for w in review["warnings"])
+    assert any("voltage outside" in w["message"] for w in review["warnings"])
+    assert not check(hot)["passed"]
     partial = json.loads(json.dumps(rows))
     leg = partial[1]["hardware"]["buses"]["left_leg"]
     leg["health"][1][2] = leg["health_time_s"][1][2] = None
@@ -3160,6 +3267,7 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "walk_measure_stale",
         "walk_limit",
         "walk_late",
+        "walk_late_recovered",
         "walk_stale",
         "walk_low_voltage",
         "walk_high_voltage",
@@ -3718,7 +3826,12 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
 
     def predict(observation):
         if fault == "walk_late":
-            clock.now += 0.03
+            clock.now += 0.041
+        if (
+            fault == "walk_late_recovered"
+            and len(workers["left_leg"].delivery_trace) == active_start
+        ):
+            clock.now += 0.030
         if fault == "walk_invalid":
             return np.full(12, np.nan)
         return np.full(12, -0.14)
@@ -4098,15 +4211,6 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             if fault == "walk_moved":
                 assert "moved during confirmation" in result["errors"][0]
             return
-        if fault == "walk_zero_stuck":
-            assert result["release_verified"] and not result["passed"]
-            assert stages["verify_zero"]["status"] == "failed"
-            assert "prepare" not in stages and "walk" not in stages
-            assert result["unverified_joints"] == {"verify_zero": ["left_hip_roll"]}
-            assert len(result["position_retries"]) == 3
-            assert len(result["ticks"]) == zero_duration
-            assert all(t["phase"] in ("zero", "verify_zero") for t in result["ticks"])
-            return
         protection = {
             "walk_voltage_hard_low": "eeprom_voltage",
             "walk_voltage_hard_high": "eeprom_voltage",
@@ -4222,6 +4326,15 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             if fault == "walk_voltage_and_heat":
                 assert not result["passed"] and "temperature" in result["errors"][0]
                 return
+        elif fault in ("walk_unverified", "walk_zero_stuck"):
+            # An initial 6–7 unit miss is within the walking handoff limit.
+            # A persistent error still leaves the final pose unverified.
+            assert result["execution_passed"] and result["release_verified"]
+            assert stages["walk"]["completed_ticks"] == qualify_walk.WALK_TICKS
+            assert result["position_retries"] == []
+            assert any(w["kind"] == "endpoint_outlier" for w in result["warnings"])
+            assert result["stability"]["unverified_joints"]
+            return
         elif fault == "walk_unstable_exit":
             assert result["execution_passed"] and not result["passed"]
             assert not result["stability"]["passed"]
@@ -4239,12 +4352,12 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             "walk_imu_recover",
             "walk_displaced",
             "walk_zero_retry",
+            "walk_late_recovered",
             "walk_custom",
             "walk_delivery_jitter",
         ):
             assert not result["passed"]
             expected = {
-                "walk_unverified": "Unverified standing",
                 "walk_tilt": "tilt",
                 "walk_limit": "Unsafe walking command",
                 "walk_invalid": "non-finite",
@@ -4302,9 +4415,10 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 continue
             assert stage["elapsed_s"] == pytest.approx(
                 count * contract.control_period_s
+                + (0.03 if fault == "walk_late_recovered" and name == "walk" else 0)
             )
             assert result["ticks"][stage["start_tick"]]["phase"] == name
-        assert any("[walk] DONE  240/240 ticks, 4.80 s" in msg for msg in progress)
+        assert any("[walk] DONE  240/240 ticks" in msg for msg in progress)
         assert result["phase_ticks"] == {
             "zero": zero_ticks,
             "verify_zero": 50,
@@ -4315,8 +4429,9 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             "return_stand": 25,
             "hold_stand": 100,
         }
-        if fault == "walk_zero_retry":
-            assert [r["joint"] for r in result["position_retries"]] == ["left_hip_roll"]
+        assert result["position_retries"] == []
+        if fault == "walk_late_recovered":
+            assert any(w["kind"] == "late_tick" for w in result["warnings"])
         if fault == "walk_displaced":
             assert workers["left_leg"].arm_units[1] == 523
             assert workers["right_leg"].arm_units[3] == 565
@@ -4375,6 +4490,37 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 with pytest.raises(RuntimeError, match="Incorrect walking profile"):
                     qualify_stand.assess(saved, build, contract, walk_policy=other)
         if fault == "walk":
+            # A timeout has no acknowledgement. Validate the missing ID and the
+            # fresh send at the next tick even if the target didn't change.
+            trace = saved["delivery_trace"]["left_leg"]
+            batch, following = trace[active_start : active_start + 2]
+            j = next(
+                i
+                for i, units in enumerate(batch["units"])
+                if units != trace[active_start - 1]["units"][i]
+                and units == following["units"][i]
+            )
+            sid = build.boards["left_leg"][j].servo_id
+            batch["missed_ids"] = [sid]
+            batch["writes"] -= 1
+            following["writes"] += 1
+            saved["warnings"].append(
+                dict(
+                    kind="missed_write",
+                    bus="left_leg",
+                    tick=active_start,
+                    id=sid,
+                    target_units=batch["units"][j],
+                )
+            )
+            qualify_stand.assess(saved, build, contract, walk_policy=policy)
+            assert saved["command_trace_verified"]
+            saved["warnings"].pop()
+            with pytest.raises(RuntimeError, match="Inconsistent missed writes"):
+                qualify_stand.assess(saved, build, contract, walk_policy=policy)
+            del batch["missed_ids"]
+            batch["writes"] += 1
+            following["writes"] -= 1
             active_trace = saved["ticks"][active_start:]
             assert (
                 max(
