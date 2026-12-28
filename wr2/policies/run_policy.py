@@ -185,7 +185,10 @@ def run_trial(
         }
     )
     try:
-        backend.start()
+        if read_only and isinstance(backend, RealWorld):
+            backend.start(read_only=True)
+        else:
+            backend.start()
         initial = backend.wait_ready()
         initial.validate(len(c.actuator_names))
         pose = getattr(getattr(backend, "build", None), "standing_pose_rad", None)

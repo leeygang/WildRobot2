@@ -168,6 +168,8 @@ class ServoWorker:
         self.max_position_read_s = 0.0
         self.health = np.full((n, 3), np.nan)  # temperature, voltage, torque enabled
         self.health_time = np.full((n, 3), -np.inf)
+        self.health_misses = np.zeros((n, 3), dtype=int)
+        self.read_only = False
         self.pending = None
         self.last_submit_s = None
         self.last_write_s = None
@@ -282,6 +284,7 @@ class ServoWorker:
                 "max_position_read_s": self.max_position_read_s,
                 "health": self.health.copy(),
                 "health_time_s": self.health_time.copy(),
+                "health_misses": self.health_misses.copy(),
                 "last_submit_s": self.last_submit_s,
                 "last_write_s": self.last_write_s,
                 "queue_latency_s": self.last_queue_latency_s,
@@ -335,6 +338,10 @@ class ServoWorker:
 
     def _poll(self, read, sid, prior_misses):
         """Only periodic feedback may turn a transport timeout into a missed sample."""
+        if self.read_only and not self.armed:
+            # The owner counts timeouts together with unanswered reads. Leave
+            # the last valid sample untouched and continue the polling sweep.
+            return read(sid, prior_misses=prior_misses, on_timeout=lambda *_: None)
         if self.feedback_warning is None:
             return read(sid, prior_misses=prior_misses)
 
@@ -506,6 +513,9 @@ class ServoWorker:
                         self.bus.read_loaded,
                     )[field]
                     value = self._poll(read, sid, health_misses)
+                    if self.bus.last_read_misses:
+                        with self.lock:
+                            self.health_misses[index, field] += self.bus.last_read_misses
                     if value is not None:
                         with self.lock:
                             self.health[index, field] = value

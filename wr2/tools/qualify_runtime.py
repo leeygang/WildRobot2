@@ -42,6 +42,18 @@ SOURCES = launcher.SOURCES + (
 )
 
 
+def _feedback(bus, key, shape):
+    """Keep partial read-only telemetry aligned with the original control ticks."""
+    values = np.full((len(bus), *shape), np.nan)
+    for i, snapshot in enumerate(bus):
+        if snapshot.get(key) is not None:
+            row = np.asarray(snapshot[key], dtype=float)
+            if row.shape != shape:
+                raise ValueError(f"Invalid shape for {key}")
+            values[i] = row
+    return values
+
+
 def summarize(
     path,
     build,
@@ -184,31 +196,45 @@ def summarize(
                     recoveries[motor.name] = last["position_recoveries"][index]
         if any(b["write_commands"] != 0 or b["last_submit_s"] is not None for b in bus):
             errors.append(f"Unexpected servo command on {role}")
-        # Read-only workers leave any previously enabled torque unchanged.
-        # A cached torque sample can appear in many controller ticks.
-        if any(b.get("health") is None or b.get("health_time_s") is None for b in bus):
-            finding(f"Missing torque feedback on {role}")
-        else:
-            states = np.asarray([b["health"] for b in bus], dtype=float)
-            stamps = np.asarray([b["health_time_s"] for b in bus], dtype=float)
+        try:
+            shape = (len(motors), 3)
+            states = _feedback(bus, "health", shape)
+            stamps = _feedback(bus, "health_time_s", shape)
+            health_ages = _feedback(bus, "health_age_s", shape)
+            ages = _feedback(bus, "position_age_s", (len(motors),))
+        except (TypeError, ValueError) as exc:
+            finding(f"Invalid servo feedback on {role}. {exc}")
+            continue
+        missing_health = np.isnan(states) | np.isnan(stamps) | np.isnan(health_ages)
+        for i, motor in enumerate(motors):
+            name = f"{role} {motor.name} (ID {motor.servo_id})"
+            missing = np.isnan(ages[:, i]) | missing_health[:, i].any(axis=1)
+            if missing.any():
+                count = int(missing.sum())
+                message = f"Missing servo feedback on {name} for {count} ticks."
+                if walk or diagnostic_only:
+                    diagnostics.setdefault("warnings", []).append(
+                        dict(
+                            kind="missing_feedback",
+                            bus=role,
+                            joint=motor.name,
+                            id=motor.servo_id,
+                            ticks=count,
+                            message=message,
+                        )
+                    )
+                else:
+                    errors.append(message)
+            # A missing reading must not hide a valid torque-on report.
+            loaded = states[:, i, 2]
             if (
-                states.shape != (len(ticks), len(motors), 3)
-                or stamps.shape != states.shape
+                not np.isin(loaded[~np.isnan(loaded)], (0, 1)).all()
+                or np.isinf(stamps[:, i, 2]).any()
             ):
-                finding(f"Invalid torque feedback on {role}")
+                finding(f"{name} has invalid torque feedback")
                 continue
-            for i, motor in enumerate(motors):
-                loaded = states[:, i, 2]
-                name = f"{role} {motor.name} (ID {motor.servo_id})"
-                if (
-                    not np.isin(loaded, (0, 1)).all()
-                    or not np.isfinite(stamps[:, i, 2]).all()
-                ):
-                    finding(f"{name} has invalid torque feedback")
-                    continue
-                if not loaded.any():
-                    continue
-                on = np.unique(stamps[loaded == 1, i, 2])
+            on = np.unique(stamps[(loaded == 1) & np.isfinite(stamps[:, i, 2]), i, 2])
+            if on.size:
                 diagnostics.setdefault("torque_on_samples", {})[motor.name] = len(on)
                 diagnostics.setdefault("warnings", []).append(
                     dict(
@@ -216,20 +242,24 @@ def summarize(
                         message=f"{name} reported torque ON in {len(on)} distinct readings. Keep WR2 supported.",
                     )
                 )
-        ages = np.asarray([b["position_age_s"] for b in bus])
-        health_ages = np.asarray([b["health_age_s"] for b in bus])
-        if ages.shape != (len(ticks), len(motors)) or health_ages.shape != (
-            len(ticks),
-            len(motors),
-            3,
-        ):
-            finding(f"Missing feedback on {role}")
-            continue
+        if walk or diagnostic_only:
+            position_misses = sum(last.get("position_misses", ()))
+            health_misses = int(np.sum(last.get("health_misses", ())))
+            if position_misses or health_misses:
+                diagnostics.setdefault("warnings", []).append(
+                    dict(
+                        kind="missed_replies",
+                        bus=role,
+                        position=position_misses,
+                        health=health_misses,
+                        message=f"{role} missed {position_misses} position and {health_misses} health replies including retries.",
+                    )
+                )
         for field, values, limit in (
             ("Encoder", ages, limits["max_position_age_s"][role]),
             ("Health", health_ages, limits["max_health_age_s"]),
         ):
-            if not np.isfinite(values).all() or np.any(values < 0):
+            if np.isinf(values).any() or np.any(values < 0):
                 finding(f"Invalid {field.lower()} age on {role}")
                 continue
             if not np.any(values > limit):
@@ -239,11 +269,11 @@ def summarize(
                 continue
             # Group consecutive and recurring late samples by joint. A cached
             # reading can appear on many control ticks.
-            per_joint = values.max(axis=2) if field == "Health" else values
+            per_joint = np.fmax.reduce(values, axis=2) if field == "Health" else values
             for motor, series in zip(motors, per_joint.T):
                 late = np.flatnonzero(series > limit)
                 if late.size:
-                    peak = float(series.max())
+                    peak = float(series[late].max())
                     diagnostics.setdefault("warnings", []).append(
                         dict(
                             kind=f"stale_{field.lower()}",
@@ -261,9 +291,10 @@ def summarize(
                             ),
                         )
                     )
-        for motor, age in zip(motors, ages.max(axis=0)):
-            positions[motor.name] = float(age)
-        health[role] = float(health_ages.max())
+        for motor, age in zip(motors, np.fmax.reduce(ages, axis=0)):
+            positions[motor.name] = float(age) if np.isfinite(age) else None
+        valid = health_ages[np.isfinite(health_ages)]
+        health[role] = float(valid.max()) if valid.size else None
     ages = np.asarray([r["hardware"]["imu_age_s"] for r in ticks])
     imu = [r["hardware"]["imu"] for r in ticks]
     samples = np.array([d["sample_count"] for d in imu])

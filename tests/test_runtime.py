@@ -535,6 +535,39 @@ def test_read_only_worker_leaves_torque_unchanged():
     assert not any(call[0] in ("move", "load") for call in bus.calls)
 
 
+def test_read_only_worker_resumes_after_exhausted_feedback_retries():
+    bus = Bus()
+    worker = ServoWorker(
+        "test",
+        bus,
+        [ServoCalibration("hip", 11, 1, 500)],
+        command_timeout_s=0.1,
+        health_interval_s=0,
+        move_time_ms=20,
+    )
+    worker.read_only = True
+    worker.record_position(0, 508, 1.0)
+    attempts = []
+
+    def position(sid):
+        attempts.append(sid)
+        if len(attempts) <= 4:
+            raise TimeoutError("query timeout")
+        assert worker.snapshot()["position_time_s"][0] == 1.0
+        worker.stop()
+        return 509
+
+    bus.read_position = position
+    bus.read_temperature_c = lambda sid: None
+    worker.run()
+    assert worker.error is None and attempts == [11] * 5
+    state = worker.snapshot()
+    assert state["position_units"][0] == 509
+    assert state["position_misses"][0] == 4
+    assert state["health_misses"][0, 0] == 4
+    assert not any(call[0] in ("move", "load") for call in bus.calls)
+
+
 @pytest.mark.parametrize(
     "limit,expected",
     [(0.1, ["pos10", "pos15", "temp10"]), (0.25, ["pos10", "temp10"])],
@@ -1451,6 +1484,8 @@ def test_per_servo_direction_override_is_rejected(contract, tmp_path):
 
 
 def test_hardware_stale_feedback_and_inclusive_temperature_stop(contract):
+    from wr2.policies.run_policy import json_value
+
     build = make_hardware(contract)
 
     def snapshot(n, temperature=25, stale=False):
@@ -1531,6 +1566,29 @@ def test_hardware_stale_feedback_and_inclusive_temperature_stop(contract):
         backend.read()
     with pytest.raises(RuntimeError, match="Stale encoder"):
         backend.read(suspended_stand=True)  # The pre-arm check is still strict.
+    missing = snapshot(6)
+    missing["position_units"][1] = np.nan
+    missing["position_time_s"][1] = -np.inf
+    missing["health"][2, 2] = np.nan
+    missing["health_time_s"][2, 2] = -np.inf
+    with patch.object(workers["left_leg"], "snapshot", side_effect=missing.copy):
+        with patch.object(backend, "read_only", True):
+            obs = backend.wait_ready(timeout_s=0)
+            with pytest.raises(RuntimeError, match="read-only"):
+                backend.arm()
+        i = contract.actuator_names.index("left_hip_roll")
+        assert obs.joint_position_rad[i] == pytest.approx(
+            contract.observation_home_rad[i]
+        )
+        assert obs.joint_velocity_rad_s[i] == 0
+        assert "left_hip_roll" in backend.last_diagnostics["unobserved_joints"]
+        assert backend.last_diagnostics["neutral_input_joints"] == ["left_hip_roll"]
+        state = backend.last_diagnostics["buses"]["left_leg"]
+        assert state["position_units"][1] is None
+        assert state["health"][2, 2] is None
+        json.dumps(backend.last_diagnostics, default=json_value, allow_nan=False)
+        with pytest.raises(RuntimeError):
+            backend.read()
     backend.armed = True
     with pytest.raises(RuntimeError, match="Stale encoder"):
         backend.read(read_only=True)
@@ -2576,6 +2634,32 @@ def test_read_only_qualification_requires_real_feedback_and_complete_log(
     rows[0]["tempo_divisor"] = 2
     walking = check(rows, walk=True)
     assert walking["passed"]
+    partial = json.loads(json.dumps(rows))
+    leg = partial[1]["hardware"]["buses"]["left_leg"]
+    leg["health"][1][2] = leg["health_time_s"][1][2] = None
+    leg["health_age_s"][1][2] = None
+    leg["position_age_s"][2] = None
+    partial[2]["hardware"]["buses"]["left_leg"]["health"][1][2] = 1
+    partial[2]["hardware"]["buses"]["upper_body"].pop("health_age_s")
+    partial[3]["hardware"]["buses"]["right_leg"].pop("health")
+    for row in partial[1:5]:
+        row["hardware"]["buses"]["right_leg"]["position_age_s"][1] = None
+    partial[4]["hardware"]["buses"]["left_leg"]["health_misses"] = [[0, 0, 4]] + [
+        [0, 0, 0]
+    ] * 5
+    missing = check(partial, walk=True)
+    assert missing["passed"] and not missing["errors"]
+    assert missing["torque_on_samples"] == {"left_hip_roll": 1}
+    assert missing["max_position_age_s"]["left_hip_yaw"] == 0.01
+    assert missing["max_position_age_s"]["right_hip_roll"] is None
+    json.dumps(missing, allow_nan=False)
+    assert any(
+        w["kind"] == "missed_replies" and w["health"] == 4 for w in missing["warnings"]
+    )
+    assert any(w["kind"] == "missing_feedback" for w in missing["warnings"])
+    assert not check(partial)["passed"]
+    partial[1]["hardware"]["buses"]["left_leg"]["write_commands"] = 1
+    assert not check(partial, walk=True)["passed"]
     late = json.loads(json.dumps(rows))
     for i in (1, 2):
         late[i]["hardware"]["buses"]["left_leg"]["position_age_s"][1:3] = [

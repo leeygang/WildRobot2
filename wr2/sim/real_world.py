@@ -345,6 +345,7 @@ class RealWorld:
         self.actuator_names = contract.actuator_names
         self.control_period_s = contract.control_period_s
         self.armed = False
+        self.read_only = False
         self._zeroing_units = None
         self.zero_yaw = None
         self.last_diagnostics = {}
@@ -375,17 +376,20 @@ class RealWorld:
             )
         )
 
-    def start(self):
+    def start(self, *, read_only=False):
+        self.read_only = read_only
         for worker in self.workers.values():
+            worker.read_only = read_only
             worker.start()
         self.imu.start()
 
     def read(self, *, suspended_stand=False, walk_voltage=None, read_only=False):
         timing, c = self.build.config["timing"], self.contract
         diagnostic = suspended_stand and self.armed
-        # Once initialized, keep the original timestamps for read-only review.
-        # wait_ready and the pre-arm checks still require fresh feedback.
-        allow_cached = diagnostic or (read_only and not self.armed)
+        # Missing first replies have a paired NaN / -inf sentinel in the worker.
+        # Only the no-command workload can use a neutral input for such a joint.
+        read_only = read_only and not self.armed
+        allow_cached = diagnostic or read_only
         position, velocity = (
             # Keep the trained 21-joint observation layout. The two external
             # joints contribute zero position error and zero velocity.
@@ -405,6 +409,11 @@ class RealWorld:
                 state["poll_age_s"] = now - state.get("last_position_poll_s", reply)
                 check_stand_bus(role, state, limit)
             invalid = ~np.isfinite(ages) | (ages < 0)
+            if read_only:
+                missing = np.isnan(state["position_units"]) & np.isneginf(
+                    state["position_time_s"]
+                )
+                invalid &= ~missing
             bad = np.flatnonzero(invalid if allow_cached else invalid | (ages > limit))
             if bad.size and not diagnostic:
                 details = []
@@ -426,14 +435,15 @@ class RealWorld:
                     + " | ".join(details)
                 )
             health, health_ages = state["health"], now - state["health_time_s"]
-            if (
-                not np.isfinite(health).all()
-                or not np.isfinite(health_ages).all()
-                or np.any(health_ages < 0)
-                or (
-                    not allow_cached
-                    and np.any(health_ages > timing["max_health_age_s"])
-                )
+            state["health_age_s"] = health_ages
+            invalid_health = (
+                ~np.isfinite(health) | ~np.isfinite(health_ages) | (health_ages < 0)
+            )
+            if read_only:
+                unknown = np.isnan(health) & np.isneginf(state["health_time_s"])
+                invalid_health &= ~unknown
+            if invalid_health.any() or (
+                not allow_cached and np.any(health_ages > timing["max_health_age_s"])
             ):
                 raise RuntimeError(f"Missing or stale servo health on {role}")
             if np.any(health[:, 0] >= c.temperature_shutdown_c):
@@ -444,7 +454,6 @@ class RealWorld:
                     now,
                     temperature_limit=c.temperature_shutdown_c,
                 )
-            state["health_age_s"] = health_ages
             if self.armed and walk_voltage is not None:
                 walk_voltage.check(role, worker.motors, state)
             elif np.any(health[:, 1] < c.voltage_range_v[0]) or np.any(
@@ -455,7 +464,24 @@ class RealWorld:
                 )
             if self.armed and np.any(health[:, 2] != 1):
                 raise ServoStateError(role, worker.motors, state, now)
+            if read_only and unknown.any():
+                for key in ("health", "health_time_s", "health_age_s"):
+                    state[key] = np.where(unknown, None, state[key])
+            if read_only and missing.any():
+                for key in (
+                    "position_units",
+                    "velocity_units_s",
+                    "position_time_s",
+                    "position_age_s",
+                ):
+                    state[key] = np.where(missing, None, state[key])
             for i, motor in enumerate(worker.motors):
+                if read_only and missing[i]:
+                    diagnostics["unobserved_joints"].append(motor.name)
+                    diagnostics.setdefault("neutral_input_joints", []).append(
+                        motor.name
+                    )
+                    continue
                 index = self.actuator_names.index(motor.name)
                 position[index] = motor.radians(
                     state["position_units"][i], c.command_resolution_rad
@@ -519,6 +545,9 @@ class RealWorld:
                 ):
                     break
             time.sleep(0.01)
+        if self.read_only:
+            # Give the workers the usual warmup before benchmarking with gaps.
+            return self.read(read_only=True)
         raise RuntimeError(f"Hardware startup failed: {last_error}")
 
     def arm(self):
@@ -544,6 +573,8 @@ class RealWorld:
 
     def _hold_start_pose(self, observation=None, *, zero_first=False):
         """Stage a safe hold on every bus before enabling any of them."""
+        if self.read_only:
+            raise RuntimeError("Cannot arm a read-only session")
         if sensor_kind(self.build.config) == "icm45686":
             imu = self.build.config.get("imu", {})
             if imu.get("axis_map") is None or not IcmCalibration.load(imu).calibrated:

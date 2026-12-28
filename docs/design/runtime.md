@@ -296,10 +296,27 @@ has its own retry budget during shutdown. Only a valid response updates the
 position timestamp. The leg and upper-body age limits are 100 ms and
 250 ms. After initialization, the read-only loop keeps collecting if
 valid cached servo readings exceed their age limits. During `--walk`
-preflight, both hosts treat late encoder and health readings as warnings.
+preflight, both hosts treat late or missing encoder and health readings as warnings.
 The Mac prints one warning per joint and reading type after collection.
 Look for `stale_encoder` and `stale_health` in `summary.json` for the first
 affected tick, number of late ticks, peak age and limit.
+
+If a servo does not reply after three retries, the read-only worker keeps
+polling the other servos and returns to that ID on the next sweep.
+`missed_replies` counts unanswered attempts, including timeouts. A cached
+reading keeps its actual timestamp. When the first reply is still missing
+after the five-second startup wait, the raw value and timestamp are
+`null` in `hardware.buses`. The `missing_feedback` warnings count affected
+ticks by joint. A missing torque reading stays unknown.
+
+For timing only, the read-only actor uses zero position error and zero
+velocity for joints without an encoder reading. See
+`hardware.neutral_input_joints` for those joints. Their policy inputs
+are placeholders. The next valid reply restores measured inputs.
+[ToddlerBot's bulk reader](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_control/dynamixel_client.cpp#L221-L263)
+also continues after missing replies. WR2 uses the policy home for a neutral
+input because a raw HTD encoder value of zero represents an endpoint.
+The read-only process discards all targets and cannot enable torque.
 
 The walking preflight still requires a complete trace and valid timestamps.
 The Pi checks fresh feedback again before enabling torque. Powered walking,
@@ -983,7 +1000,7 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
    hosts check the same evidence digest, policy artifacts, hardware configuration,
    verified endpoints, command trace and torque release. The
    launcher publishes the committed revision and repeats 1,500 read-only
-   ticks at the forward command. Late servo readings produce warnings. All IMU
+   ticks at the forward command. Late or missing servo readings produce warnings. All IMU
    samples must advance. Keep the installed `timing.qualified` unchanged.
    This takes about 30 seconds at 50 Hz. The Pi reads live encoders and
    the IMU, runs the same ONNX policy and discards its targets. This checks
