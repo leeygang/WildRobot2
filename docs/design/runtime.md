@@ -1034,6 +1034,43 @@ uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
    and switch motor power off. If the automatic checks passed, answer the
    physical review prompt. Press Enter if the outcome was unclear.
 
+#### What can stop a supported walk
+
+For `--walk`, first check `summary.json` for the read-only stage. For a
+powered run, find `fault.stage`, `fault.tick`, `errors` and `release_verified`
+in `walk.json`. Ticks count from zero at the beginning of the entire motion
+sequence. Subtract the stage's `start_tick` to locate the step within that
+stage. A completed tick records submission. Use `delivery_trace` and
+`delivery_progress` to check which buses finished writing it.
+
+| Stage | Conditions that block progress or stop motion |
+|---|---|
+| Mac launch and deployment | Invalid arguments, missing attended terminal, uncommitted runtime sources, SSH or deployment errors, incompatible policy or calibration, or standing evidence that fails replay or differs between hosts. |
+| Read-only preflight | Incomplete or inconsistent 1,500-tick log, unexpected motor commands, unclean shutdown, wrong inference workload, cycle over 25 ms, IMU outside 160–240 Hz, gap or age over 50 ms, or a repeated IMU count or timestamp. Invalid data, a failed worker, overheating or voltage outside 9.6–12.6 V can also end preflight. Missing and late servo replies are warnings. |
+| Before torque enable | Busy or inaccessible port, wrong ID or mode, unreadable limits, unconfirmed torque-off reset, missing fresh feedback, invalid zero or target, unsafe tilt, cancellation, or movement over five encoder units during confirmation. The initial pose need not match standing. |
+| Arming and preparation | A worker fails to arm within two seconds, zeroing moves outside its bounded path, or a joint cannot verify zero. Unverified standing endpoints withhold walking. Brief position errors can warn, hold the affected joint or trigger retries before endpoint verification. |
+| All powered phases | Bus or IMU failure, stale or invalid feedback, installed travel violation, torso tilt ≥0.50 rad (28.65°), unexpected torque loss, temperature ≥80°C, voltage outside the servo's EEPROM limits, or an unrecovered command or write error. Encoder freshness limits are 100 ms per leg and 250 ms for the upper body. The health limit is 5 s. The stationary pre-walk IMU recovery exception is described below. |
+| Walking, return and final hold | The handoff lacks a new IMU sample within 20 ms, the IMU stops advancing, a control tick exceeds 25 ms, or the policy or target violates a finite-value, range or step limit. At handoff each leg joint must be within 15 units of standing. Upper-body joints must stay within five units of home throughout these phases. |
+| Command delivery | A queue that clears in time produces a warning. The oldest outstanding command reaching 40 ms, a command watchdog timeout (100 ms), replacement, or a sequence error stops motion. See [delivery timing](#delivery-timing-during-the-supported-walk). |
+
+Ctrl-C, terminal hangup and termination signals also request shutdown on
+the Pi. An interruption while powered can release torque mid-step. If
+communication is lost or release is uncertain, keep WR2 supported and cut
+motor power. A failed SSH connection alone cannot confirm torque state.
+
+**After release**, unverified torque-off, missing reports, inconsistent
+command or policy replay, failed endpoint checks, or excessive final gyro
+motion can prevent a pass. These retrospective checks do not interrupt a
+step. The [physical review](#exit-criteria) is also required. A negative
+answer fails the test and an uncertain answer leaves it unverified.
+
+The relevant code is in [Mac preflight](../../wr2/tools/qualify_runtime.py),
+[Pi setup and release](../../wr2/tools/qualify_delivery.py),
+[standing preparation and replay](../../wr2/tools/qualify_stand.py),
+[walking](../../wr2/tools/qualify_walk.py),
+[live feedback](../../wr2/sim/real_world.py) and
+[servo delivery](../../wr2/actuation/servo_worker.py).
+
 #### Standing orientation and IMU recovery before walking
 
 WR2 holds the saved standing targets for five seconds, falling back to the
@@ -1080,7 +1117,7 @@ acknowledgement. Check encoder feedback separately for physical motion.
 | Completion within 20 ms of submission | Continue normally. |
 | A moving batch completes after 20 ms and before 40 ms | Warn in yellow and continue. Keep the original 50 Hz schedule. Do not resend a completed move. |
 | The oldest unfinished batch reaches 40 ms, or a batch finishes at or beyond 40 ms | Stop motion and request torque release. |
-| Another submission would overwrite the pending batch | Stop before replacing that command. |
+| The next submission finds a batch pending | Wait for the owner to take the queued batch before submitting the new targets to any bus. Warn and continue if the slot opens within the existing deadlines. |
 
 The provisional delivery watchdog allows one extra period beyond the
 20 ms target. It uses the shorter of two control periods and the configured
@@ -1089,6 +1126,14 @@ Submitting a newer target cannot reset the oldest command's timer.
 The controller checks progress when reading feedback and before dispatch.
 The bus owner checks while delivering and at completion. Linux scheduling
 and blocking serial calls can delay detection and release.
+
+On a backlog, the worker takes the pending command before starting another
+feedback query. The controller releases the worker lock while waiting and
+rechecks all buses before dispatch. It never replaces a queued command or
+extends its deadline. A `delivery_backlog` warning records the bus,
+`pending_sequence`, next `tick`, `wait_s` and `recovered`. Recovery means
+the queue slot opened. A subsequent delivery fault can still stop the run.
+The controller checks and dispatches the same converted servo units.
 
 In `walk.json`, `delivery_progress` shows the last submitted and completed
 sequence numbers, outstanding sequences, oldest outstanding timestamp,
@@ -1105,7 +1150,9 @@ The standalone delivery test keeps its
 20 ms acceptance criterion. The walking control loop retains its 25 ms
 deadline, the separate command watchdog and the existing feedback,
 hardware, tilt and release checks. WR2 follows WildRobot's per-board
-workers and separate queue/write timing. [ToddlerBot's Dynamixel
+workers and separate queue/write timing. [ToddlerBot waits for all
+controllers](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_mch.cpp#L266-L282)
+on each dispatch. Its [Dynamixel
 client](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_control/dynamixel_client.cpp)
 uses a grouped position write. WR2 still sends individual HTD commands.
 

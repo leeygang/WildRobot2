@@ -397,8 +397,10 @@ def test_late_walk_completion_survives_newer_completion_between_polls(monkeypatc
             now[0] = 1.026
 
     def read(sid):
-        if len(worker.delivery_trace) == 2:
-            worker.stop()
+        # Sequence 1 was queued during sequence 0. No feedback request
+        # should delay its delivery.
+        assert len(worker.delivery_trace) == 2
+        worker.stop()
         return 500
 
     bus.move = move
@@ -447,7 +449,12 @@ def test_walk_watchdog_boundaries_and_sequence_integrity():
         shorter.check(0.030)
 
 
-def test_walk_backlog_on_right_blocks_new_targets_on_every_bus(contract):
+@pytest.mark.parametrize("outcome", ["recover", "watchdog", "tick_deadline"])
+def test_walk_backlog_waits_before_sending_to_any_bus(contract, monkeypatch, outcome):
+    # In session 20261228_001346_625252 the controller caught up to two
+    # outstanding left-leg batches before the third walking submission.
+    now = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
     workers = {}
     for role in ("left_leg", "right_leg", "upper_body"):
         worker = ServoWorker(
@@ -464,11 +471,107 @@ def test_walk_backlog_on_right_blocks_new_targets_on_every_bus(contract):
     backend = RealWorld(
         contract, make_hardware(contract), workers=workers, imu=object()
     )
-    workers["right_leg"].submit([502])
-    with pytest.raises(RuntimeError, match="right_leg delivery backlog"):
-        backend._submit_units({role: [503] for role in workers}, ())
-    assert workers["left_leg"].pending is None and workers["upper_body"].pending is None
-    assert workers["right_leg"].pending[0] == (502,)
+    right = workers["right_leg"]
+    warnings = []
+    right.feedback_warning = lambda kind, message, **details: warnings.append(
+        (kind, details)
+    )
+    right.delivery_progress.submit(now[0], queued=False)
+    now[0] += 0.020
+    right.submit([502])
+    now[0] = 1.0396
+
+    def release_slot(timeout):
+        assert workers["left_leg"].pending is None
+        assert workers["upper_body"].pending is None
+        assert right.pending[0] == (502,)
+        if outcome != "recover":
+            now[0] += timeout
+            return False
+        now[0] += 0.0002
+        right.delivery_progress.complete(
+            dict(sequence=0, submit_s=1.0, start_s=1.001, finish_s=now[0], writes=1)
+        )
+        right.pending = None  # The owner takes sequence 1.
+        return True
+
+    monkeypatch.setattr(right.slot_ready, "wait", release_slot)
+    commands = {role: [503] for role in workers}
+    if outcome == "recover":
+        backend._submit_units(commands, (), deadline_s=1.045)
+        assert all(worker.pending[0] == (503,) for worker in workers.values())
+        assert right.pending[3] == 2 and right.replaced_targets == 0
+        assert list(right.delivery_progress.outstanding) == [1, 2]
+    else:
+        deadline = 1.0397 if outcome == "tick_deadline" else 1.045
+        with pytest.raises(
+            RuntimeError, match="deadline" if outcome == "tick_deadline" else "watchdog"
+        ):
+            backend._submit_units(commands, (), deadline_s=deadline)
+        assert (
+            workers["left_leg"].pending is None
+            and workers["upper_body"].pending is None
+        )
+        assert right.pending[0] == (502,)
+    assert len(warnings) == 1 and warnings[0][0] == "delivery_backlog"
+    assert warnings[0][1]["pending_sequence"] == 1
+    assert warnings[0][1]["recovered"] == (outcome == "recover")
+
+
+def test_walk_queued_command_wakes_controller_in_order(monkeypatch):
+    bus = Bus()
+    worker = ServoWorker(
+        "left_leg",
+        bus,
+        [ServoCalibration("hip", 10, 1, 500)],
+        command_timeout_s=0.1,
+        health_interval_s=1,
+        move_time_ms=20,
+    )
+    worker.delivery_progress = DeliveryProgress(worker.name, 0.02, 0.1)
+    worker.delivery_trace = []
+    worker.armed = True
+    monkeypatch.setattr(time, "monotonic", lambda: 1.0)
+    entered = threading.Event()
+    release = threading.Event()
+    complete = threading.Event()
+    sent = []
+
+    def move(sid, value, duration):
+        sent.append(value)
+        if value == 501:
+            entered.set()
+            assert release.wait(2)
+
+    def read(sid):
+        if len(worker.delivery_trace) == 3:
+            complete.set()
+        return 500
+
+    wait = worker.slot_ready.wait
+
+    def unblock_owner(timeout):
+        release.set()
+        assert wait(2)  # Real condition notification, independent of test CPU load.
+
+    monkeypatch.setattr(worker.slot_ready, "wait", unblock_owner)
+    bus.move = move
+    bus.read_position = read
+    worker.submit([501])
+    worker.start()
+    try:
+        assert entered.wait(2)
+        worker.submit([502])
+        assert worker.check_submission(deadline_s=1.025)
+        worker.submit([503])
+        assert complete.wait(2)
+    finally:
+        release.set()
+        worker.stop()
+        worker.join()
+    assert worker.error is None and worker.replaced_targets == 0
+    assert sent == [501, 502, 503]
+    assert [b["sequence"] for b in worker.delivery_trace] == [0, 1, 2]
 
 
 def test_walk_interrupted_batch_does_not_report_completion():
@@ -3297,7 +3400,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             self.armed = True
             self.arm_done.set()
 
-        def check_submission(self):
+        def check_submission(self, deadline_s=None):
             self.delivery_progress.check_slot(clock.now, queued=False)
 
         def submit(self, units, *, retry_ids=()):

@@ -193,6 +193,7 @@ class ServoWorker:
         self.shutdown_errors = []
         self.release_checks = {}
         self.lock = threading.Lock()
+        self.slot_ready = threading.Condition(self.lock)
         self.stop_event = threading.Event()
         self.delivery_deadline_s = None
         self.bus.retry_allowed = self._retry_allowed
@@ -226,13 +227,50 @@ class ServoWorker:
         with self.lock:
             self.arm_target = tuple(units)
 
-    def check_submission(self):
-        with self.lock:
-            if not self.armed or self.error or self.stop_event.is_set():
-                raise RuntimeError(f"Servo bus {self.name} is stopped: {self.error}")
-            self.delivery_progress.check_slot(
-                time.monotonic(), queued=self.pending is not None
-            )
+    def check_submission(self, deadline_s=None):
+        """Wait for the owner to take a queued batch without extending either deadline."""
+        progress = self.delivery_progress
+        pending = None
+        recovered = False
+        try:
+            with self.slot_ready:
+                start = time.monotonic()
+                while True:
+                    if not self.armed or self.error or self.stop_event.is_set():
+                        raise RuntimeError(
+                            f"Servo bus {self.name} is stopped: {self.error}"
+                        )
+                    now = time.monotonic()
+                    progress.check(now)
+                    if deadline_s is not None and now >= deadline_s:
+                        raise RuntimeError(
+                            f"{self.name} control deadline expired before submission"
+                        )
+                    if self.pending is None:
+                        recovered = True
+                        return pending is not None
+                    pending = progress.submitted
+                    expires = (
+                        next(iter(progress.outstanding.values())) + progress.limit_s
+                    )
+                    if deadline_s is not None:
+                        expires = min(expires, deadline_s)
+                    # Release the worker lock while waiting. Only the controller
+                    # can fill this slot, so it stays free until submission.
+                    self.slot_ready.wait(expires - now)
+        finally:
+            if pending is not None and self.feedback_warning:
+                elapsed = time.monotonic() - start
+                status = "Slot available" if recovered else "Delivery interrupted"
+                self.feedback_warning(
+                    "delivery_backlog",
+                    f"{self.name} waited {elapsed * 1000:.2f} ms for pending sequence {pending}. {status}.",
+                    bus=self.name,
+                    tick=pending + 1,
+                    pending_sequence=pending,
+                    wait_s=elapsed,
+                    recovered=recovered,
+                )
 
     def submit(self, units, *, retry_ids=()):
         with self.lock:
@@ -370,6 +408,8 @@ class ServoWorker:
                 with self.lock:
                     arm_target, self.arm_target = self.arm_target, None
                     pending, self.pending = self.pending, None
+                    if pending is not None and self.delivery_progress is not None:
+                        self.slot_ready.notify()
                     last_submit = self.last_submit_s
                 if arm_target is not None:
                     # Stage the nearest legal hold, avoiding a stale stored goal on enable.
@@ -457,6 +497,9 @@ class ServoWorker:
                     self.delivery_deadline_s = None
                     if warning and self.delivery_progress.warn:
                         self.delivery_progress.warn(warning)
+                    if self.delivery_progress is not None and self.pending is not None:
+                        # Service a queued frame before starting a feedback query.
+                        continue
                 motor = self.motors[cursor]
                 begin = time.monotonic()
                 position = self._poll(
@@ -529,7 +572,9 @@ class ServoWorker:
                     next_health = now + self.health_interval_s / (len(self.motors) * 3)
                 self.stop_event.wait(0.0005)
         except Exception as exc:
-            self.error = str(exc)
+            with self.slot_ready:
+                self.error = str(exc)
+                self.slot_ready.notify_all()
         finally:
             # Read-only sessions never change torque state. After arming, unload
             # through the bus owner even if the policy or another worker failed.
@@ -563,6 +608,8 @@ class ServoWorker:
 
     def stop(self):
         self.stop_event.set()
+        with self.slot_ready:
+            self.slot_ready.notify_all()
 
     def join(self):
         if self.thread.ident is None:

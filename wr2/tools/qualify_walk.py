@@ -589,7 +589,7 @@ def active(
         before = clock()
         target, values = trial_step(policy, obs, phase, index)
         inferred = clock()
-        units = backend._target_units(target)
+        units = backend._prepare_joint_targets(target)
         for role, motors in backend.build.boards.items():
             for j, m in enumerate(motors):
                 value = units[role][j]
@@ -607,7 +607,8 @@ def active(
                     raise RuntimeError(f"Unsafe walking command for {m.name}")
         if clock() - start > deadline:
             raise RuntimeError("Walking deadline exceeded before submission")
-        backend.write_joint_targets(target)
+        # Deliver the exact units checked above without a second conversion.
+        backend._submit_units(units, (), deadline_s=start + deadline)
         diag.update(
             phase=phase,
             tick_s=start,

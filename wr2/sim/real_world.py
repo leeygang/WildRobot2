@@ -650,7 +650,7 @@ class RealWorld:
         self._submit_units(commands, retry_joints)
         self._zeroing_units = commands
 
-    def write_joint_targets(self, target_position_rad, *, retry_joints=()):
+    def _prepare_joint_targets(self, target_position_rad):
         if not self.armed:
             raise RuntimeError("Robot is not armed")
         commands = self._target_units(target_position_rad)
@@ -660,14 +660,25 @@ class RealWorld:
             ):
                 raise RuntimeError("Initial zeroing is incomplete")
             self._zeroing_units = None
-        self._submit_units(commands, retry_joints)
+        return commands
 
-    def _submit_units(self, commands, retry_joints):
-        # A known backlog on one leg must block the whole next frame before
-        # the other buses get new targets. Each submit rechecks under its lock.
+    def write_joint_targets(self, target_position_rad, *, retry_joints=()):
+        self._submit_units(
+            self._prepare_joint_targets(target_position_rad), retry_joints
+        )
+
+    def _submit_units(self, commands, retry_joints, *, deadline_s=None):
+        # Wait before posting to any bus. Recheck earlier buses if a later
+        # one kept us waiting, since their watchdogs continued to run.
+        waited = False
         for worker in self.workers.values():
             if getattr(worker, "delivery_progress", None) is not None:
-                worker.check_submission()
+                if worker.check_submission(deadline_s):
+                    waited = True
+        if waited:
+            for worker in self.workers.values():
+                if getattr(worker, "delivery_progress", None) is not None:
+                    worker.check_submission(deadline_s)
         for role, values in commands.items():
             worker = self.workers[role]
             if retry_joints:
