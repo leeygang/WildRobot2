@@ -328,9 +328,12 @@ class WR2ZMPReference:
 
     @staticmethod
     def _orientation_error(current: np.ndarray, target: np.ndarray) -> np.ndarray:
-        return 0.5 * sum(
-            (np.cross(current[:, index], target[:, index]) for index in range(3)),
-            start=np.zeros(3),
+        # Sum the three column cross products in their original order.
+        # Both matrices are always 3x3, so no axis/broadcast handling is needed.
+        x, y, z = current
+        u, v, w = target
+        return 0.5 * np.array(
+            [(y * w - z * v).sum(), (z * u - x * w).sum(), (x * v - y * u).sum()]
         )
 
     @classmethod
@@ -351,38 +354,28 @@ class WR2ZMPReference:
         max_iterations: int,
     ) -> tuple[np.ndarray, float, float]:
         qpos = home_qpos.copy()
-        for _ in range(max_iterations):
+        jacobian = np.empty((6, model.nv))
+        regularizer = damping * np.eye(6)
+        for iteration in range(max_iterations + 1):
             data.qpos[:] = qpos
-            mujoco.mj_forward(model, data)
+            # Site transforms and the position-stage Jacobian are sufficient
+            # for IK. Dynamics and contact forces do not enter this solve.
+            mujoco.mj_kinematics(model, data)
             position_error = target_position - data.site_xpos[site_id]
             orientation_error = cls._orientation_error(
                 data.site_xmat[site_id].reshape(3, 3), target_orientation
             )
-            task_error = np.concatenate([position_error, orientation_error])
-            if (
-                np.linalg.norm(position_error) < 1e-5
-                and np.linalg.norm(orientation_error) < 1e-4
+            position_norm = np.linalg.norm(position_error)
+            if iteration == max_iterations or (
+                position_norm < 1e-5 and np.linalg.norm(orientation_error) < 1e-4
             ):
                 break
 
-            jacobian_position = np.zeros((3, model.nv), dtype=np.float64)
-            jacobian_rotation = np.zeros((3, model.nv), dtype=np.float64)
-            mujoco.mj_jacSite(
-                model,
-                data,
-                jacobian_position,
-                jacobian_rotation,
-                site_id,
-            )
-            task_jacobian = np.vstack(
-                [
-                    jacobian_position[:, dof_indices],
-                    jacobian_rotation[:, dof_indices],
-                ]
-            )
-            regularized = task_jacobian @ task_jacobian.T + damping * np.eye(
-                task_jacobian.shape[0]
-            )
+            mujoco.mj_comPos(model, data)
+            mujoco.mj_jacSite(model, data, jacobian[:3], jacobian[3:], site_id)
+            task_jacobian = jacobian[:, dof_indices]
+            regularized = task_jacobian @ task_jacobian.T + regularizer
+            task_error = np.concatenate([position_error, orientation_error])
             joint_update = task_jacobian.T @ np.linalg.solve(regularized, task_error)
             qpos[qpos_indices] = np.clip(
                 qpos[qpos_indices] + np.clip(joint_update, -0.08, 0.08),
@@ -390,16 +383,10 @@ class WR2ZMPReference:
                 upper,
             )
 
-        data.qpos[:] = qpos
-        mujoco.mj_forward(model, data)
-        final_position_error = target_position - data.site_xpos[site_id]
-        final_orientation_error = cls._orientation_error(
-            data.site_xmat[site_id].reshape(3, 3), target_orientation
-        )
         return (
             qpos[qpos_indices].copy(),
-            float(np.linalg.norm(final_position_error)),
-            float(np.linalg.norm(final_orientation_error)),
+            float(position_norm),
+            float(np.linalg.norm(orientation_error)),
         )
 
     @classmethod

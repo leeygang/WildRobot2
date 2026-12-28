@@ -68,7 +68,7 @@ class PaperGeometryResult:
         return not self.failures
 
 
-def validate_paper_training_reference(training_config):
+def validate_paper_training_reference(training_config, *, progress=None):
     """Check every frame of the canonical XY/turn lookup using actual WR2 boxes.
 
     The native TB preview minimizes a soft COP cost; it does not constrain
@@ -86,6 +86,7 @@ def validate_paper_training_reference(training_config):
         standing_pose_rad=robot.standing_pose_rad,
         config=training_config.environment, control_dt=robot.control_period_s,
         normalization_scale=training_config.environment.normalization_scale,
+        progress=progress,
     )
     geoms = [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"{side}_foot_collision")
              for side in ("left", "right")]
@@ -121,6 +122,8 @@ def validate_paper_training_reference(training_config):
             *map(float, command), len(qposes), tuple(failures[:5]),
             float(worst_stance), float(desired_margin), float(optimal_margin), joint_step,
         ))
+        if progress is not None:
+            progress("Foot geometry", command_index + 1, len(reference._host["commands"]))
     return tuple(results)
 
 

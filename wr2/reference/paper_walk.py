@@ -222,6 +222,7 @@ class PaperWalkReference:
         normalization_scale,
         command_vectors=None,
         standing_pose_rad=None,
+        progress=None,
     ):
         self._dt = control_dt
         self._cycle = config.gait_cycle_s
@@ -257,7 +258,6 @@ class PaperWalkReference:
                 "jnt_bodyid",
                 "jnt_pos",
                 "jnt_axis",
-                "jnt_range",
                 "site_pos",
                 "site_quat",
                 "site_bodyid",
@@ -266,6 +266,9 @@ class PaperWalkReference:
         )
         key = (
             signature,
+            # Brax changes the unbounded free root's range to +/-inf.
+            # Only the actuated joint limits can affect the leg IK.
+            model.jnt_range[joint_ids].tobytes(),
             home.tobytes(),
             tuple(standing_pose_rad) if standing_pose_rad is not None else None,
             tuple(actuator_names),
@@ -297,6 +300,7 @@ class PaperWalkReference:
                 grounded_qpos(model, keyframe_id, actuator_names, standing_pose_rad)
                 if standing_pose_rad is not None
                 else None,
+                progress=progress,
             )
         self._host = _TABLE_CACHE[key]
         self._commands = jp.asarray(commands, dtype=jp.float32)
@@ -335,6 +339,7 @@ class PaperWalkReference:
         config,
         scale,
         saved_standing=None,
+        progress=None,
     ):
         data = mujoco.MjData(model)
         data.qpos[:] = home
@@ -438,7 +443,7 @@ class PaperWalkReference:
         maximum_errors = standing_errors.copy()
         first_cycle = int(np.ceil(self._cycle / self._dt))
         end_frame = first_cycle + self._lookup_length
-        for command in commands:
+        for command_index, command in enumerate(commands):
             # Cover the full 20s training episode and preview two additional
             # cycles after the retained frames. The finite planner's stopping
             # tail must not become a repeating walking reference.
@@ -502,6 +507,8 @@ class PaperWalkReference:
             )
             desired_cops.append(desired[indices])
             ik_errors.append(command_errors)
+            if progress is not None:
+                progress("Leg IK", command_index + 1, len(commands))
         motors = np.asarray(motors)
         if saved_standing is not None:
             # Keep the moving IK trajectories independent of the saved stance,

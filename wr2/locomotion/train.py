@@ -208,8 +208,21 @@ def _validate_training_zmp_reference(
     if environment.recipe == "tb_paper":
         from wr2.reference.zmp_validation import validate_paper_training_reference
 
-        print("Building and checking the TB-style WR2 XY/turn reference table...", flush=True)
-        results = validate_paper_training_reference(training_config)
+        print("WR2 CPU preflight will build leg IK, then check foot geometry.", flush=True)
+        started = time.monotonic()
+
+        def progress(stage, done, total):
+            nonlocal started
+            if done == 1 or done == total or done % 10 == 0:
+                elapsed = time.monotonic() - started
+                line = f"[{stage}] {done}/{total} commands ({done / total:.1%}) in {elapsed:.1f}s"
+                if 1 < done < total:
+                    line += f", about {elapsed * (total - done) / done:.0f}s left in this stage"
+                print(line, flush=True)
+            if done == total:
+                started = time.monotonic()
+
+        results = validate_paper_training_reference(training_config, progress=progress)
         failures = [f"({r.command_forward_m_s:.3f},{r.command_lateral_m_s:.3f},{r.command_yaw_rad_s:.3f}): {f}"
                     for r in results for f in r.failures]
         if failures:

@@ -126,17 +126,29 @@ uv run --no-sync mjpython -m wr2.tools.view_zmp_reference --robot wr2 \
 
 From a checkout containing the new recipe and the saved 655/364 pose,
 run the following in Bash. The trainer creates a unique run directory
-under `results/wr2_walking`.
+under `results/wr2_walking` after preflight.
 
 ```bash
 set -e
 cfg=wr2/locomotion/configs/ppo_walking_pitch10.yaml
 uv sync --locked --python 3.10 --extra training
 uv run --no-sync python -c 'import jax; print(jax.devices("gpu"))'
-uv run --no-sync python -m wr2.locomotion.train --config "$cfg" --smoke --smoke-steps 64
 uv run --no-sync python -m wr2.locomotion.train --config "$cfg" \
   --num-timesteps 200000000 --num-evals 16
 ```
+
+Before PPO, the CPU builds 227 command trajectories of 1,000 frames each
+and checks every frame for foot contact geometry and support. Watch
+`[Leg IK]` and `[Foot geometry]` for progress and estimated time left
+in each stage. GPU utilization can stay low until JAX compilation and
+training begin. Ctrl-C here interrupts preflight before any checkpoint
+exists. Rerun the same command to start again.
+
+For a separate short check, replace the training arguments after
+`--config "$cfg"` with `--smoke --smoke-steps 64`. The validated table
+is reused within one Python process. A separate invocation builds it
+again. [ToddlerBot](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/reference/walk_zmp_ref.py)
+also reuses its walking lookup, with a file cache.
 
 Keep intermediate checkpoints. Use selection seed 12102 and held-out
 seed 22102. Compare signed pitch during start, walking and stop alongside
