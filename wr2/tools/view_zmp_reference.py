@@ -88,7 +88,7 @@ def load_wr2_reference(config_path: Path, command_tb: np.ndarray) -> ReferenceRe
     data = mujoco.MjData(model)
     data.qpos[:] = reference.standing_qpos
     mujoco.mj_forward(model, data)
-    offset = data.subtree_com[0, :2] - reference.standing_qpos[:2]
+    offset = reference.moving_com_offset
     yaw = 2 * np.arctan2(qpos[:, 6], qpos[:, 3])
     com = np.column_stack(
         [
@@ -97,6 +97,9 @@ def load_wr2_reference(config_path: Path, command_tb: np.ndarray) -> ReferenceRe
             np.full(count, reference.diagnostics.com_height_m),
         ]
     )
+    com[0] = data.subtree_com[0]
+    if np.linalg.norm(selected) < 1e-6:
+        com[:] = com[0]
     return ReferenceReplay(
         model,
         qpos,

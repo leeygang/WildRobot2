@@ -233,6 +233,26 @@ def heading_features(quaternion: jax.Array, reference_heading: jax.Array):
     return jp.stack([jp.sin(error), jp.cos(error)])
 
 
+def paper_torso_reference(heading, command, time_s, pitch, standing):
+    """Rotate the requested posture about world Z, following the command heading."""
+    yaw = jp.asarray([jp.cos(heading / 2), 0.0, 0.0, jp.sin(heading / 2)])
+    if not pitch and standing is None:
+        return yaw
+    static = jp.linalg.norm(command) < 1e-6
+    home = yaw
+    if standing is not None:
+        delta = heading - torso_heading(standing)
+        home = _quaternion_multiply(
+            jp.asarray([jp.cos(delta / 2), 0.0, 0.0, jp.sin(delta / 2)]), standing
+        )
+    moving = yaw
+    if pitch:
+        # Match the static first frame and heading-relative pitch of the leg IK.
+        static = static | (time_s < 1e-6)
+        moving = _quaternion_multiply(yaw, _roll_pitch_quaternion(0.0, pitch))
+    return jp.where(static, home, moving)
+
+
 def torso_orientation_error(quaternion: jax.Array, reference: jax.Array):
     """Shortest rotation angle, equivalent to ToddlerBot's R.magnitude()."""
     relative = _quaternion_multiply(
@@ -1715,16 +1735,11 @@ class WR2WalkingEnv(PipelineEnv):
         euler = torso_euler(quat)
         unwrapped_euler = state.info["last_euler"] + jp.mod(euler - state.info["last_euler"] + np.pi, _TWO_PI) - np.pi
         heading = state.info["reference_heading"] + command[2] * dt
-        reference_quat = jp.asarray([jp.cos(heading / 2), 0.0, 0.0, jp.sin(heading / 2)])
-        if self.robot.standing_pose_rad is not None:
-            home = self._default_qpos[3:7]
-            delta = heading - torso_heading(home)
-            standing_quat = _quaternion_multiply(
-                jp.asarray([jp.cos(delta / 2), 0.0, 0.0, jp.sin(delta / 2)]), home
-            )
-            reference_quat = jp.where(
-                jp.linalg.norm(command) < 1e-6, standing_quat, reference_quat
-            )
+        pitch = self.config.walking_torso_pitch_rad
+        reference_quat = paper_torso_reference(
+            heading, command, time_s, pitch,
+            self._default_qpos[3:7] if self.robot.standing_pose_rad is not None else None,
+        )
         orientation_error = torso_orientation_error(quat, reference_quat)
         motor = pipeline.q[self._joint_qpos_indices]
         motor_velocity = pipeline.qd[self._joint_qvel_indices]
@@ -1757,6 +1772,7 @@ class WR2WalkingEnv(PipelineEnv):
             motor_velocity=motor_velocity, torque=pipeline.actuator_force,
             linear_velocity=linear, angular_velocity=angular, command=command,
             orientation_error=orientation_error, euler=euler, action=action,
+            reference_pitch=torso_euler(reference_quat)[1] if pitch else 0.0,
             last_action=state.info["last_applied_action"], second_last_action=state.info["second_last_applied_action"],
             contact=contact, previous_contact=state.info["previous_contact"],
             reference_contact=reference_contact, air_time=state.info["feet_air_time"],

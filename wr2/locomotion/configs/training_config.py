@@ -171,6 +171,7 @@ class WalkingEnvConfig:
     reference_frame_xy_tracking: bool = False
     model_home_hip_pitch_action_center: bool = False
     critic_landing_state: bool = False
+    walking_torso_pitch_rad: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -483,6 +484,10 @@ def load_training_config(
         raise ValueError("reference-frame XY tracking requires the paper recipe and heading observations")
     if environment.model_home_hip_pitch_action_center and recipe != "tb_paper":
         raise ValueError("model-home hip action centers require the paper recipe")
+    if environment.walking_torso_pitch_rad and (
+        recipe != "tb_paper" or abs(environment.walking_torso_pitch_rad) >= math.pi / 2
+    ):
+        raise ValueError("walking_torso_pitch_rad requires tb_paper and a pitch within ±π/2")
     if not 0 <= environment.turn_command_probability <= 1 - environment.zero_command_probability:
         raise ValueError("standing and turning probabilities must sum to at most one")
     if environment.push_interval_steps < 0 or min(environment.push_linear_velocity_m_s, environment.push_angular_velocity_rad_s) < 0:

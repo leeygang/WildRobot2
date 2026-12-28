@@ -12,7 +12,7 @@ import jax.numpy as jp
 import numpy as np
 from brax.envs.wrappers.training import DomainRandomizationVmapWrapper
 
-from wr2.locomotion.walking_env import _inverse_rotate_vector, torso_heading
+from wr2.locomotion.walking_env import _inverse_rotate_vector, torso_euler, torso_heading
 
 
 CONDITIONS = (
@@ -62,6 +62,7 @@ MEASUREMENTS = (
     "reference_velocity_y_m_s",
     "reference_xy_error_m_s",
     "heading_error_abs_rad",
+    "torso_pitch_rad",
 )
 
 
@@ -283,6 +284,7 @@ class PaperEvaluator:
                     reference_velocity[:, 1],
                     jp.linalg.norm(reference_velocity[:, :2] - commands[:, :2], axis=1),
                     jp.abs(jp.arctan2(jp.sin(heading_error), jp.cos(heading_error))),
+                    jax.vmap(torso_euler)(p.x.rot[:, self.root])[:, 1],
                 ],
                 axis=1,
             )
@@ -356,6 +358,7 @@ class PaperEvaluator:
             "measurement_sampling": "end_of_control_step",
             "reference_velocity_frame": "initial desired heading; all conditions command zero yaw; native cached torso velocity",
             "heading_error_rule": "mean absolute wrapped cached torso yaw minus initial desired heading, radians",
+            "torso_pitch_rule": "mean signed torso pitch relative to gravity, radians, forward positive",
             "support_contact_rule": "summed upward floor/foot force",
             "support_contact_force_threshold_n": self.env.config.contact_force_threshold_n,
             "reference_double_support_match_rule": "per-episode matched/reference double-support ticks; null without reference double support",

@@ -271,6 +271,7 @@ class PaperWalkReference:
             tuple(actuator_names),
             commands.tobytes(),
             self._cycle,
+            config.walking_torso_pitch_rad,
             config.swing_height_m,
             root_height,
             zmp.com_height_m,
@@ -306,6 +307,7 @@ class PaperWalkReference:
             self._host["standing"][self._joint_indices], dtype=jp.float32
         )
         self.standing_qpos = self._host["standing"].copy()
+        self.moving_com_offset = self._host["moving_com_offset"]
         self.diagnostics = self._host["diagnostics"]
         if (
             self.diagnostics.max_ik_position_residual_m > zmp.max_position_residual_m
@@ -412,6 +414,18 @@ class PaperWalkReference:
             initial_com[2] if zmp.com_height_m is None else zmp.com_height_m
         )
         com_offset = initial_com[:2] - standing[:2]
+        # Recompute the horizontal COM offset with soles fixed. The standing
+        # pose and the planner's initial support point remain unchanged.
+        pitch = config.walking_torso_pitch_rad
+        cp, sp = np.cos(pitch / 2), np.sin(pitch / 2)
+        moving_seed = standing.copy()
+        if pitch:
+            moving_seed[3:7] = [cp, 0, sp, 0]
+            moving_seed, seed_errors = solve(moving_seed, initial_feet, np.zeros(2))
+            standing_errors = np.maximum(standing_errors, seed_errors)
+            data.qpos[:] = moving_seed
+            mujoco.mj_forward(model, data)
+            com_offset = data.subtree_com[torso_id, :2] - moving_seed[:2]
         motors, masks, lifts, poses, cops, desired_cops, ik_errors = (
             [],
             [],
@@ -448,7 +462,7 @@ class PaperWalkReference:
                 cop[:] = initial_com[:2]
             qposes = []
             command_errors = []
-            previous = standing.copy()
+            previous = moving_seed.copy()
             for i in range(first_cycle, end_frame):
                 if np.linalg.norm(command) < 1e-6:
                     qpos, errors = standing.copy(), np.zeros(2)
@@ -460,7 +474,9 @@ class PaperWalkReference:
                     )
                     qpos[:2] = com[i] - rotation @ com_offset
                     qpos[2] = root_height
-                    qpos[3:7] = [np.cos(yaw / 2), 0, 0, np.sin(yaw / 2)]
+                    # Rz(heading) Ry(pitch), so forward follows a turn.
+                    cy, sy = np.cos(yaw / 2), np.sin(yaw / 2)
+                    qpos[3:7] = [cy * cp, -sy * sp, cy * sp, sy * cp]
                     qpos, errors = solve(qpos, feet[i], yaws[i])
                 previous = qpos
                 maximum_errors = np.maximum(maximum_errors, errors)
@@ -530,6 +546,7 @@ class PaperWalkReference:
             "cop": np.asarray(cops),
             "desired_cop": np.asarray(desired_cops),
             "standing": standing,
+            "moving_com_offset": com_offset,
             "commands": commands,
             "diagnostics": diagnostics,
             "sites": sites,

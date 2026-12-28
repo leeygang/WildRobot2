@@ -526,6 +526,65 @@ def test_hip_center_configs_preserve_the_qualified_training_recipe():
                    environment=replace(candidate.environment, model_home_hip_pitch_action_center=False)) == control
 
 
+def test_walking_pitch_changes_only_the_moving_reference(paper_env):
+    from wr2.locomotion.walking_env import paper_torso_reference, torso_euler
+
+    baseline = load_training_config(CONFIG.with_name("ppo_walking_cad20261220.yaml"))
+    candidate = load_training_config(CONFIG.with_name("ppo_walking_pitch10.yaml"))
+    config = candidate.environment
+    pitch = config.walking_torso_pitch_rad
+    assert np.degrees(pitch) == pytest.approx(10)
+    assert replace(config, walking_torso_pitch_rad=0.0) == baseline.environment
+    assert candidate.ppo == baseline.ppo and candidate.checkpoints == baseline.checkpoints
+    assert "torso_pitch_rad" in MEASUREMENTS
+    robot = paper_env.robot
+    model = paper_env.sys.mj_model
+    forward = np.asarray([0.06 * config.normalization_scale, 0, 0])
+    turn = np.asarray([0, 0, 0.3])
+
+    def build(cfg):
+        return PaperWalkReference(
+            model, keyframe_id=model.key("walk_home").id,
+            actuator_names=robot.actuator_names, standing_pose_rad=robot.standing_pose_rad,
+            config=cfg, control_dt=robot.control_period_s,
+            normalization_scale=cfg.normalization_scale, command_vectors=[np.zeros(3), forward, turn],
+        )
+
+    upright, leaning = build(baseline.environment), build(config)
+    np.testing.assert_array_equal(upright.standing_qpos, leaning.standing_qpos)
+    for command, time_s in ((forward, 0.0), (np.zeros(3), 1.3), (forward, 0.2), (turn, 1.6)):
+        pose, stance, *_ = leaning.sample_time(time_s, command)
+        old_pose, old_stance, *_ = upright.sample_time(time_s, command)
+        np.testing.assert_array_equal(stance, old_stance)
+        static = time_s == 0 or not np.any(command)
+        if static:
+            np.testing.assert_array_equal(pose, leaning.standing_qpos)
+        else:
+            assert not np.allclose(pose[7:], old_pose[7:])
+            assert float(torso_euler(pose[3:7])[1]) == pytest.approx(pitch)
+            assert float(torso_euler(old_pose[3:7])[1]) == pytest.approx(0)
+        yaw = torso_euler(pose[3:7])[2]
+        reward_quat = paper_torso_reference(
+            yaw, jp.asarray(command), time_s, pitch, jp.asarray(leaning.standing_qpos[3:7])
+        )
+        np.testing.assert_allclose(reward_quat, pose[3:7], atol=1e-6)
+
+
+def test_pitched_pose_ground_alignment_and_torso_reward():
+    args = reward_inputs()
+    pitch = np.deg2rad(10)
+    # Mirrored hip, ankle and knee magnitudes yield the intended pitch.
+    joints = jp.zeros(21).at[args["alignment_indices"]].set(
+        jp.asarray([[-0.3 - pitch, -0.4, -0.7], [0.3 + pitch, 0.4, 0.7]])
+    )
+    args.update(motor_position=joints, euler=jp.asarray([0.0, pitch + 0.04, 0.0]))
+    aligned = paper_reward_terms(**args, reference_pitch=pitch)
+    upright = paper_reward_terms(**args)
+    assert float(aligned["align_ground"]) == pytest.approx(0.0, abs=1e-12)
+    assert float(upright["align_ground"]) == pytest.approx(-pitch**2)
+    assert aligned["torso_pitch"] > upright["torso_pitch"]
+
+
 @pytest.mark.parametrize("config_name, value", [
     ("ppo_walking_hip_model_home.yaml", "true"),
     ("ppo_walking.yaml", True),

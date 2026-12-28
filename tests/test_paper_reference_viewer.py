@@ -35,15 +35,19 @@ def test_training_command_grid_is_byte_identical_to_previous_implementation():
     )
 
 
-@pytest.mark.parametrize("command", COMMANDS)
-def test_wr2_replay_matches_training_reference_at_every_tick(command):
-    replay = load_wr2_reference(PAPER_CONFIG, np.asarray(command))
+@pytest.mark.parametrize("config_path,command", [
+    *((PAPER_CONFIG, cmd) for cmd in COMMANDS),
+    (PAPER_CONFIG.with_name("ppo_walking_pitch10.yaml"), (0.06, 0, 0)),
+])
+def test_wr2_replay_matches_training_reference_at_every_tick(config_path, command):
+    replay = load_wr2_reference(config_path, np.asarray(command))
     robot = RobotDescription.load(include_local_calibration=False)
-    config = load_training_config(PAPER_CONFIG).environment
+    config = load_training_config(config_path).environment
     reference = PaperWalkReference(
         replay.model,
         keyframe_id=replay.model.key("walk_home").id,
         actuator_names=robot.actuator_names,
+        standing_pose_rad=robot.standing_pose_rad,
         config=config,
         control_dt=replay.dt,
         normalization_scale=replay.scale,
@@ -57,6 +61,15 @@ def test_wr2_replay_matches_training_reference_at_every_tick(command):
     addresses = [replay.model.joint(name).qposadr[0] for name in robot.actuator_names]
     np.testing.assert_allclose(replay.qpos[:, addresses], motors, atol=1e-6)
     np.testing.assert_array_equal(replay.stance, stance)
+    data = mujoco.MjData(replay.model)
+    data.qpos[:] = reference.standing_qpos
+    mujoco.mj_forward(replay.model, data)
+    np.testing.assert_allclose(replay.planned_com[0], data.subtree_com[0])
+    if command == (0.06, 0, 0):
+        np.testing.assert_allclose(
+            replay.planned_com[1:, :2],
+            replay.qpos[1:, :2] + reference.moving_com_offset, atol=1e-8,
+        )
     verify_mujoco_frames(replay)
 
 
@@ -101,7 +114,7 @@ def test_tb_replay_matches_original_joint_cache_including_wrap(command, monkeypa
 def verify_mujoco_frames(replay):
     data = mujoco.MjData(replay.model)
     scene = mujoco.MjvScene(replay.model, maxgeom=100)
-    for index in (0, 9, 18, 35, 959, 960, 999):
+    for index in (0, 9, 18, 35, len(replay.qpos) - 41, len(replay.qpos) - 40, len(replay.qpos) - 1):
         data.qpos[:] = replay.qpos[index]
         mujoco.mj_forward(replay.model, data)
         assert np.isfinite(data.subtree_com).all()
