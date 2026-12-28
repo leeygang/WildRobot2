@@ -27,6 +27,7 @@ from wr2.sim.real_world import (
     StaleImuError,
     WalkVoltageMonitor,
     check_stand_bus,
+    check_walk_encoders,
 )
 from wr2.tools.qualify_delivery import (
     HOLD,
@@ -409,6 +410,7 @@ class StandSequence:
         self.outliers = {}
         self.prepare_only = prepare_only
         self.streaming = "walk_command" in report
+        self.resuming = set()
         self.hip_signs = {
             m.name: m.direction * (-1 if m.name == "left_hip_pitch" else 1)
             for group in build.boards.values()
@@ -432,7 +434,9 @@ class StandSequence:
 
     def schedule(self):
         for phase in self.phases:
-            if phase in ("verify_zero", "verify", "settle"):
+            if phase in ("verify_zero", "verify", "settle") or (
+                self.streaming and phase == "stand"
+            ):
                 self.windows.clear()
             # The measurement and tuning commands extend the hold until input.
             index = 1
@@ -557,6 +561,28 @@ class StandSequence:
             )
         return True
 
+    def walk_target(self, role, motor, state, j, requested, phase, tick, max_step):
+        """Keep a late joint still, then slew toward the current policy target."""
+        name = motor.name
+        limit = self.timing["max_position_age_s"][role]
+        previous = self.targets[name]
+        if state["position_age_s"][j] > limit:
+            self._hold_joint(
+                motor, state, j, state["position_units"][j], (), limit, phase, tick
+            )
+            return previous
+        event = self.issues.pop(name, None)
+        if event is not None and event["kind"] == "encoder_age":
+            event["recovered_tick"] = tick
+            self.resuming.add(name)
+        if name in self.resuming:
+            if abs(requested - previous) <= max_step:
+                self.resuming.remove(name)
+            else:
+                requested = previous + (max_step if requested > previous else -max_step)
+        self.targets[name] = requested
+        return requested
+
     def _observe(self, motor, raw, phase, tick, can_retry):
         """Only new, trusted stationary samples reach this window."""
         name = motor.name
@@ -666,6 +692,8 @@ class StandSequence:
             limit = self.timing["max_position_age_s"][role]
             if not self.prepare_only:
                 check_stand_bus(role, state, limit)
+            elif self.streaming:
+                check_walk_encoders(role, state, limit)
             elif max(state["position_age_s"]) > limit:
                 raise RuntimeError(
                     f"Stale feedback during walking preparation on {role}"
@@ -691,7 +719,14 @@ class StandSequence:
                 previous = self.targets[name]
                 goal = row["back" if to_zero else "home"]
                 if self._hold_joint(motor, state, j, raw, pending, limit, phase, tick):
-                    self.windows[name].clear()
+                    # A cached sample supplies no new verification evidence.
+                    # Retain independent readings already made in this hold.
+                    if not (
+                        self.streaming
+                        and state["position_age_s"][j] > limit
+                        and previous == goal
+                    ):
+                        self.windows[name].clear()
                 elif moving:
                     if index % TICKS_PER_STEP == 0:
                         origin = row["start"]
@@ -703,6 +738,15 @@ class StandSequence:
                         # During return, never chase a missed home position.
                         if (nominal - previous) * (goal - previous) > 0:
                             self.targets[name] += 1 if nominal > previous else -1
+                elif (
+                    self.streaming
+                    and previous != goal
+                    and phase in ("verify_zero", "verify")
+                ):
+                    # A late encoder may have held the last ramp increment.
+                    # Finish it at the original pace before collecting evidence.
+                    if index % TICKS_PER_STEP == 0:
+                        self.targets[name] += 1 if goal > previous else -1
                 elif fresh and previous == goal:
                     if self._observe(
                         motor, raw, phase, tick, can_retry=not pending and index < count
@@ -1409,6 +1453,7 @@ def exercise(
             backend,
             walk_policy,
             report,
+            sequence=sequence,
             walk_voltage=walk_voltage,
             stages=stages,
             clock=clock,
@@ -1528,20 +1573,6 @@ def assess(
         for tick in ticks:
             for role, motors in build.boards.items():
                 monitor.check(role, motors, tick["buses"][role])
-    for kind in (
-        "servo_voltage",
-        "encoder_age",
-        "health_age",
-        "tracking_error",
-        "protected_joint",
-        "command_pending",
-    ):
-        if [w for w in sequence.warnings if w["kind"] == kind] != [
-            w for w in report["warnings"] if w["kind"] == kind
-        ]:
-            if kind == "servo_voltage":
-                raise RuntimeError("Inconsistent voltage warnings in walking trace")
-            raise RuntimeError(f"Inconsistent encoder warnings ({kind})")
     report["phase_ticks"] = sequence.phases.copy()
     if walking:
         if sequence.unverified:
@@ -1582,8 +1613,22 @@ def assess(
                 None if limits is None else limits[0] <= pitch <= limits[1]
             )
         else:
-            qualify_walk.verify(report, build, walk_policy)
+            qualify_walk.verify(report, build, walk_policy, sequence)
             report["phase_ticks"].update(qualify_walk.PHASE_TICKS)
+    for kind in (
+        "servo_voltage",
+        "encoder_age",
+        "health_age",
+        "tracking_error",
+        "protected_joint",
+        "command_pending",
+    ):
+        if [w for w in sequence.warnings if w["kind"] == kind] != [
+            w for w in report["warnings"] if w["kind"] == kind
+        ]:
+            if kind == "servo_voltage":
+                raise RuntimeError("Inconsistent voltage warnings in walking trace")
+            raise RuntimeError(f"Inconsistent encoder warnings ({kind})")
     tick_times = [t["tick_s"] for t in ticks]
     intervals = np.diff(tick_times)
     report["max_tick_interval_s"] = float(intervals.max())

@@ -320,9 +320,10 @@ The read-only process discards all targets and cannot enable torque.
 
 Walking preflight checks the integrity of the log and reports incomplete
 sensor collection as a warning when shutdown is confirmed.
-The Pi checks fresh feedback again before enabling torque. Powered walking,
-delivery and elbow comparison retain their freshness requirements. The
-powered suspended standing test checks each board separately as described below.
+The Pi checks fresh feedback again before enabling torque. During powered
+`--walk`, a late encoder on a responding board triggers a
+[per-joint hold](#walking-servo-requests). Delivery, elbow comparison and
+standalone measurements retain their own freshness checks.
 
 On a failed run, the summary retains metrics from completed ticks. The fault
 message gives the age at the rejected tick, which can be higher than the last
@@ -1052,7 +1053,7 @@ stage. A completed tick records submission. Use `delivery_trace` and
 | Read-only preflight | Unexpected motor commands, unclean shutdown, an invalid session or inference workload, cancellation or a failed deployment. Sensor and timing findings warn. A hot servo produces a warning while the unarmed logger continues monitoring. The independent pre-arm temperature check remains mandatory. |
 | Before torque enable | Busy or inaccessible port, wrong ID or mode, unreadable limits, unconfirmed torque-off reset, missing fresh feedback, invalid zero or target, unsafe tilt, cancellation, or movement over five encoder units during confirmation. The initial pose need not match standing. |
 | Arming and preparation | A worker fails to arm within two seconds, zeroing moves outside its bounded path, or a joint cannot verify a safe handoff. Brief tracking errors can warn or hold the affected joint. Walking preparation sends no extra position correction strokes. |
-| All powered phases | Bus or IMU failure, stale or invalid feedback, installed travel violation, torso tilt ≥0.50 rad (28.65°), unexpected torque loss, temperature ≥80°C, voltage outside the servo's EEPROM limits, or an unrecovered command or write error. Encoder freshness limits are 100 ms per leg and 250 ms for the upper body. The health limit is 5 s. The stationary pre-walk IMU recovery exception is described below. |
+| All powered phases | No fresh encoder on a whole board, invalid timestamps, stale health data (5 s), bus or IMU failure, installed travel violation, torso tilt ≥0.50 rad (28.65°), unexpected torque loss, temperature ≥80°C, voltage outside the servo's EEPROM limits, or an unrecovered command or write error. The stationary pre-walk IMU recovery exception is described below. |
 | Walking, return and final hold | The handoff lacks a new IMU sample within 20 ms, the input expires or regresses, a target takes 40 ms to prepare, or the policy violates a finite-value, range or step limit. At handoff each leg joint must be within 15 units of standing. Upper-body joints must stay within five units of home throughout these phases. |
 | Command delivery | A queue that clears in time produces a warning. The oldest outstanding command reaching 40 ms, a command watchdog timeout (100 ms), replacement, or a sequence error stops motion. See [delivery timing](#delivery-timing-during-the-supported-walk). |
 
@@ -1111,6 +1112,18 @@ produces a warning while it remains fresh.
 
 #### Walking servo requests
 
+* During zeroing, standing preparation, walking, return and hold, a late
+  encoder (over 100 ms for a leg or 250 ms for the upper body) produces
+  one `encoder_age` warning per incident. WR2 keeps that joint's previous
+  command while the other joints continue. The board must still have at
+  least one current encoder. Cached readings never count as new position
+  evidence. A handoff still requires verified endpoints.
+* When fresh feedback returns, the affected joint resumes at the usual
+  rate limit. Preparation can finish a missed increment during verification
+  at one unit per two ticks. While the actor runs, `target_rad` records the
+  policy request and `target_units` records the guarded servo command.
+  Check `peak_age_s` and `recovered_tick` in `walk.json` → `warnings`.
+  The Mac and Pi replay the same holds and verify the recovery records.
 * The regular poll still runs for each position, temperature, voltage and
   torque field. For read-only collection and `--walk`, the worker checks that
   servo's timestamp for that field before polling. If the cached value is at

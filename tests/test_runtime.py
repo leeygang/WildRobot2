@@ -3269,6 +3269,7 @@ def test_stand_requires_last_successful_matching_delivery(tmp_path):
         "walk_late",
         "walk_late_recovered",
         "walk_stale",
+        "walk_partial_encoder",
         "walk_low_voltage",
         "walk_high_voltage",
         "walk_voltage_prepare",
@@ -3372,6 +3373,21 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
                 )
             )
             stamps = np.full(n, now - int(stale))
+            if (
+                fault == "walk_partial_encoder"
+                and self.armed
+                and self.motors[1].name == "left_hip_roll"
+            ):
+                # Session 20261228_010317_447949, then exercise the same delay
+                # at the first walking command and during the return.
+                tick = len(self.delivery_trace)
+                for first in (zero_duration + 137, active_start - 1, active_start + 251):
+                    if first - 5 <= tick < first + 2:
+                        stamps[1] = now - 0.10787 - (tick - first) * 0.02
+                # Hold the longest-moving joint on its final ramp increment.
+                first = zero_duration + 329
+                if first - 5 <= tick < first + 2:
+                    stamps[3] = now - 0.10787 - (tick - first) * 0.02
             if (
                 tilt_setup
                 and self.armed
@@ -4353,6 +4369,7 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
             "walk_displaced",
             "walk_zero_retry",
             "walk_late_recovered",
+            "walk_partial_encoder",
             "walk_custom",
             "walk_delivery_jitter",
         ):
@@ -4472,6 +4489,34 @@ def test_suspended_standing_trial(contract, tmp_path, monkeypatch, fault):
         assert active[0]["target_units"]["left_leg"][3] > 660
         saved = json.loads(json.dumps(result, default=json_value, allow_nan=False))
         qualify_stand.assess(saved, build, contract, walk_policy=policy)
+        if fault == "walk_partial_encoder":
+            warnings = [w for w in saved["warnings"] if w["kind"] == "encoder_age"]
+            assert [w["phase"] for w in warnings] == [
+                "prepare",
+                "prepare",
+                "stand",
+                "return_stand",
+            ]
+            for event in warnings:
+                j = 3 if event["joint"] == "left_knee_pitch" else 1
+                assert event["peak_age_s"] == pytest.approx(0.12787)
+                first = event["tick"]
+                assert event["recovered_tick"] == first + 2
+                before = saved["ticks"][first - 1]["target_units"]["left_leg"][j]
+                for tick in saved["ticks"][first : first + 2]:
+                    assert tick["target_units"]["left_leg"][j] == before
+            assert (
+                active[0]["target_units"]["left_leg"][0]
+                != result["ticks"][active_start - 1]["target_units"]["left_leg"][0]
+            )
+            assert (
+                active[2]["target_units"]["left_leg"][1]
+                != active[0]["target_units"]["left_leg"][1]
+            )
+            warnings[-1]["peak_age_s"] += 1
+            with pytest.raises(RuntimeError, match="encoder warnings"):
+                qualify_stand.assess(saved, build, contract, walk_policy=policy)
+            return
         if fault == "walk_imu_recover":
             saved["imu_hold_wait"]["age_s"] = [0.09, 0.09]
             with pytest.raises(RuntimeError, match="IMU recovery"):

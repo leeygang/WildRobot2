@@ -12,7 +12,7 @@ from wr2.policies.bundle import OnnxPolicy, file_sha256
 from wr2.policies.walk import WalkPolicy, torso_euler
 from wr2.sensing.icm45686_imu import MAX_SAMPLE_GAP_S, STILL_RATE_RAD_S
 from wr2.sim.interface import RobotObservation
-from wr2.sim.real_world import HardwareBuild, ServoVoltageError
+from wr2.sim.real_world import HardwareBuild, ServoVoltageError, check_walk_encoders
 from wr2.sim.standing_pose import validate_pose
 from wr2.tools.qualify_delivery import (
     RIGHT_ELBOW,
@@ -520,6 +520,9 @@ def preview(c, policy, report, rows, zero_steps, steps):
 def _check_pose(build, buses, report, *, starting):
     for role, motors in build.boards.items():
         state = buses[role]
+        check_walk_encoders(
+            role, state, build.config["timing"]["max_position_age_s"][role]
+        )
         for j, m in enumerate(motors):
             raw = state["position_units"][j]
             lo, hi = report["limits"][m.name]
@@ -557,6 +560,7 @@ def active(
     policy,
     report,
     *,
+    sequence,
     walk_voltage,
     stages,
     clock=time.monotonic,
@@ -570,6 +574,7 @@ def active(
     c = backend.contract
     report["action_delay_steps"] = policy.action_delay_steps
     period = c.control_period_s
+    max_step = round(policy.max_target_step_rad / c.command_resolution_rad)
     timing = backend.build.config["timing"]
     nominal = period + timing["max_cycle_overrun_s"]
     deadline = min(2 * period, timing["command_timeout_s"])
@@ -610,7 +615,16 @@ def active(
         units = backend._prepare_joint_targets(target)
         for role, motors in backend.build.boards.items():
             for j, m in enumerate(motors):
-                value = units[role][j]
+                value = units[role][j] = sequence.walk_target(
+                    role,
+                    m,
+                    diag["buses"][role],
+                    j,
+                    units[role][j],
+                    phase,
+                    len(ticks),
+                    max_step,
+                )
                 lo, hi = report["limits"][m.name]
                 delta = abs(value - ticks[-1]["target_units"][role][j])
                 if (
@@ -673,6 +687,11 @@ def assess_stability(report, build, *, gyro_limit_rad_s=STILL_RATE_RAD_S):
             samples = {}
             for tick in tail:
                 state = tick["buses"][role]
+                if (
+                    state["position_age_s"][j]
+                    > build.config["timing"]["max_position_age_s"][role]
+                ):
+                    continue
                 samples[state["position_time_s"][j]] = state["position_units"][j]
             recent = list(samples.values())[-STABLE_READINGS:]
             if len(recent) < STABLE_READINGS or sum(
@@ -729,13 +748,14 @@ def physical_review(report, status):
     )
 
 
-def verify(report, build, policy):
+def verify(report, build, policy, sequence):
     """Recompute the policy and servo mapping from recorded feedback after release."""
     c = policy.contract
     cmd = policy.walk_command
     ticks = report["ticks"][-sum(PHASE_TICKS.values()) :]
     timing = build.config["timing"]
     deadline = timing["command_timeout_s"]
+    max_step = round(policy.max_target_step_rad / c.command_resolution_rad)
     previous = report["ticks"][-len(ticks) - 1]
     if (
         report["walk_command"] != cmd
@@ -746,7 +766,9 @@ def verify(report, build, policy):
         raise RuntimeError("Incorrect walking profile")
     policy.standing_target = build.standing_pose_rad or c.observation_home_rad
     policy.reset()
-    for (phase, index), t in zip(schedule(), ticks, strict=True):
+    for tick, ((phase, index), t) in enumerate(
+        zip(schedule(), ticks, strict=True), start=len(report["ticks"]) - len(ticks)
+    ):
         if t["phase"] != phase or (
             phase != "walk"
             and any(k in t for k in ("action", "command", "actor_input"))
@@ -781,15 +803,15 @@ def verify(report, build, policy):
                 )
         for role, motors in build.boards.items():
             state = t["buses"][role]
-            if (
-                max(state["position_age_s"]) > timing["max_position_age_s"][role]
-                or np.max(state["health_age_s"]) > timing["max_health_age_s"]
-            ):
+            if np.max(state["health_age_s"]) > timing["max_health_age_s"]:
                 raise RuntimeError(f"Stale walking feedback on {role}")
             for j, m in enumerate(motors):
                 i = c.actuator_names.index(m.name)
                 expected = m.safe_units(
                     target[i], c.command_resolution_rad, c.lower_rad[i], c.upper_rad[i]
+                )
+                expected = sequence.walk_target(
+                    role, m, state, j, expected, phase, tick, max_step
                 )
                 low, high = report["limits"][m.name]
                 if (

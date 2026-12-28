@@ -23,6 +23,15 @@ from wr2.sim.robot import EXTERNAL_JOINTS
 from wr2.sim.standing_pose import load_pose
 
 
+def check_walk_encoders(role, state, limit):
+    """Allow isolated delays only while the board still supplies feedback."""
+    ages = state["position_age_s"]
+    if not np.isfinite(ages).all() or min(ages) < 0:
+        raise RuntimeError(f"Invalid encoder timestamps on {role}")
+    if min(ages) > limit:
+        raise RuntimeError(f"Stale encoder feedback on all of {role}")
+
+
 def check_stand_bus(role, state, limit):
     """Require live encoder feedback on each USB board during suspended motion."""
     ages = np.asarray(state["position_age_s"])
@@ -416,7 +425,16 @@ class RealWorld:
                 )
                 invalid &= ~missing
             bad = np.flatnonzero(invalid if allow_cached else invalid | (ages > limit))
-            if bad.size and not diagnostic:
+            # The supported walk holds each late joint at its last target.
+            # A missing bus, invalid timestamps and pre-arm reads stay strict.
+            if (
+                bad.size
+                and self.armed
+                and walk_voltage is not None
+                and getattr(worker, "walk_step_units", None) is not None
+            ):
+                check_walk_encoders(role, state, limit)
+            elif bad.size and not diagnostic:
                 details = []
                 for index in bad:
                     motor = worker.motors[index]
@@ -427,9 +445,7 @@ class RealWorld:
                             f"recovered by retry {state['position_recoveries'][index]}"
                         )
                     details.append(detail)
-                partial = bad.size < len(ages) and np.all(
-                    np.isfinite(ages) & (ages >= 0)
-                )
+                partial = bad.size < len(ages) and not invalid.any()
                 error = StaleEncoderError if partial else RuntimeError
                 raise error(
                     f"Stale encoder feedback on {role} (limit {limit * 1000:g} ms): "
