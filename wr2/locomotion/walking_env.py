@@ -233,9 +233,14 @@ def heading_features(quaternion: jax.Array, reference_heading: jax.Array):
     return jp.stack([jp.sin(error), jp.cos(error)])
 
 
+def heading_quaternion(heading):
+    """Horizontal command frame shared by the XY reward and evaluator."""
+    return jp.asarray([jp.cos(heading / 2), 0.0, 0.0, jp.sin(heading / 2)])
+
+
 def paper_torso_reference(heading, command, time_s, pitch, standing):
     """Rotate the requested posture about world Z, following the command heading."""
-    yaw = jp.asarray([jp.cos(heading / 2), 0.0, 0.0, jp.sin(heading / 2)])
+    yaw = heading_quaternion(heading)
     if not pitch and standing is None:
         return yaw
     static = jp.linalg.norm(command) < 1e-6
@@ -1785,9 +1790,10 @@ class WR2WalkingEnv(PipelineEnv):
             deadzone=self.config.command_active_threshold_m_s / self.config.normalization_scale,
         )
         if self.config.reference_frame_xy_tracking:
-            # Use the updated goal heading shared with orientation/observations.
+            # Pitch belongs to posture. Including it here projects vertical
+            # velocity onto the commanded horizontal forward direction.
             reference_linear = _inverse_rotate_vector(
-                reference_quat, pipeline.xd.vel[self._root_link_index],
+                heading_quaternion(heading), pipeline.xd.vel[self._root_link_index],
             ) / self.config.normalization_scale
             terms["lin_vel_xy"] = jp.exp(-100 * jp.sum(
                 (reference_linear[:2] - command[:2] / self.config.normalization_scale) ** 2

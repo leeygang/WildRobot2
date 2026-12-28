@@ -106,8 +106,10 @@ front / side / top / perspective. TB uses the local frozen Paper checkout;
 `--tb-root` selects its location. See the
 [commands, reference sources and overlay guide](docs/design/zmp_reference_viewer.md).
 
-For the saved 655/364 stance, see the [backward lean analysis and +10° walking
-experiment](docs/design/wr2_walking_pitch_20261228.md). The earlier
+For the saved 655/364 stance, use the [Linux training command for walking
+and stopping from 160M](docs/design/wr2_pitch10_stop.md). See the
+[backward lean analysis and +10° walking experiment](docs/design/wr2_walking_pitch_20261228.md)
+for the parent policy. The earlier
 [GPU continuation from +40M](docs/design/wr2_imu_cad_retraining_20261220.md#reproduce-and-continue)
 used the previous standing reference.
 

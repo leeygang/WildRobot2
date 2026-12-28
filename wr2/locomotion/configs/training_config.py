@@ -736,13 +736,15 @@ def load_training_config(
             )
         ),
     )
-    paper_metrics = {"paper_xy_error", "paper_reference_xy_error"}
+    paper_metrics = {"paper_xy_error", "paper_reference_xy_error", "paper_walk_stop"}
     if checkpoints.selection_metric not in {"acquisition", "walking_score", *paper_metrics}:
         raise ValueError(
-            "checkpoints.selection_metric must be acquisition, walking_score, paper_xy_error or paper_reference_xy_error"
+            "checkpoints.selection_metric must be acquisition, walking_score, paper_xy_error, paper_reference_xy_error or paper_walk_stop"
         )
     if (recipe == "tb_paper") != (checkpoints.selection_metric in paper_metrics):
         raise ValueError("Paper selection metrics must be paired with the paper recipe")
+    if checkpoints.selection_metric == "paper_walk_stop" and not environment.reference_frame_xy_tracking:
+        raise ValueError("paper_walk_stop requires reference-frame XY tracking")
     if checkpoints.qualification_goal is not None and (
         ppo.backend != "rsl_rl" or environment.episode_length != 1000
         or not ppo.evaluation_randomization or not environment.randomization.enabled

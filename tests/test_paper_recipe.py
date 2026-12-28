@@ -18,6 +18,7 @@ from wr2.locomotion.paper_evaluation import (
     CONDITIONS,
     GROUPS,
     MEASUREMENTS,
+    WALK_STOP_CONDITIONS,
     command_and_groups,
     selection_summary,
     summarize,
@@ -663,12 +664,14 @@ def test_goal_xy_config_requires_heading_feedback_and_boolean_flag(tmp_path, hea
     (0.0, np.pi/3, 0.0, 0.0), (1.2, np.pi/3, 0.0, 0.0),
     (1.2, np.pi/3, .2, 0.0), (1.2, np.pi/3, 0.0, np.pi/3),
 ])
+@pytest.mark.parametrize("reference_pitch", [0.0, np.deg2rad(10.0)])
 def test_goal_xy_reward_uses_desired_frame_without_changing_other_terms(
-    paper_env, monkeypatch, heading, yaw_error, pitch, world_error,
+    paper_env, monkeypatch, heading, yaw_error, pitch, world_error, reference_pitch,
 ):
     from unittest.mock import patch
 
     config = replace(paper_env.config, heading_observation=True,
+                     walking_torso_pitch_rad=reference_pitch,
                      rewards=replace(paper_env.config.rewards, lin_vel_xy=15.0))
     with patch("wr2.locomotion.walking_env.PaperWalkReference", return_value=paper_env._zmp_reference):
         body = WR2WalkingEnv(config, add_observation_noise=False)
@@ -676,7 +679,9 @@ def test_goal_xy_reward_uses_desired_frame_without_changing_other_terms(
                             add_observation_noise=False)
     command = jp.asarray([.1*config.normalization_scale, 0., 0.])
     before = jax.jit(body.reset)(jax.random.PRNGKey(0), command)
-    before = before.replace(info={**before.info, "reference_heading": jp.asarray(heading)})
+    # Use a moving frame. Frame zero is the saved stationary reference.
+    before = before.replace(info={**before.info, "reference_heading": jp.asarray(heading),
+                                  "step_count": jp.asarray(1)})
     yaw = heading+yaw_error
     quat = jp.asarray([np.cos(yaw/2)*np.cos(pitch/2), -np.sin(yaw/2)*np.sin(pitch/2),
                        np.cos(yaw/2)*np.sin(pitch/2), np.sin(yaw/2)*np.cos(pitch/2)])
@@ -1053,3 +1058,92 @@ def test_heading_experiment_selects_direction_error_without_changing_body_metric
     assert feedback["walking_reference_xy_error_TB_equivalent_m_s"] == pytest.approx(.1)
     assert feedback["walking_heading_error_abs_rad"] == pytest.approx(.5)
     assert feedback["eligible"]
+
+
+def test_walk_stop_continuation_preserves_parent_mapping_and_timing():
+    parent = load_training_config(CONFIG.with_name("ppo_walking_pitch10.yaml"))
+    candidate = load_training_config(CONFIG.with_name("ppo_walking_pitch10_stop.yaml"))
+    assert candidate.ppo == parent.ppo
+    assert candidate.ppo.num_timesteps == 200_000_000
+    assert candidate.network == parent.network
+    assert candidate.checkpoints.save_every_evaluation
+    assert candidate.checkpoints.selection_metric == "paper_walk_stop"
+    assert candidate.environment == replace(
+        parent.environment, rewards=replace(parent.environment.rewards, stand_still=3.0)
+    )
+    assert candidate.environment.walking_torso_pitch_rad == pytest.approx(
+        np.deg2rad(10)
+    )
+
+
+def test_settled_window_excludes_initial_stance_and_both_stop_transients():
+    scale = load_training_config(
+        CONFIG.with_name("ppo_walking_pitch10_stop.yaml")
+    ).environment.normalization_scale
+    steps = jp.arange(round(1000 * scale))
+    target = jp.asarray([0.06 * scale, 0.0])
+    groups = jax.vmap(lambda i: command_and_groups(i, target, True, scale)[1])(steps)
+    b, c, d, window = (round(t * scale) for t in (450, 600, 850, 25))
+    settled = groups[:, GROUPS.index("settled")]
+    np.testing.assert_array_equal(
+        settled, ((steps >= b + window) & (steps < c)) | (steps >= d + window)
+    )
+    assert not jp.any(settled & groups[:, GROUPS.index("stop")])
+
+
+def test_walk_stop_selection_rejects_marching_at_rest_and_preserves_xy_ranking():
+    scale = 0.8306033601851704
+    conditions = []
+    for name, target, transition in WALK_STOP_CONDITIONS:
+        special = name == "forward_006"
+        group = {
+            "reference_velocity_x_m_s": {"mean": 0.05},
+            "reference_xy_error_m_s": {"mean": 0.009},
+            "torso_pitch_rad": {"mean": 0.16},
+            "heading_error_abs_rad": {"mean": 0.06},
+            "double_support_fraction": {"mean": 0.9},
+        }
+        conditions.append(
+            dict(
+                name=name,
+                episodes=128,
+                fall_count=0,
+                nonfinite_count=0,
+                transitions=transition,
+                command_xy_m_s=(np.asarray(target) * scale).tolist(),
+                groups={k: copy.deepcopy(group) for k in GROUPS},
+                per_episode={
+                    "walking": {
+                        "xy_error_m_s": [0.03],
+                        "heading_error_abs_rad": [0.06],
+                        "reference_xy_error_m_s": [
+                            None if name == "standing" else 0.09 if special else 0.03
+                        ],
+                    }
+                },
+            )
+        )
+    report = dict(
+        conditions=conditions, normalization_scale=scale, froude_velocity_m_s=1.4
+    )
+    summary = selection_summary(report, "paper_walk_stop")
+    assert summary["eligible"] and summary["selection_failures"] == []
+    assert summary["selection_error_m_s"] == pytest.approx(0.03)
+    assert summary["episodes"] == 17 * 128
+    for name, group, key, value in [
+        ("standing", "standing", "double_support_fraction", 0.05),
+        ("left_transitions", "settled", "double_support_fraction", 0.5),
+        ("forward_006_transitions", "settled", "reference_xy_error_m_s", 0.03),
+        ("forward_006", "walking", "reference_velocity_x_m_s", 0.0),
+        ("forward_006", "walking", "torso_pitch_rad", -0.1),
+        ("forward_006", "walking", "heading_error_abs_rad", 0.14),
+        ("forward_transitions", "settled", "reference_xy_error_m_s", None),
+    ]:
+        changed = copy.deepcopy(report)
+        case = next(c for c in changed["conditions"] if c["name"] == name)
+        case["groups"][group][key]["mean"] = value
+        rejected = selection_summary(changed, "paper_walk_stop")
+        assert not rejected["eligible"] and rejected["selection_failures"]
+    assert not selection_summary(
+        dict(report, conditions=conditions[:-2]), "paper_walk_stop"
+    )["eligible"]

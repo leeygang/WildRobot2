@@ -320,7 +320,8 @@ def smoke_test(steps: int, training_config: TrainingConfig | None = None,
                 restore_checkpoint, environment, training_config.network,
                 training_config.ppo.normalize_observations,
             )
-            print(f"Paper checkpoint restore verified: {json.dumps(conversion)}")
+            print("Paper checkpoint restored with unchanged input layout." if conversion is None
+                  else f"Paper checkpoint restore verified: {json.dumps(conversion)}")
         else:
             params = checkpoint.load(str(restore_checkpoint.resolve()))
         preprocess = running_statistics.normalize if training_config.ppo.normalize_observations else types.identity_observation_preprocessor
@@ -450,7 +451,7 @@ def train(args: argparse.Namespace, training_config: TrainingConfig) -> None:
     paper_recipe = training_config.environment.recipe == "tb_paper"
     if paper_recipe:
         # Brax's native evaluation is progress telemetry; the independent
-        # paper evaluator below measures all 15 conditions per checkpoint.
+        # paper evaluator below measures the full suite per checkpoint.
         evaluation_commands = ((training_config.ppo.evaluation_forward_command_m_s, 0.0),)
     evaluation_environments = tuple(
         (
@@ -694,6 +695,7 @@ def train(args: argparse.Namespace, training_config: TrainingConfig) -> None:
                 primary = PaperEvaluator(
                     evaluation_environment, _make_policy, training_config.ppo.num_eval_envs,
                     randomization_fn if training_config.ppo.evaluation_randomization else None,
+                    selection_metric=training_config.checkpoints.selection_metric,
                 )
                 paper_evaluators = {"paper": primary}
                 if primary.randomized:
@@ -701,9 +703,10 @@ def train(args: argparse.Namespace, training_config: TrainingConfig) -> None:
                     paper_evaluators[name] = PaperEvaluator(
                         evaluation_environment, _make_policy, training_config.ppo.num_eval_envs,
                         randomization_fn, pushes=not primary.pushes_enabled,
+                        selection_metric=training_config.checkpoints.selection_metric,
                     )
             for name, evaluator in paper_evaluators.items():
-                print(f"{name} comparison at {step:,} steps: 15 conditions, seed 12102...", flush=True)
+                print(f"{name} comparison at {step:,} steps with {len(evaluator.conditions)} conditions, seed 12102...", flush=True)
                 report = evaluator.evaluate(params)
                 summary = selection_summary(report, training_config.checkpoints.selection_metric)
                 record = {"step": step, "summary": summary, **report}
@@ -731,6 +734,14 @@ def train(args: argparse.Namespace, training_config: TrainingConfig) -> None:
                     raise RuntimeError(f"{name} evaluation found nonfinite transitions; see its per-episode report")
                 if name != "paper":
                     continue
+                if "selection_failures" in summary:
+                    print(
+                        f"  Walk/stop eligible={summary['eligible']} "
+                        f"forward={summary.get('forward_006_velocity_m_s')}m/s "
+                        f"min double support={summary.get('minimum_standing_and_settled_double_support')} "
+                        f"max residual speed={summary.get('maximum_standing_and_settled_speed_m_s')}m/s "
+                        f"checks={summary['selection_failures']}", flush=True,
+                    )
                 if step == 0:
                     model.save_params(output / "initial_params", params)
                     initial_paper_error = summary["selection_error_m_s"]
@@ -1304,7 +1315,8 @@ def train(args: argparse.Namespace, training_config: TrainingConfig) -> None:
         run_config["restore_input_expansion"] = conversion
         (output / "run_config.json").write_text(json.dumps(run_config, indent=2, sort_keys=True) + "\n")
         (output / "restore_report.json").write_text(json.dumps(conversion, indent=2) + "\n")
-        print(f"Paper checkpoint restore verified: {json.dumps(conversion)}", flush=True)
+        print("Paper checkpoint restored with unchanged input layout." if conversion is None
+              else f"Paper checkpoint restore verified: {json.dumps(conversion)}", flush=True)
     from brax.training.agents.ppo.optimizer import LRSchedule
 
     learning_rate_schedule = {
@@ -1366,16 +1378,20 @@ def train(args: argparse.Namespace, training_config: TrainingConfig) -> None:
     if paper_recipe:
         from wr2.locomotion.paper_evaluation import PaperEvaluator, selection_summary
 
-        print("Confirming initial policy and retained candidate on held-out seed 22102...", flush=True)
+        print("Running held-out evaluation on seed 22102...", flush=True)
         candidates = [("initial_params", 0, "initial_")]
         if (output / "best_params").exists():
             selected_step = json.loads((output / "best_checkpoint.json").read_text())["step"]
             candidates.append(("best_params", selected_step, ""))
+        elif training_config.checkpoints.selection_metric == "paper_walk_stop":
+            print("No walk/stop candidate selected. Evaluating final weights for diagnosis only.", flush=True)
+            candidates.append(("params", int(latest_params["step"]), "final_"))
         for name, evaluator in paper_evaluators.items():
             confirmation_evaluator = PaperEvaluator(
                 evaluation_environment, paper_policy_factory, ppo_config.num_eval_envs,
                 randomization_fn if ppo_config.evaluation_randomization else None, seed=22102,
                 pushes=None if name == "paper" else evaluator.pushes_enabled,
+                selection_metric=training_config.checkpoints.selection_metric,
             )
             for checkpoint_name, step, prefix in candidates:
                 checkpoint_path = output / checkpoint_name
