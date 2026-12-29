@@ -1,0 +1,281 @@
+"""Check the all-servo Rust fixture report independently on the Mac."""
+
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+
+from wr2.policies.bundle import PolicyBundle
+from wr2.sim.real_world import HardwareBuild
+from wr2.tools.compare_runtime import timing_ms
+from wr2.tools.qualify_delivery import HOLD, TOLERANCE, TRAVEL
+from wr2.tools.qualify_runtime import DEFAULT_BUNDLE, STEPS
+from wr2.tools.servo_setup import STABLE_READINGS, VERIFY_RETRIES
+
+ROLES = ("left_leg", "right_leg", "upper_body")
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def check_samples(rows, c, build, groups, armed):
+    t = np.array([r["tick_s"] for r in rows])
+    obs = np.array([r["observation_s"] for r in rows])
+    end = np.array([r["policy_end_s"] for r in rows])
+    times = build.config["timing"]
+    deadline = c.control_period_s + times["max_cycle_overrun_s"]
+    require(
+        len(rows) >= 2 and np.all((np.diff(t) > 0) & (np.diff(t) <= deadline)),
+        "Control cadence",
+    )
+    require(np.all((t <= obs) & (obs <= end) & (end <= t + deadline)), "Policy timing")
+    require(all(0 <= r["tilt_rad"] < times["max_tilt_rad"] for r in rows), "Tilt limit")
+    imu = [r["imu"] for r in rows]
+    ages = []
+    for field in ("quaternion_s", "gyro_s"):
+        stamps = np.array([s[field] for s in imu])
+        age = obs - stamps
+        require(
+            np.all(np.diff(stamps) > 0)
+            and np.all((age >= 0) & (age <= min(0.05, times["max_imu_age_s"]))),
+            "IMU freshness",
+        )
+        ages.extend(age)
+    count = np.array([s["sample_count"] for s in imu])
+    hz = (count[-1] - count[0]) / (imu[-1]["quaternion_s"] - imu[0]["quaternion_s"])
+    require(
+        160 <= hz <= 240
+        and np.all(np.diff(count) > 0)
+        and all(0 < s["max_sample_gap_s"] <= 0.05 for s in imu),
+        "IMU rate or gap",
+    )
+    limits = np.zeros(19)
+    for role, indices in groups.items():
+        limits[indices] = times["max_position_age_s"][role]
+    for row in rows:
+        require(len(row["servos"]) == 19, "Missing servo")
+        for i, f in enumerate(row["servos"]):
+            now = row["observation_s"]
+            require(
+                0 <= now - f["position_s"] <= limits[i] and 0 <= f["position"] <= 1000,
+                "Encoder freshness",
+            )
+            require(
+                len(f["health_s"]) == 3
+                and all(
+                    0 <= now - s <= times["max_health_age_s"] for s in f["health_s"]
+                ),
+                "Health freshness",
+            )
+            temp, mv, torque = f["health"]
+            require(
+                temp < c.temperature_shutdown_c
+                and c.voltage_range_v[0] <= mv / 1000 <= c.voltage_range_v[1]
+                and torque == int(armed),
+                "Unsafe servo feedback",
+            )
+            if not armed:
+                require(f["writes"] == 0, "Motor write before arming")
+    return dict(
+        ticks=len(rows),
+        imu_hz=float(hz),
+        max_imu_age_ms=1000 * max(ages),
+        tick_interval_ms=timing_ms(np.diff(t)),
+        read_policy_ms=timing_ms(end - t),
+    )
+
+
+def assess(data, c, build):
+    require(
+        data["arm_attempted"]
+        and data["release_verified"]
+        and data["verified_off"] == [True] * 19,
+        "Torque release unverified. Support WR2 and cut power.",
+    )
+    require(
+        data["passed"]
+        and data["all_torque_enabled"]
+        and not data["error"]
+        and not data["shutdown_error"],
+        "Pi reported a failed trial",
+    )
+    names = c.actuator_names[:19]
+    groups = {role: [names.index(m.name) for m in build.boards[role]] for role in ROLES}
+    rows = data["ticks"]
+    require(len(data["preflight"]) == STEPS, "Incomplete read-only preflight")
+    preflight = check_samples(data["preflight"], c, build, groups, False)
+    powered = check_samples(rows, c, build, groups, True)
+    for key in ("preview", "plan"):
+        p = data[key]
+        for role in ROLES:
+            for i, m in zip(groups[role], build.boards[role]):
+                lo, hi = m.unit_limits(
+                    c.command_resolution_rad, c.lower_rad[i], c.upper_rad[i]
+                )
+                base = np.clip(p["measured"][i], lo, hi)
+                direction = 1 if hi - base >= base - lo else -1
+                require(
+                    p["start"][i] == base
+                    and abs(p["measured"][i] - base) <= TOLERANCE
+                    and p["out"][i] == base + direction * TRAVEL
+                    and lo <= p["out"][i] <= hi,
+                    "Invalid fixture plan",
+                )
+    for key in ("measured", "start", "out"):
+        require(
+            np.max(np.abs(np.subtract(data["preview"][key], data["plan"][key])))
+            <= TOLERANCE,
+            "Fixture pose changed during confirmation",
+        )
+    start, out = (np.array(data["plan"][k]) for k in ("start", "out"))
+    previous = start
+    index = 0
+    writes = np.ones(19, dtype=int)  # Initial hold before individual torque enables.
+    moving = []
+    windows = []
+    settled = []
+
+    def batch(target, retry):
+        nonlocal index, previous, writes
+        require(index < len(rows), "Missing delivery batch")
+        row = rows[index]
+        require(
+            np.array_equal(row["target"], target)
+            and np.array_equal(row["retry"], retry),
+            f"Wrong command at {index}",
+        )
+        require(
+            np.array_equal([s["writes"] for s in row["servos"]], writes),
+            f"Write count mismatch at {index}",
+        )
+        require(
+            np.all(
+                np.abs(np.array([s["position"] for s in row["servos"]]) - start)
+                <= TRAVEL + TOLERANCE
+            ),
+            "Movement outside fixture envelope",
+        )
+        changed = (target != previous) | retry
+        require(len(row["delivery"]) == 3, "Incomplete board record")
+        for role, d in zip(ROLES, row["delivery"]):
+            require(
+                d["sequence"] == index and d["writes"] == changed[groups[role]].sum(),
+                f"Batch mismatch on {role}",
+            )
+            require(
+                row["policy_end_s"] <= d["submit_s"] <= d["start_s"] <= d["finish_s"]
+                and d["finish_s"] - d["submit_s"] <= c.control_period_s,
+                f"Late or invalid batch on {role}",
+            )
+        writes += changed
+        previous = target
+        index += 1
+
+    for stage, goal in enumerate((start, out, start)):
+        if stage:
+            direction = np.sign(goal - previous)
+            windows.append(rows[index : index + TRAVEL])
+            for _ in range(TRAVEL):
+                moving.append(rows[index])
+                batch(previous + direction, np.zeros(19, dtype=bool))
+        retry = np.zeros(19, dtype=bool)
+        for attempt in range(VERIFY_RETRIES + 1):
+            window = rows[index : index + HOLD]
+            for j in range(HOLD):
+                batch(goal, retry if j == 0 else np.zeros(19, dtype=bool))
+            pose = np.zeros(19, dtype=int)
+            for b, indices in enumerate(groups.values()):
+                after = window[0]["delivery"][b]["finish_s"]
+                for i in indices:
+                    samples = {
+                        r["servos"][i]["position_s"]: r["servos"][i]["position"]
+                        for r in window
+                        if r["servos"][i]["position_s"] > after
+                    }
+                    values = list(samples.values())[-STABLE_READINGS:]
+                    require(
+                        len(values) == STABLE_READINGS,
+                        f"Missing fresh replies from {names[i]}",
+                    )
+                    pose[i] = np.median(values)
+                    retry[i] = max(abs(v - goal[i]) for v in values) > TOLERANCE
+            if stage:
+                retry |= direction * (pose - settled[-1]) < TRAVEL - TOLERANCE
+            if not retry.any():
+                require(
+                    np.array_equal(data["settled"][stage], pose),
+                    "Incorrect settled position",
+                )
+                settled.append(pose)
+                break
+            require(attempt < VERIFY_RETRIES, "Insufficient mechanical travel")
+    require(index == len(rows) and len(settled) == 3, "Unexpected end of stroke")
+    legs = groups["left_leg"] + groups["right_leg"]
+    # Never count hold ticks or the gap between the out and return movements.
+    gaps = []
+    for window in windows:
+        stamps = np.array(
+            [[r["servos"][i]["position_s"] for i in legs] for r in window]
+        )
+        delta = np.diff(stamps, axis=0)
+        require(np.all(delta >= 0), "Encoder clock moved backwards")
+        gaps.extend(delta[(delta > 0) & (stamps[:-1] >= window[0]["tick_s"])])
+    require(gaps, "No new encoder samples during stroke")
+    batches = [d for t in moving for d in t["delivery"][:2]]
+    travel = np.sign(out - start)
+    return dict(
+        passed=True,
+        release_verified=True,
+        preflight=preflight,
+        powered=powered,
+        moving_ticks=len(moving),
+        leg_batches=len(batches),
+        retry_writes=int(sum(sum(t["retry"]) for t in rows)),
+        leg_interval_ms=timing_ms(gaps),
+        leg_queue_ms=timing_ms([d["start_s"] - d["submit_s"] for d in batches]),
+        leg_delivery_ms=timing_ms([d["finish_s"] - d["submit_s"] for d in batches]),
+        both_legs_from_tick_ms=timing_ms(
+            [
+                max(d["finish_s"] for d in r["delivery"][:2]) - r["tick_s"]
+                for r in moving
+            ]
+        ),
+        worst_board_delivery_ms=1000
+        * max(d["finish_s"] - d["submit_s"] for r in moving for d in r["delivery"]),
+        travel_units=dict(
+            zip(
+                names,
+                np.stack(
+                    [
+                        travel * (settled[1] - settled[0]),
+                        travel * (settled[1] - settled[2]),
+                    ],
+                    axis=1,
+                ).tolist(),
+            )
+        ),
+    )
+
+
+def main(root):
+    data = json.loads((root / "delivery.json").read_text())
+    contract = PolicyBundle.load(DEFAULT_BUNDLE).contract
+    build = HardwareBuild.load(root / "motors.yml", contract)
+    if not data["passed"]:
+        print(
+            f"Trial failed or cancelled. Arm attempted {data['arm_attempted']}, verified release {data['release_verified']}."
+        )
+        raise SystemExit(data["error"] or data["shutdown_error"] or "Incomplete trial")
+    result = assess(data, contract, build)
+    (root / "summary.json").write_text(
+        json.dumps(result, indent=2, allow_nan=False) + "\n"
+    )
+    print(json.dumps(result, indent=2))
+    print("All 19 delivery strokes verified. General qualification unchanged.")
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]))

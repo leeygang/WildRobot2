@@ -487,6 +487,49 @@ and `io_retries` counts communication retries. The detailed
 Encoder readings show the mechanical response separately. A pass covers
 this small supported motion only. It leaves `timing.qualified` unchanged.
 
+#### Attended Rust delivery test for all 19 servos
+
+Use the [Rust deployment script](../../scripts/deploy_wrdev.sh) first. It builds
+and tests the pinned release in a new Pi directory without accessing hardware.
+The Mac launcher checks the deployment log, source revision, binary and bundle.
+Run this test separately from the Python procedure. It exercises the same
+small stroke, including the previously short-travelling right elbow, ID 42.
+
+1. **With servo power off**, inspect ID 42 for binding and clearance over the
+   entire test range. Do not proceed if that check fails. Secure the torso in
+   a rigid fixture with both feet unloaded. Clear the waist and limbs, support
+   the forearms through release, leave the head at home and keep the physical
+   power cutoff within reach. Stop all other hardware programs.
+2. From Mac Terminal run `bash scripts/qualify_rust_delivery.sh`. Once the
+   mechanical checks are complete, power the boards and servos with torque off.
+   Type `CHECKED` to start the read-only part. The Pi verifies the installed
+   IDs, EEPROM limits, position mode, calibration and torque state. It checks
+   1,500 fresh 50 Hz ticks with inference running before offering movement.
+3. Inspect the displayed initial positions, holds and outward targets.
+   Initial correction is at most 1.2°, followed by up to 2.4° of travel.
+   Type `ARM` only if the entire path is clear. Press Enter to cancel.
+   The Pi rechecks the pose, holds for 1 s, moves one unit per tick for
+   10 ticks, holds 1 s, reverses over 10 ticks, holds 1 s and releases.
+   Each failed hold allows up to three extra one-second holds with only
+   the affected servos receiving the same target again. The actor output
+   never drives the servos. **Cut power immediately on unexpected motion
+   or unverified release.** Do not start a second trial automatically.
+4. Review `results/runtime/rust_delivery/<run>/run.log` and
+   `traces/delivery.json` on the Mac. The
+   [independent verifier](../../wr2/tools/assess_rust_delivery.py) checks the
+   captured feedback, command sequence, measured travel, timestamps and
+   per-servo release results before writing `traces/summary.json`. Delivery
+   timing covers the 20 movement ticks only. A stationary hold and a retry
+   cannot lower the measured write latency. A run interrupted before arming
+   provides no release evidence. Keep `timing.qualified` unchanged.
+
+The [ToddlerBot implementation](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_control/dynamixel_client.cpp)
+uses grouped Dynamixel commands. WR2 has three parallel bus owners issuing
+individual HTD writes. Each board has to complete every command within 20 ms.
+These times measure host-side completion. The three distinct post-write
+readings at each endpoint provide separate evidence of physical travel.
+This trial cannot qualify standing, loaded walking or independent balance.
+
 ### Repeat with 18 moving servos and the right elbow holding home
 
 From the Mac repository root, use the same fixture and cutoff precautions
