@@ -266,6 +266,16 @@ impl Agent<'_> {
                 if elapsed < PERIOD {
                     thread::sleep(Duration::from_secs_f64(PERIOD - elapsed));
                 }
+                if supported {
+                    supported::wait_for_delivery(
+                        || robot.snapshot(),
+                        sequence.context("missing walk submission")?,
+                        submitted,
+                        h,
+                        &self.policy.c,
+                        |event| self.log.event(event),
+                    )?;
+                }
             }
         }
         Ok(())

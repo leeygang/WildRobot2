@@ -2,7 +2,7 @@
 use super::{Mock, Real, RobotBackend, Snapshot, check_snapshot, delivery};
 use crate::{
     agent::{Agent, Mode},
-    config::{Contract, Hardware, Joints, LEGS, digest},
+    config::{Contract, Hardware, Joints, LEGS, PERIOD, ROLES, digest},
     imu::SpiConfig,
     policy::Walk,
     telemetry::Log,
@@ -24,6 +24,56 @@ const MANIFEST: &str = "4143e5c257d71d5eb2cead121e084be8be8232c415547a6efc4870ff
 pub const PREP: usize = 600;
 pub const WALK: usize = 240;
 pub const TOTAL: usize = PREP + WALK + 25 + 100;
+
+// Wait outside the next tick's read/inference budget. Keep checking live
+// feedback while the owners finish, and never queue another pose behind it.
+pub fn wait_for_delivery(
+    mut snapshot: impl FnMut() -> Result<Snapshot>,
+    sequence: u64,
+    submitted: f64,
+    h: &Hardware,
+    c: &Contract,
+    mut emit: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    let mut warned = [false; 3];
+    loop {
+        let feedback = snapshot()?;
+        check_snapshot(&feedback, Some(h), c, true, false)?;
+        let boards = feedback.hardware.context("missing bus feedback")?.delivery;
+        // Publication is atomic. A finished peer has the exact submission time
+        // even if the delayed board has yet to return a completion record.
+        let posted = boards
+            .iter()
+            .flatten()
+            .find(|d| d.sequence == sequence)
+            .map_or(submitted, |d| d.submit_s);
+        let mut complete = true;
+        for (b, delivery) in boards.iter().enumerate() {
+            ensure!(
+                delivery.is_none_or(|d| d.sequence <= sequence),
+                "unexpected delivery sequence"
+            );
+            let done = delivery.filter(|d| d.sequence == sequence);
+            complete &= done.is_some();
+            let end = done.map_or(feedback.observation_time_s, |d| d.finish_s);
+            if !warned[b] && end >= posted + 2. * PERIOD {
+                emit(json!({"event":"delivery_warning","bus":ROLES[b],
+                    "sequence":sequence,"age_ms":(end-posted)*1000.,"completed":done.is_some(),
+                    "time_s":feedback.observation_time_s}))?;
+                warned[b] = true;
+            }
+            ensure!(
+                end < posted + h.timing.command_timeout_s,
+                "{} command watchdog expired",
+                ROLES[b]
+            );
+        }
+        if complete {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_micros(500));
+    }
+}
 
 pub fn expected(index: usize, c: &Contract) -> (&'static str, [f32; 3]) {
     let stage = match index {
@@ -138,6 +188,70 @@ fn evidence(dir: &Path, config: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::robot::safety_tests::setup;
+    use crate::worker::Delivery;
+
+    #[test]
+    fn walk_warns_once_and_resumes_after_right_leg_completes() -> Result<()> {
+        let (c, h, mut snapshot) = setup();
+        let batch = Delivery {
+            sequence: 601,
+            submit_s: 10.,
+            start_s: 10.001,
+            finish_s: 10.005,
+            writes: 6,
+        };
+        let mut times = [10.02, 10.040124, 10.042, 10.046].into_iter();
+        let mut events = vec![];
+        wait_for_delivery(
+            || {
+                let now = times.next().context("waited beyond recovery")?;
+                snapshot.observation_time_s = now;
+                let d = snapshot.hardware.as_mut().unwrap();
+                d.imu.quaternion_s = now;
+                d.imu.gyro_s = now;
+                let right = if now < 10.045 {
+                    Delivery {
+                        sequence: 600,
+                        ..batch
+                    }
+                } else {
+                    Delivery {
+                        finish_s: 10.045,
+                        ..batch
+                    }
+                };
+                d.delivery = [Some(batch), Some(right), Some(batch)];
+                Ok(snapshot)
+            },
+            601,
+            10.0002,
+            &h,
+            &c,
+            |e| {
+                events.push(e);
+                Ok(())
+            },
+        )?;
+        assert_eq!(times.next(), None);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["bus"], "right_leg");
+        assert_eq!(events[0]["sequence"], 601);
+        assert!((events[0]["age_ms"].as_f64().unwrap() - 40.124).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn waiting_keeps_the_watchdog_and_live_feedback_checks() {
+        let (c, h, mut snapshot) = setup();
+        let wait = |s| {
+            wait_for_delivery(|| Ok(s), 0, 9.9, &h, &c, |_| Ok(()))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(wait(snapshot).contains("watchdog"));
+        snapshot.hardware.as_mut().unwrap().servos[13].health[2] = Some(0);
+        assert!(wait(snapshot).contains("unexpected torque"));
+    }
 
     #[test]
     fn fixed_motion_and_actor_window() {
@@ -257,7 +371,7 @@ pub fn run(
             let s = real.snapshot()?;
             check_snapshot(&s, Some(&h), &agent.policy.c, false, false)?;
             real.imu.record();
-            real.buses.record(TOTAL);
+            real.buses.begin_supported_walk(TOTAL);
             real.walk_ready = true;
             attempted = true;
             agent.run(&mut real)

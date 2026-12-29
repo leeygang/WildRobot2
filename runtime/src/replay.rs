@@ -152,6 +152,7 @@ fn jsonl(path: &Path, c: Contract, model: &[u8]) -> Result<()> {
                 index += 1;
             }
             Some("complete") => complete = true,
+            Some("delivery_warning") if bounded => (),
             Some("fault" | "shutdown_fault") => anyhow::bail!("recorded fault: {}", tick["reason"]),
             Some("active" | "disabled") => (),
             _ => anyhow::bail!("invalid recording event"),

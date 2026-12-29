@@ -91,6 +91,23 @@ The dedicated trial checks the saved pose, IMU calibration, servo limits,
 fresh feedback, voltage, temperature, torque, tilt and deadlines.
 The general `timing.qualified` setting remains unchanged.
 
+### Delivery timing during the attended walk
+
+The 20 ms tick is the nominal schedule. **A delivery taking 40 ms
+or longer produces one yellow warning per bus and sequence.** The Pi
+checks live feedback while it waits for all three boards to finish the
+current targets. It takes a fresh observation before advancing the
+policy. A delay extends the trial by the time spent waiting beyond the
+scheduled tick. The Pi never queues catch-up steps or resends the move.
+This follows [ToddlerBot's all-controller wait](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_mch.cpp#L266-L284).
+
+The existing `timing.command_timeout_s` watchdog (100 ms on this robot)
+still bounds an unfinished delivery. A worker fault, stale feedback,
+unsafe motion or a missed control computation deadline can stop the
+trial earlier. The fixture and general runtime retain their own limits.
+If a bus loses communication or torque release is unverified, support
+WR2 and cut motor power. Inspect the bus before another powered trial.
+
 ### 4. Review the evidence
 
 After verified release, support WR2 and turn motor power off. Record whether
@@ -104,6 +121,11 @@ Each `results/runtime/rust_walk/walk_*` directory retains the following.
 * `traces/walk.jsonl` contains stage and tick times, observations, actor
   history, actions, requested and limited targets, mapped encoder targets,
   measured positions and velocities, health, sample ages, misses and timing.
+  A `delivery_warning` event records the affected bus, sequence and observed
+  age. In `summary.json`, `delivery_warnings` reports the actual duration
+  as `delivery_ms` when a completion exists. A null duration indicates
+  an unresolved warning. Use these durations alongside position tracking
+  and torso motion to evaluate the provisional 40 ms threshold.
 * `traces/capture.json` contains the native-rate IMU stream, calibrated
   torso acceleration, gyro and quaternion, each board's batch and per-joint
   host write completion times, and torque-off verification times. A null

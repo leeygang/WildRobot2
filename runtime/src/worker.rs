@@ -74,6 +74,7 @@ struct Batch {
 struct Slot {
     pending: Option<Batch>,
     started: Option<f64>,
+    supported_walk: bool,
     completed: Option<Delivery>,
     // One batch can complete between successive snapshots. Preserve every
     // completion, including the final one, for the bounded walking test.
@@ -87,10 +88,19 @@ impl Slot {
             .started
             .or_else(|| self.pending.filter(|b| !b.arm).map(|b| b.submitted))
         {
-            ensure!(
-                now - t < (2. * PERIOD).min(timeout),
-                "oldest command exceeded delivery deadline"
-            );
+            // The attended walk waits for each sequence before issuing another.
+            // Other owners can queue commands and keep the two-period hard bound.
+            if self.supported_walk {
+                ensure!(
+                    now < t + timeout,
+                    "command watchdog expired during delivery"
+                );
+            } else {
+                ensure!(
+                    now - t < (2. * PERIOD).min(timeout),
+                    "oldest command exceeded delivery deadline"
+                );
+            }
         }
         if let Some(t) = self.last_submit.or(self.armed_at) {
             ensure!(now - t < timeout, "command watchdog expired");
@@ -111,8 +121,9 @@ struct Hub {
 impl Hub {
     fn check(&self, now: f64, timeout: f64) -> Result<()> {
         ensure!(self.fault.is_none(), "worker fault: {:?}", self.fault);
-        for slot in &self.slots {
-            slot.check(now, timeout)?;
+        for (role, slot) in ROLES.iter().zip(&self.slots) {
+            slot.check(now, timeout)
+                .map_err(|e| anyhow::anyhow!("{role}: {e}"))?;
         }
         Ok(())
     }
@@ -265,8 +276,9 @@ impl Workers {
         self.shared.lock().released
     }
 
-    pub fn record(&self, ticks: usize) {
+    pub fn begin_supported_walk(&self, ticks: usize) {
         for slot in &mut self.shared.lock().slots {
+            slot.supported_walk = true;
             slot.trace = Vec::with_capacity(ticks);
         }
     }
@@ -602,6 +614,21 @@ mod tests {
         assert_eq!(f.health[1], Some(12000));
         assert!(f.position(Some(530), 1.05).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn walk_tolerates_two_periods_without_refreshing_the_watchdog() {
+        let mut slot = Slot {
+            supported_walk: true,
+            started: Some(0.),
+            last_submit: Some(0.),
+            ..Default::default()
+        };
+        assert!(slot.check(0.040124, 0.1).is_ok());
+        assert!(slot.check(0.099, 0.1).is_ok());
+        assert!(slot.check(0.100, 0.1).is_err());
+        slot.started = None;
+        assert!(slot.check(0.101, 0.1).is_err());
     }
 
     #[test]

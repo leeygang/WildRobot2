@@ -112,12 +112,16 @@ walking and releases at its step limit. That release can occur mid-stride.
 There is no automatic rearming. Cut power if release cannot be verified.
 
 Every bus owns one serial port, at most one active batch and one pending
-batch. Publication across boards is atomic. The worker checks the oldest
+batch. Publication across boards is atomic. The general runner checks the oldest
 outstanding submission against the shorter of 40 ms and the command timeout.
 A missed or ambiguous write faults the general runner. It does not retry a
 stale movement. The general path requires fresh data for every joint and
 nominal voltage. Software watchdogs cannot protect against power loss, a
 stalled kernel driver or abrupt process termination.
+
+The [attended walk](../docs/design/rust_supported_walk.md#delivery-timing-during-the-attended-walk)
+waits for all boards before advancing to the next pose. A 40 ms delivery
+triggers a warning while the configured command watchdog remains active.
 
 ## Implementation and references
 

@@ -138,9 +138,33 @@ def imu_timeline(samples, off):
         )
 
 
+def delivery_warnings(events, boards):
+    """Keep unresolved warnings on interrupted runs and use actual latency on recovery."""
+    late = {}
+    for e in events:
+        if e["event"] == "delivery_warning":
+            late[e["bus"], e["sequence"]] = dict(
+                bus=e["bus"],
+                sequence=e["sequence"],
+                delivery_ms=None,
+                observed_ms=e["age_ms"],
+            )
+    for role, batches in zip(ROLES, boards, strict=True):
+        for d, _ in batches:
+            key = role, d["sequence"]
+            if key in late or d["finish_s"] >= d["submit_s"] + 0.04:
+                late[key] = dict(
+                    bus=role,
+                    sequence=d["sequence"],
+                    delivery_ms=(d["finish_s"] - d["submit_s"]) * 1000,
+                )
+    return sorted(late.values(), key=lambda w: w["sequence"])
+
+
 def deliveries(ticks, boards, build, c):
     """Account for changed writes only. A completed write is not a position reply."""
     require(len(boards) == 3, "Missing board trace")
+    timeout = build.config["timing"]["command_timeout_s"]
     result, samples = {}, []
     for role, batches in zip(ROLES, boards, strict=True):
         require(len(batches) == len(ticks), f"Incomplete batch log for {role}")
@@ -151,7 +175,7 @@ def deliveries(ticks, boards, build, c):
             require(
                 d["sequence"] == ticks[i]["sequence"] == i
                 and ticks[i]["time_s"] <= d["submit_s"] <= d["start_s"] <= d["finish_s"]
-                and d["finish_s"] - d["submit_s"] < 0.04,
+                and d["finish_s"] < d["submit_s"] + timeout,
                 f"{role} invalid delivery at tick {i}",
             )
             written = [j for j, stamp in enumerate(writes) if stamp is not None]
@@ -262,6 +286,7 @@ def assess(root):
         execution_passed=False,
         release_verified=released,
         errors=errors,
+        delivery_warnings=delivery_warnings(events, capture["bus"]["boards"]),
         ticks=len(ticks),
         actor_manifest=MANIFEST,
         sim_reference="Nominal MJX, normal tempo, 20 ms command delay and 20 ms encoder lag",
@@ -304,7 +329,7 @@ def assess(root):
         )
         report["imu_gap_ms"] = timing_ms(np.diff([a["quaternion_s"] for a in samples]))
     if len(ticks) != len(STAGES) or [
-        e["event"] for e in events if e["event"] != "tick"
+        e["event"] for e in events if e["event"] not in ("tick", "delivery_warning")
     ] != ["start", "complete", "disabled"]:
         errors.append("Incomplete walking sequence")
     if errors:

@@ -37,7 +37,10 @@ def test_pitch_sign_and_alignment_through_return():
 
 def trace():
     motors = [ServoCalibration(n, i, -1, 500) for i, n in enumerate(walk.ROLES)]
-    build = SimpleNamespace(boards={m.name: [m] for m in motors})
+    build = SimpleNamespace(
+        boards={m.name: [m] for m in motors},
+        config={"timing": {"command_timeout_s": 0.1}},
+    )
     c = SimpleNamespace(
         actuator_names=walk.ROLES, command_resolution_rad=np.deg2rad(0.24)
     )
@@ -88,14 +91,39 @@ def test_align_to_completed_writes_and_deduplicate_replies():
     assert result["left_leg"]["tick_to_last_write_ms"]["max"] == pytest.approx(5.0)
 
 
-@pytest.mark.parametrize("fault", ["missing", "late", "sequence", "extra", "clock"])
+def test_delayed_delivery_recovers_and_reports_actual_duration():
+    ticks, boards, build, c = trace()
+    d, _ = boards[1][1]
+    d["finish_s"] = d["submit_s"] + 0.045
+    # The next control tick takes fresh feedback after the slow batch finishes.
+    for i in range(2, len(ticks)):
+        ticks[i]["time_s"] += 0.03
+        for board in boards:
+            for k in ("submit_s", "start_s", "finish_s"):
+                board[i][0][k] += 0.03
+    result, _ = walk.deliveries(ticks, boards, build, c)
+    assert result["right_leg"]["walk_batches_with_writes"] == 2
+    warnings = walk.delivery_warnings([], boards)
+    assert len(warnings) == 1
+    assert warnings[0]["bus"] == "right_leg"
+    assert warnings[0]["sequence"] == 1
+    assert warnings[0]["delivery_ms"] == pytest.approx(45)
+    # Live warning plus a later completion is still only one incident.
+    event = dict(event="delivery_warning", bus="right_leg", sequence=1, age_ms=40.124)
+    assert walk.delivery_warnings([event], boards) == warnings
+    assert walk.delivery_warnings([event], [[], [], []]) == [
+        dict(bus="right_leg", sequence=1, delivery_ms=None, observed_ms=40.124)
+    ]
+
+
+@pytest.mark.parametrize("fault", ["missing", "watchdog", "sequence", "extra", "clock"])
 def test_missing_late_or_mismatched_batches_fail(fault):
     ticks, boards, build, c = trace()
     d, w = boards[0][1]
     if fault == "missing":
         boards[0].pop()
-    elif fault == "late":
-        d["finish_s"] += 0.041
+    elif fault == "watchdog":
+        d["finish_s"] += 0.1
     elif fault == "sequence":
         d["sequence"] = 11
     elif fault == "clock":

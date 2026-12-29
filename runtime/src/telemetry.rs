@@ -62,6 +62,11 @@ impl Log {
             .spawn(move || {
                 let mut stage = "";
                 for record in rx {
+                    if let Record::Event(e) = &record && e["event"] == "delivery_warning" {
+                        eprintln!("\x1b[33mWARNING {} sequence {} reached {:.2} ms (40 ms delivery target). {}\x1b[0m",
+                            e["bus"].as_str().unwrap_or("bus"), e["sequence"], e["age_ms"].as_f64().unwrap_or_default(),
+                            if e["completed"] == true { "Delivered." } else { "Waiting for completion." });
+                    }
                     if let (Record::Tick(tick), Some(boards)) = (&record, &boards) {
                         if tick.state != stage {
                             stage = tick.state;
