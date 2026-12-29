@@ -3,9 +3,7 @@ use crate::{
     config::{Hardware, Motor, PERIOD, ROLES, Units},
     htd::{Bus, HEALTH, POSITION},
 };
-#[cfg(target_os = "linux")]
-use anyhow::Context;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
     sync::{
@@ -69,6 +67,8 @@ struct Batch {
     sequence: u64,
     submitted: f64,
     arm: bool,
+    // Only the fixture test can request a resend of an unchanged hold.
+    retry: Option<[bool; 19]>,
 }
 #[derive(Default)]
 struct Slot {
@@ -99,6 +99,7 @@ impl Slot {
 #[derive(Default)]
 struct Hub {
     readings: [Feedback; 19],
+    released: [bool; 19],
     slots: [Slot; 3],
     fault: Option<String>,
     sequence: u64,
@@ -207,6 +208,7 @@ impl Workers {
                 sequence: 0,
                 submitted: s.now(),
                 arm: true,
+                retry: None,
             };
             for slot in &mut h.slots {
                 slot.pending = Some(batch);
@@ -230,6 +232,36 @@ impl Workers {
     }
 
     pub fn submit(&self, units: Units, expires: f64) -> Result<u64> {
+        self.post(units, expires, None)
+    }
+
+    pub fn fixture_batch(
+        &self,
+        units: Units,
+        expires: f64,
+        retry: [bool; 19],
+    ) -> Result<[Delivery; 3]> {
+        let sequence = self.post(units, expires, Some(retry))?;
+        // Wait before the next submission so even a skipped write has one
+        // unambiguous completion record. Never hold the lock during I/O.
+        self.drain()?;
+        let (_, completed) = self.snapshot()?;
+        let [Some(a), Some(b), Some(c)] = completed else {
+            anyhow::bail!("missing completion on batch {sequence}")
+        };
+        let records = [a, b, c];
+        ensure!(
+            records.iter().all(|d| d.sequence == sequence),
+            "unexpected delivery sequence"
+        );
+        Ok(records)
+    }
+
+    pub fn verified_off(&self) -> [bool; 19] {
+        self.shared.lock().released
+    }
+
+    fn post(&self, units: Units, expires: f64, retry: Option<[bool; 19]>) -> Result<u64> {
         let s = &self.shared;
         loop {
             {
@@ -251,6 +283,7 @@ impl Workers {
                         submitted: now,
                         sequence: h.sequence,
                         arm: false,
+                        retry,
                     };
                     for slot in &mut h.slots {
                         slot.pending = Some(batch);
@@ -301,7 +334,7 @@ impl Drop for Workers {
     }
 }
 
-fn release(bus: &mut impl Bus, motors: &[Motor]) -> Result<()> {
+fn release(bus: &mut impl Bus, motors: &[Motor], s: &Shared) -> Result<()> {
     let mut pending = [true; 7];
     for attempt in 0..4 {
         if attempt > 0 {
@@ -316,6 +349,7 @@ fn release(bus: &mut impl Bus, motors: &[Motor]) -> Result<()> {
         for (i, m) in motors.iter().enumerate() {
             if pending[i] && matches!(bus.read_field(m.id, 32), Ok(Some(0))) {
                 pending[i] = false;
+                s.lock().released[m.index] = true;
             }
         }
         if !pending[..motors.len()].contains(&true) {
@@ -392,7 +426,7 @@ fn owner(
 ) -> Result<()> {
     let mut touched = false;
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-        let mut sent = [None; 19];
+        let mut sent: [Option<u16>; 19] = [None; 19];
         let (mut cursor, mut field, mut skips) = (0, 0, 0);
         let mut next_health = 0.;
         let (mut encoder_misses, mut health_misses) = (0, 0);
@@ -413,10 +447,30 @@ fn owner(
                         return Ok(());
                     }
                     let units = batch.units[m.index];
-                    if !batch.arm {
+                    if batch.arm {
+                        ensure!(
+                            s.now() - batch.submitted < s.timeout,
+                            "arming hold expired on {}",
+                            ROLES[b]
+                        );
+                    } else {
                         s.lock().slots[b].check(s.now(), s.timeout)?;
                     }
-                    if batch.arm || sent[m.index] != Some(units) {
+                    let resend = batch.retry.is_some_and(|retry| retry[m.index]);
+                    if batch.retry.is_some() {
+                        let prior = sent[m.index].context("fixture command before initial hold")?;
+                        ensure!(
+                            s.now() - batch.submitted < PERIOD,
+                            "late fixture batch on {}",
+                            ROLES[b]
+                        );
+                        ensure!(
+                            prior.abs_diff(units) <= 1 && (!resend || units == prior),
+                            "invalid fixture movement on ID {}",
+                            m.id
+                        );
+                    }
+                    if batch.arm || resend || sent[m.index] != Some(units) {
                         touched = true;
                         bus.move_to(m.id, units)?;
                         s.lock().readings[m.index].writes += 1;
@@ -424,7 +478,10 @@ fn owner(
                         writes += 1;
                     }
                     if batch.arm {
-                        ensure!(!s.stopped(), "arming interrupted");
+                        ensure!(
+                            !s.stopped() && s.now() - batch.submitted < s.timeout,
+                            "arming interrupted or expired"
+                        );
                         bus.torque(m.id, true)?;
                         ensure!(
                             bus.read_field(m.id, 32)? == Some(1),
@@ -495,7 +552,7 @@ fn owner(
         s.fail(format!("{}: {e}", ROLES[b]));
     }
     if touched {
-        release(&mut bus, motors)?;
+        release(&mut bus, motors, s)?;
     }
     run
 }
@@ -530,6 +587,7 @@ mod tests {
                 submitted: 0.02,
                 arm: false,
                 sequence: 1,
+                retry: None,
             }),
             last_submit: Some(0.02),
             ..Default::default()
@@ -606,7 +664,9 @@ mod tests {
     fn silent_servo_does_not_block_first_release_of_its_peers() {
         let mut bus = bus();
         bus.silent = true;
-        assert!(release(&mut bus, &motors()).is_err());
+        let state = shared();
+        assert!(release(&mut bus, &motors(), &state).is_err());
+        assert_eq!(&state.lock().released[..2], &[false, true]);
         let e = bus.events.lock().unwrap();
         assert_eq!(&e[..4], &[(10, 0), (11, 0), (10, 32), (11, 32)]);
         assert_eq!(e.iter().filter(|&&v| v == (10, 0)).count(), 4);
@@ -623,6 +683,7 @@ mod tests {
             submitted: 0.,
             arm: true,
             sequence: 0,
+            retry: None,
         });
         assert!(owner(bus, &s, 0, &motors(), 1., 0.07).is_err());
         assert!(s.stopped());
@@ -645,6 +706,7 @@ mod tests {
             submitted: 0.,
             arm: true,
             sequence: 0,
+            retry: None,
         });
         let error = owner(bus, &s, 0, &motors(), 1., 0.07).unwrap_err();
         assert!(error.to_string().contains("watchdog"));
@@ -670,6 +732,48 @@ mod tests {
         t.join().unwrap()?;
         assert_eq!(s.lock().readings[1].position, Some(500));
         assert!(e.lock().unwrap().iter().all(|v| v.1 == 32));
+        Ok(())
+    }
+
+    #[test]
+    fn fixture_retries_only_the_requested_joint_and_verifies_release() -> Result<()> {
+        let mut workers = Workers {
+            shared: shared(),
+            threads: Vec::new(),
+        };
+        workers.shared.timeout = 1.;
+        let mut events = Vec::new();
+        for b in 0..3 {
+            let state = workers.shared.clone();
+            let bus = bus();
+            events.push(bus.events.clone());
+            let mut group = motors();
+            for m in &mut group {
+                m.index += b * 2;
+            }
+            workers.threads.push(thread::spawn(move || {
+                owner(bus, &state, b, &group, 1., 0.07)
+            }));
+        }
+        workers.arm([500; 19])?;
+        let movement = workers.fixture_batch([501; 19], workers.shared.now() + 0.1, [false; 19])?;
+        assert_eq!(movement.map(|b| b.writes), [2, 2, 2]);
+        let mut retry = [false; 19];
+        retry[3] = true;
+        let batches = workers.fixture_batch([501; 19], workers.shared.now() + 0.1, retry)?;
+        assert_eq!(batches.map(|b| b.writes), [0, 1, 0]);
+        assert_eq!(batches.map(|b| b.sequence), [1; 3]);
+        workers.close()?;
+        assert_eq!(workers.verified_off()[..6], [true; 6]);
+        assert_eq!(
+            events[1]
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&e| e == (11, 1))
+                .count(),
+            3
+        );
         Ok(())
     }
 }

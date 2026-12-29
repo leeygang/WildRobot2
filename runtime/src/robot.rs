@@ -1,4 +1,5 @@
 //! Hardware observation, command validation and the ideal-following mock.
+pub mod delivery;
 use crate::{
     config::{Contract, Hardware, Joints, PERIOD, ROLES, Units},
     imu::{Imu, Sample, multiply},
@@ -114,6 +115,18 @@ impl<'a> Real<'a> {
             read_only || h.timing.qualified && h.imu.calibrated(h.spi),
             "hardware timing or IMU unqualified"
         );
+        Self::connect(h, c, origin, stop, read_only)
+    }
+
+    // The delivery fixture must establish the timing evidence before general
+    // arming is possible. Keep access private to this module and its test.
+    fn connect(
+        h: &'a Hardware,
+        c: &Contract,
+        origin: Instant,
+        stop: Arc<AtomicBool>,
+        read_only: bool,
+    ) -> Result<Self> {
         let imu = Imu::open(h.imu.clone(), h.spi, origin, stop.clone())?;
         let buses = Workers::open(h, origin, stop, read_only)?;
         Ok(Self {
@@ -357,7 +370,7 @@ mod safety_tests {
     use super::*;
     use crate::config::{Motor, Timing, fixture};
 
-    fn setup() -> (Contract, Hardware, Snapshot) {
+    pub(super) fn setup() -> (Contract, Hardware, Snapshot) {
         let c = fixture();
         let mut buses: [Vec<Motor>; 3] = Default::default();
         for i in 0..19 {

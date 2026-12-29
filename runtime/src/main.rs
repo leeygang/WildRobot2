@@ -34,6 +34,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Task {
+    /// Attended 19-servo fixture test. Performs its own 1,500-tick preflight.
+    Delivery {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        hardware_config: PathBuf,
+        #[arg(long)]
+        report: PathBuf,
+        /// Request the fixed, powered stroke. Requires a second confirmation on the fixture.
+        #[arg(long, required = true)]
+        armed: bool,
+    },
     /// Run one bounded trial. Select exactly one of --dry-run, --read-only or --armed.
     Run {
         #[arg(long)]
@@ -100,12 +112,33 @@ enum Tempo {
 fn main() -> Result<()> {
     let task = Cli::parse().task;
     let bundle = match &task {
-        Task::Run { bundle, .. } | Task::Qualify { bundle, .. } | Task::Replay { bundle, .. } => {
-            bundle
-        }
+        Task::Run { bundle, .. }
+        | Task::Qualify { bundle, .. }
+        | Task::Replay { bundle, .. }
+        | Task::Delivery { bundle, .. } => bundle,
     };
     let (contract, model) = Contract::load(bundle)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "linux")]
+    {
+        let signal = stop.clone();
+        ctrlc::set_handler(move || signal.store(true, Ordering::Release))?;
+    }
     let (config, live, mode, command, steps, tempo, delay, log) = match task {
+        Task::Delivery {
+            hardware_config,
+            report,
+            armed,
+            ..
+        } => {
+            ensure!(
+                armed && io::stdin().is_terminal(),
+                "delivery requires --armed and an attended terminal"
+            );
+            let hardware = Hardware::load(&hardware_config, &contract)?;
+            let policy = Walk::new(contract, &model, 0, 1)?;
+            return robot::delivery::run(&hardware, policy, stop, &report);
+        }
         Task::Replay { session, .. } => return replay::run(&session, contract, &model),
         Task::Run {
             dry_run,
@@ -224,12 +257,6 @@ fn main() -> Result<()> {
         None
     };
     let policy = Walk::new(contract, &model, delay, tempo)?;
-    let stop = Arc::new(AtomicBool::new(false));
-    #[cfg(target_os = "linux")]
-    {
-        let signal = stop.clone();
-        ctrlc::set_handler(move || signal.store(true, Ordering::Release))?;
-    }
     if let Some(h) = hardware
         && mode != Mode::ReadOnly
     {

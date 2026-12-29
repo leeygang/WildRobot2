@@ -91,6 +91,10 @@ mod device {
                 lo < hi && hi <= 1000 && lo <= m.low && m.high <= hi,
                 "command envelope exceeds installed travel on {id}"
             );
+            ensure!(
+                (lo..=hi).contains(&(query(POSITION)? as u16)),
+                "position outside installed travel on {id}"
+            );
             let v = query(23)?;
             let (low, high) = (v as u16, (v >> 16) as u16);
             ensure!(
