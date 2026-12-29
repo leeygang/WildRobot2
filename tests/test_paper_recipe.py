@@ -1120,6 +1120,29 @@ def test_settled_window_excludes_initial_stance_and_both_stop_transients():
     assert not jp.any(settled & groups[:, GROUPS.index("stop")])
 
 
+def test_restart_speed_uses_one_complete_second_after_the_second_start():
+    scale = load_training_config(
+        CONFIG.with_name("ppo_walking_pitch10_phase.yaml")
+    ).environment.normalization_scale
+    steps = jp.arange(round(1000 * scale))
+    forward = jp.asarray([0.06 * scale, 0.0])
+    restart = GROUPS.index("restart_1s")
+    for target, transitions in ((forward, True), (forward, False), (jp.zeros(2), True)):
+        masks = jax.vmap(lambda i: command_and_groups(i, target, transitions, scale)[1])(steps)
+        expected = np.arange(498, 548) if transitions and target[0] else []
+        np.testing.assert_array_equal(np.flatnonzero(masks[:, restart]), expected)
+
+    counts = np.zeros((3, len(GROUPS)), dtype=int)
+    sums = np.zeros((3, len(GROUPS), len(MEASUREMENTS)))
+    counts[:, restart] = [50, 49, 0]
+    sums[:, restart, MEASUREMENTS.index("reference_velocity_x_m_s")] = [-0.5, 4.9, 0]
+    groups, episodes = summarize(sums, counts)
+    assert groups["restart_1s"]["episode_count"] == 1
+    assert groups["restart_1s"]["sample_count"] == 50
+    assert groups["restart_1s"]["reference_velocity_x_m_s"]["mean"] == pytest.approx(-0.01)
+    assert episodes["restart_1s"]["reference_velocity_x_m_s"] == [-0.01, None, None]
+
+
 def test_walk_stop_selection_rejects_marching_at_rest_and_preserves_xy_ranking():
     scale = 0.8306033601851704
     conditions = []
@@ -1159,6 +1182,15 @@ def test_walk_stop_selection_rejects_marching_at_rest_and_preserves_xy_ranking()
     assert summary["eligible"] and summary["selection_failures"] == []
     assert summary["selection_error_m_s"] == pytest.approx(0.03)
     assert summary["episodes"] == 17 * 128
+    restart_case = next(c for c in conditions if c["name"] == "forward_006_transitions")
+    restart_case["groups"]["restart_1s"]["reference_velocity_x_m_s"]["mean"] = -0.01
+    restart_case["groups"]["restart_1s"]["episode_count"] = 127
+    diagnostic = selection_summary(report, "paper_walk_stop")
+    assert diagnostic["forward_006_restart_1s_velocity_m_s"] == -0.01
+    assert diagnostic["forward_006_restart_1s_episodes"] == 127
+    assert diagnostic["eligible"] and diagnostic["selection_error_m_s"] == summary["selection_error_m_s"]
+    del restart_case["groups"]["restart_1s"]
+    assert selection_summary(report, "paper_walk_stop")["eligible"]
     for name, group, key, value in [
         ("standing", "standing", "double_support_fraction", 0.05),
         ("left_transitions", "settled", "double_support_fraction", 0.5),

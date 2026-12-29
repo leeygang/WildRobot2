@@ -40,7 +40,8 @@ WALK_STOP_CONDITIONS = CONDITIONS + (
     ("forward_006", (0.06, 0.0), False),
     ("forward_006_transitions", (0.06, 0.0), True),
 )
-GROUPS = ("all", "standing", "walking", "start", "stop", "settled")
+GROUPS = ("all", "standing", "walking", "start", "stop", "settled", "restart_1s")
+RESTART_TICKS = 50  # One physical second at WR2's 50 Hz control rate.
 MEASUREMENTS = (
     "velocity_x_m_s",
     "velocity_y_m_s",
@@ -95,7 +96,8 @@ def command_and_groups(step, target, transitions, scale=1.0):
     command = jp.concatenate([jp.where(walking, target, jp.zeros(2)), jp.zeros(1)])
     # Do not let the initial stance or the stop transient mask continued steps.
     settled = transitions & moving & (step >= b) & ~walking & ~stop
-    return command, jp.asarray([True, ~walking, walking, start, stop, settled])
+    restart = transitions & walking & (step >= c) & (step < c + RESTART_TICKS)
+    return command, jp.asarray([True, ~walking, walking, start, stop, settled, restart])
 
 
 def set_command(state, command, scale, *, zero_phase_at_rest=False):
@@ -118,7 +120,8 @@ def summarize(sums, counts):
     air_index = MEASUREMENTS.index("air_time_credit_s")
     for group_index, name in enumerate(GROUPS):
         count = counts[:, group_index]
-        eligible = count > 0
+        # Keep interrupted restarts in the fall counts, outside the one-second mean.
+        eligible = count == RESTART_TICKS if name == "restart_1s" else count > 0
         mean = np.divide(
             sums[:, group_index],
             count[:, None],
@@ -135,7 +138,7 @@ def summarize(sums, counts):
             out=np.zeros_like(reference_count), where=reference_count > 0,
         )
         groups[name] = {
-            "sample_count": int(count.sum()),
+            "sample_count": int(count[eligible].sum()),
             "episode_count": int(eligible.sum()),
         }
         per_episode[name] = {"sample_count": count.tolist()}
@@ -359,8 +362,9 @@ class PaperEvaluator:
                 }
             )
         return {
-            "schema_version": 5,
+            "schema_version": 6,
             "zero_phase_at_rest": self.zero_phase_at_rest,
+            "restart_1s_rule": "first 50 ticks of the second moving segment, complete windows only",
             "settled_rule": "zero command after each walking segment, excluding the initial stance and the stop window",
             "seed": self.seed,
             "normalization_scale": self.scale,
@@ -416,6 +420,7 @@ def _walk_stop_checks(conditions, scale, heading):
     forward = mean("forward_006", "walking", "reference_velocity_x_m_s")
     forward_heading = mean("forward_006", "walking", "heading_error_abs_rad")
     forward_pitch = mean("forward_006", "walking", "torso_pitch_rad")
+    restart = by_name["forward_006_transitions"].get("groups", {}).get("restart_1s", {})
     stops = [("standing", "standing")] + [
         (name, "settled") for name, _, transition in WALK_STOP_CONDITIONS if transition
     ]
@@ -441,6 +446,8 @@ def _walk_stop_checks(conditions, scale, heading):
         failed.append("residual speed")
     return dict(
         forward_006_velocity_m_s=forward,
+        forward_006_restart_1s_velocity_m_s=restart.get("reference_velocity_x_m_s", {}).get("mean"),
+        forward_006_restart_1s_episodes=restart.get("episode_count"),
         forward_006_heading_error_rad=forward_heading,
         forward_006_pitch_rad=forward_pitch,
         minimum_standing_and_settled_double_support=min(support),

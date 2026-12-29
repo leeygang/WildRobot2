@@ -84,24 +84,40 @@ The phase period is 0.60 s.
 
 ## Continue on the Linux GPU
 
-Start in the checkout or extracted package containing the checkpoint.
-The [v0.43.0 recipe](../../wr2/locomotion/configs/ppo_walking_pitch10_phase.yaml)
-keeps the parent reward, action mapping, optimizer settings and seed.
+Use the [launcher](../../scripts/train_pitch10_phase.sh) in a checkout with
+the original results, or extract the self-contained training archive on Linux.
+The archive includes the standing pose and Brax checkpoint at step 200,017,920.
+It runs independently of an existing checkout.
 
 ```bash
-parent=results/wr2_walking/wr2_pitch10_stop_from160m_20261228_131150_seed3/checkpoints/000200017920
-uv run --locked --python 3.10 --extra training python -u -m wr2.locomotion.train \
-  --config wr2/locomotion/configs/ppo_walking_pitch10_phase.yaml \
-  --restore-checkpoint "$parent"
+tar -xzf wr2-phase-linux.tar.gz
+cd wr2-phase-linux
+bash scripts/train_pitch10_phase.sh
 ```
 
+The [v0.43.0 recipe](../../wr2/locomotion/configs/ppo_walking_pitch10_phase.yaml)
+keeps the parent reward, action mapping, optimizer settings and seed.
 Append `--smoke --smoke-steps 128` for a restore check. The full command
 restores actor, critic and normalization state with a fresh optimizer.
 It requests another 200M transitions, 1,024 environments and 16 evaluations,
-including the initial checkpoint. Compare every eligible intermediate
-checkpoint against step zero on held-out seed 22102. Keep the parent if the
-candidate loses tracking or stopping quality. Review the push, restart and
-turn results separately before any deployment decision.
+including the initial checkpoint. The trainer creates a new
+`results/wr2_walking/wr2_pitch10_phase_*_seed3` directory.
+
+## Compare starts and stops
+
+Use the step-zero evaluation as the baseline with the new input convention.
+In `paper_evaluation_history.jsonl`, compare `forward_006_restart_1s_velocity_m_s`
+and `forward_006_restart_1s_episodes` alongside the standing and stopping
+metrics for each checkpoint. This measures signed forward speed along the
+desired heading on ticks 498–547 of the 4.98 cm/s transition test. Only
+episodes completing all 50 ticks contribute. Falls remain in the full
+episode counts. The restart measurement leaves checkpoint selection unchanged.
+
+Check the chosen candidate against step zero on held-out seed 22102.
+Review `paper_push_evaluation_history.jsonl` separately. The training
+recipe keeps simulated pushes off. The push benchmark uses the scaled
+ToddlerBot disturbances. Keep the parent if tracking or stopping regresses,
+and check half-tempo restarts and yaw-only turns before deployment.
 
 ## Export for offline comparison
 

@@ -738,6 +738,8 @@ def train(args: argparse.Namespace, training_config: TrainingConfig) -> None:
                     print(
                         f"  Walk/stop eligible={summary['eligible']} "
                         f"forward={summary.get('forward_006_velocity_m_s')}m/s "
+                        f"restart 1s={summary.get('forward_006_restart_1s_velocity_m_s')}m/s "
+                        f"(n={summary.get('forward_006_restart_1s_episodes')}) "
                         f"min double support={summary.get('minimum_standing_and_settled_double_support')} "
                         f"max residual speed={summary.get('maximum_standing_and_settled_speed_m_s')}m/s "
                         f"checks={summary['selection_failures']}", flush=True,
