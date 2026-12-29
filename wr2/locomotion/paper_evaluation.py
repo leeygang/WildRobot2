@@ -1,4 +1,4 @@
-"""Per-episode WR2 comparison using the completed TB control's 15 conditions.
+"""Per-episode WR2 comparison using TB's 15 conditions and optional WR2 trials.
 
 Selection draws are fixed at seed 12102; confirmation uses new draws (22102).
 Native rewards and mixed episode errors are not checkpoint selection metrics.
@@ -12,7 +12,9 @@ import jax.numpy as jp
 import numpy as np
 from brax.envs.wrappers.training import DomainRandomizationVmapWrapper
 
-from wr2.locomotion.walking_env import _inverse_rotate_vector, torso_heading
+from wr2.locomotion.walking_env import (
+    _inverse_rotate_vector, actor_phase_at_command, heading_quaternion, torso_euler, torso_heading,
+)
 
 
 CONDITIONS = (
@@ -32,7 +34,14 @@ CONDITIONS = (
     ("right_transitions", (0.0, -0.05), True),
     ("left_transitions", (0.0, 0.05), True),
 )
-GROUPS = ("all", "standing", "walking", "start", "stop")
+# Keep the original ten-command tracking comparison and add the speed
+# used by the supported walk as separate selection checks.
+WALK_STOP_CONDITIONS = CONDITIONS + (
+    ("forward_006", (0.06, 0.0), False),
+    ("forward_006_transitions", (0.06, 0.0), True),
+)
+GROUPS = ("all", "standing", "walking", "start", "stop", "settled", "restart_1s")
+RESTART_TICKS = 50  # One physical second at WR2's 50 Hz control rate.
 MEASUREMENTS = (
     "velocity_x_m_s",
     "velocity_y_m_s",
@@ -62,6 +71,7 @@ MEASUREMENTS = (
     "reference_velocity_y_m_s",
     "reference_xy_error_m_s",
     "heading_error_abs_rad",
+    "torso_pitch_rad",
 )
 
 
@@ -84,18 +94,22 @@ def command_and_groups(step, target, transitions, scale=1.0):
         & (((step >= b) & (step < b + window)) | ((step >= d) & (step < d + window)))
     )
     command = jp.concatenate([jp.where(walking, target, jp.zeros(2)), jp.zeros(1)])
-    return command, jp.asarray([True, ~walking, walking, start, stop])
+    # Do not let the initial stance or the stop transient mask continued steps.
+    settled = transitions & moving & (step >= b) & ~walking & ~stop
+    restart = transitions & walking & (step >= c) & (step < c + RESTART_TICKS)
+    return command, jp.asarray([True, ~walking, walking, start, stop, settled, restart])
 
 
-def set_command(state, command, scale):
+def set_command(state, command, scale, *, zero_phase_at_rest=False):
     """Keep native noisy history and replace the current frame's command."""
     observed = command * jp.asarray([1 / scale, 1 / scale, scale])
-    return state.replace(
-        info={**state.info, "command": command},
-        obs={
-            name: value.at[..., 2:5].set(observed) for name, value in state.obs.items()
-        },
-    )
+    obs = {name: value.at[..., 2:5].set(observed) for name, value in state.obs.items()}
+    if zero_phase_at_rest:
+        # The actor may have been at rest when this frame was built. Restore
+        # the current phase from the critic on the very first restart tick.
+        pair = actor_phase_at_command(obs["privileged_state"][..., :2], command)
+        obs["state"] = obs["state"].at[..., :2].set(pair)
+    return state.replace(info={**state.info, "command": command}, obs=obs)
 
 
 def summarize(sums, counts):
@@ -106,7 +120,8 @@ def summarize(sums, counts):
     air_index = MEASUREMENTS.index("air_time_credit_s")
     for group_index, name in enumerate(GROUPS):
         count = counts[:, group_index]
-        eligible = count > 0
+        # Keep interrupted restarts in the fall counts, outside the one-second mean.
+        eligible = count == RESTART_TICKS if name == "restart_1s" else count > 0
         mean = np.divide(
             sums[:, group_index],
             count[:, None],
@@ -123,7 +138,7 @@ def summarize(sums, counts):
             out=np.zeros_like(reference_count), where=reference_count > 0,
         )
         groups[name] = {
-            "sample_count": int(count.sum()),
+            "sample_count": int(count[eligible].sum()),
             "episode_count": int(eligible.sum()),
         }
         per_episode[name] = {"sample_count": count.tolist()}
@@ -169,8 +184,11 @@ class PaperEvaluator:
         *,
         engineering_horizon=False,
         pushes=None,
+        selection_metric="paper_xy_error",
     ):
         env = copy.copy(env)
+        self.conditions = WALK_STOP_CONDITIONS if selection_metric == "paper_walk_stop" else CONDITIONS
+        self.zero_phase_at_rest = env.config.zero_phase_at_rest
         self.scale = env.config.normalization_scale
         self.schedule_scale = 1.0 if engineering_horizon else self.scale
         self.episode_length = round(1000 * self.schedule_scale)
@@ -226,10 +244,7 @@ class PaperEvaluator:
         )
         # Every condition has zero yaw command, including transitions.
         reference_heading = jax.vmap(torso_heading)(state.pipeline_state.x.rot[:, self.root])
-        reference_quat = jp.stack([
-            jp.cos(reference_heading / 2), jp.zeros(self.num_envs),
-            jp.zeros(self.num_envs), jp.sin(reference_heading / 2),
-        ], axis=1)
+        reference_quat = jax.vmap(heading_quaternion)(reference_heading)
         alive = jp.ones(self.num_envs, dtype=jp.bool_)
         lengths = jp.zeros(self.num_envs, dtype=jp.int32)
         falls, nonfinite = jp.zeros_like(alive), jp.zeros_like(alive)
@@ -242,7 +257,7 @@ class PaperEvaluator:
                 index, target, transitions, self.schedule_scale
             )
             commands = jp.broadcast_to(command, (self.num_envs, 3))
-            state = set_command(state, commands, self.scale)
+            state = set_command(state, commands, self.scale, zero_phase_at_rest=self.zero_phase_at_rest)
             action, _ = policy(state.obs, self.key)
             next_state = self.env.step(state, action)
             p, m = next_state.pipeline_state, next_state.metrics
@@ -283,6 +298,7 @@ class PaperEvaluator:
                     reference_velocity[:, 1],
                     jp.linalg.norm(reference_velocity[:, :2] - commands[:, :2], axis=1),
                     jp.abs(jp.arctan2(jp.sin(heading_error), jp.cos(heading_error))),
+                    jax.vmap(torso_euler)(p.x.rot[:, self.root])[:, 1],
                 ],
                 axis=1,
             )
@@ -321,7 +337,7 @@ class PaperEvaluator:
 
     def evaluate(self, params):
         conditions = []
-        for name, target, transitions in CONDITIONS:
+        for name, target, transitions in self.conditions:
             physical_target = np.asarray(target) * self.scale
             lengths, falls, nonfinite, counts, sums = jax.device_get(
                 self._run(params, jp.asarray(physical_target), jp.asarray(transitions))
@@ -346,7 +362,10 @@ class PaperEvaluator:
                 }
             )
         return {
-            "schema_version": 4,
+            "schema_version": 6,
+            "zero_phase_at_rest": self.zero_phase_at_rest,
+            "restart_1s_rule": "first 50 ticks of the second moving segment, complete windows only",
+            "settled_rule": "zero command after each walking segment, excluding the initial stance and the stop window",
             "seed": self.seed,
             "normalization_scale": self.scale,
             "com_height_m": self.com_height,
@@ -356,6 +375,7 @@ class PaperEvaluator:
             "measurement_sampling": "end_of_control_step",
             "reference_velocity_frame": "initial desired heading; all conditions command zero yaw; native cached torso velocity",
             "heading_error_rule": "mean absolute wrapped cached torso yaw minus initial desired heading, radians",
+            "torso_pitch_rule": "mean signed torso pitch relative to gravity, radians, forward positive",
             "support_contact_rule": "summed upward floor/foot force",
             "support_contact_force_threshold_n": self.env.config.contact_force_threshold_n,
             "reference_double_support_match_rule": "per-episode matched/reference double-support ticks; null without reference double support",
@@ -385,34 +405,99 @@ class PaperEvaluator:
         }
 
 
-def selection_summary(report, metric="paper_xy_error"):
-    """Finite, <=1% falls; minimize per-episode walking error within that gate.
+def _walk_stop_checks(conditions, scale, heading):
+    """Screen for a real walk and a quiet stop before ranking by tracking."""
+    by_name = {c["name"]: c for c in conditions}
+    if len(conditions) != len(WALK_STOP_CONDITIONS) or any(
+        name not in by_name or by_name[name]["transitions"] != transition
+        for name, _, transition in WALK_STOP_CONDITIONS
+    ):
+        return {"selection_failures": ["incomplete walk/stop suite"]}
 
-    This selects a candidate for held-out confirmation, not a claim of TB parity.
-    """
+    def mean(name, group, key):
+        return by_name[name].get("groups", {}).get(group, {}).get(key, {}).get("mean")
+
+    forward = mean("forward_006", "walking", "reference_velocity_x_m_s")
+    forward_heading = mean("forward_006", "walking", "heading_error_abs_rad")
+    forward_pitch = mean("forward_006", "walking", "torso_pitch_rad")
+    restart = by_name["forward_006_transitions"].get("groups", {}).get("restart_1s", {})
+    stops = [("standing", "standing")] + [
+        (name, "settled") for name, _, transition in WALK_STOP_CONDITIONS if transition
+    ]
+    support = [mean(name, group, "double_support_fraction") for name, group in stops]
+    # Commands here are zero, so horizontal tracking error is residual speed.
+    speed = [mean(name, group, "reference_xy_error_m_s") for name, group in stops]
+    values = [heading, forward, forward_heading, forward_pitch, *support, *speed]
+    if any(v is None or not np.isfinite(v) for v in values):
+        return {"selection_failures": ["missing walk/stop measurements"]}
+    # Provisional WR2 screening limits, in TB speed units before scaling.
+    # Require at least half the requested forward speed and residual motion
+    # below half the slowest fixed command (0.05). See wr2_pitch10_stop.md.
+    failed = []
+    if forward < 0.5 * 0.06 * scale:
+        failed.append("insufficient forward progress")
+    if forward_pitch <= 0:
+        failed.append("no forward lean")
+    if max(heading, forward_heading) > 0.10:
+        failed.append("heading error")
+    if min(support) <= 0.5:
+        failed.append("insufficient double support")
+    if max(speed) > 0.025 * scale:
+        failed.append("residual speed")
+    return dict(
+        forward_006_velocity_m_s=forward,
+        forward_006_restart_1s_velocity_m_s=restart.get("reference_velocity_x_m_s", {}).get("mean"),
+        forward_006_restart_1s_episodes=restart.get("episode_count"),
+        forward_006_heading_error_rad=forward_heading,
+        forward_006_pitch_rad=forward_pitch,
+        minimum_standing_and_settled_double_support=min(support),
+        maximum_standing_and_settled_speed_m_s=max(speed),
+        selection_failures=failed,
+    )
+
+
+def selection_summary(report, metric="paper_xy_error"):
+    """Rank eligible candidates for held-out confirmation on the ten fixed commands."""
     conditions = report["conditions"]
     episodes = sum(c["episodes"] for c in conditions)
     falls = sum(c["fall_count"] for c in conditions)
     nonfinite = sum(c["nonfinite_count"] for c in conditions)
-    if metric not in {"paper_xy_error", "paper_reference_xy_error"}:
+    walk_stop = metric == "paper_walk_stop"
+    if metric not in {"paper_xy_error", "paper_reference_xy_error", "paper_walk_stop"}:
         raise ValueError(f"Unknown Paper selection metric: {metric}")
 
     def average(name):
-        values = [v for c in conditions if not c["transitions"]
-                  for v in c["per_episode"]["walking"].get(name, []) if v is not None]
+        values = [
+            v
+            for c in conditions
+            if not c["transitions"] and c.get("name") != "forward_006"
+            for v in c["per_episode"]["walking"].get(name, [])
+            if v is not None
+        ]
         return float(np.mean(values)) if values else None
 
     error = average("xy_error_m_s")
     reference_error = average("reference_xy_error_m_s")
-    selected_error = reference_error if metric == "paper_reference_xy_error" else error
-    complete = len(conditions) == len(CONDITIONS)
+    heading = average("heading_error_abs_rad")
+    selected_error = error if metric == "paper_xy_error" else reference_error
+    checks = (
+        _walk_stop_checks(conditions, report["normalization_scale"], heading)
+        if walk_stop
+        else {}
+    )
+    complete = len(conditions) == len(WALK_STOP_CONDITIONS if walk_stop else CONDITIONS)
     eligible = (
-        complete and nonfinite == 0 and falls / episodes <= 0.01 and selected_error is not None
+        complete
+        and episodes > 0
+        and nonfinite == 0
+        and falls / episodes <= 0.01
+        and selected_error is not None
+        and not checks.get("selection_failures")
     )
     return {
         "episodes": episodes,
         "fall_count": falls,
-        "fall_fraction": falls / episodes,
+        "fall_fraction": falls / episodes if episodes else None,
         "nonfinite_count": nonfinite,
         "walking_xy_error_m_s": error,
         "walking_xy_error_TB_equivalent_m_s": None
@@ -423,8 +508,10 @@ def selection_summary(report, metric="paper_xy_error"):
         else error / report["froude_velocity_m_s"],
         "walking_reference_xy_error_m_s": reference_error,
         "walking_reference_xy_error_TB_equivalent_m_s": None
-        if reference_error is None else reference_error / report["normalization_scale"],
-        "walking_heading_error_abs_rad": average("heading_error_abs_rad"),
+        if reference_error is None
+        else reference_error / report["normalization_scale"],
+        "walking_heading_error_abs_rad": heading,
+        **checks,
         "selection_metric": metric,
         "selection_error_m_s": selected_error,
         "tracking_scope": "ten_fixed_nonzero_conditions_per_episode",

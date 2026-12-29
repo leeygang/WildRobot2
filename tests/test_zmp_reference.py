@@ -1,4 +1,6 @@
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import jax.numpy as jp
 import numpy as np
@@ -6,11 +8,78 @@ import numpy as np
 from wr2.locomotion.configs import load_training_config
 from wr2.locomotion.train import _validate_training_zmp_reference
 from wr2.locomotion.walking_env import expected_foot_contacts, expected_foot_heights
-from wr2.reference.walk_zmp import periodic_foot_reference
+from wr2.reference.walk_zmp import WR2ZMPReference, periodic_foot_reference
 from wr2.reference.zmp_validation import (
     create_reference_context,
     validate_zmp_reference,
 )
+
+
+class PaperPreflightTest(unittest.TestCase):
+    def test_orientation_error_matches_column_cross_products(self):
+        rng = np.random.default_rng(42)
+        for _ in range(32):
+            current, target = np.linalg.qr(rng.normal(size=(2, 3, 3)))[0]
+            expected = 0.5 * sum(
+                np.cross(current[:, i], target[:, i]) for i in range(3)
+            )
+            np.testing.assert_array_equal(
+                WR2ZMPReference._orientation_error(current, target), expected
+            )
+
+    def test_pitch_preflight_reports_both_stages_and_rechecks_cached_geometry(self):
+        config = load_training_config(
+            Path(__file__).resolve().parents[1]
+            / "wr2/locomotion/configs/ppo_walking_pitch10.yaml"
+        )
+        commands = np.array([[0.0, 0.0, 0.0], [0.0498362, 0.0, 0.0]])
+        with (
+            patch("wr2.reference.paper_walk.paper_command_grid", return_value=commands),
+            patch("wr2.reference.paper_walk._TABLE_CACHE", {}),
+            patch("builtins.print") as output,
+        ):
+            results = _validate_training_zmp_reference(config)
+            self.assertTrue(all(r.passed for r in results))
+            self.assertEqual(len(results), 2)
+            lines = [call.args[0] for call in output.call_args_list]
+            self.assertTrue(any("[Leg IK] 2/2" in line for line in lines))
+            self.assertTrue(any("[Foot geometry] 2/2" in line for line in lines))
+            output.reset_mock()
+            self.assertEqual(_validate_training_zmp_reference(config), results)
+            lines = [call.args[0] for call in output.call_args_list]
+            self.assertFalse(any("[Leg IK]" in line for line in lines))
+            self.assertTrue(any("[Foot geometry] 2/2" in line for line in lines))
+
+    def test_brax_root_range_reuses_table_but_hip_limit_invalidates_it(self):
+        from wr2.reference.paper_walk import PaperWalkReference
+        from wr2.sim.robot import RobotDescription
+        import mujoco
+
+        robot = RobotDescription.load(include_local_calibration=False)
+        model = mujoco.MjModel.from_xml_path(str(robot.directory / "scene_mjx.xml"))
+        config = load_training_config(
+            Path(__file__).resolve().parents[1]
+            / "wr2/locomotion/configs/ppo_walking_pitch10.yaml"
+        ).environment
+
+        def build():
+            return PaperWalkReference(
+                model,
+                keyframe_id=model.key("walk_home").id,
+                actuator_names=robot.actuator_names,
+                standing_pose_rad=robot.standing_pose_rad,
+                config=config,
+                control_dt=robot.control_period_s,
+                normalization_scale=config.normalization_scale,
+                command_vectors=[[0.05, 0, 0]],
+            )
+
+        with patch("wr2.reference.paper_walk._TABLE_CACHE", {}):
+            original = build()
+            model.jnt_range[model.jnt_limited == 0] = [-np.inf, np.inf]
+            self.assertIs(build()._host, original._host)
+            model.joint("left_hip_pitch").range[0] += 0.001
+            self.assertIsNot(build()._host, original._host)
 
 
 class ZMPReferenceValidationTest(unittest.TestCase):

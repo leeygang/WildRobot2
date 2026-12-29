@@ -82,6 +82,7 @@ def paper_reward_terms(
     terminal,
     scale,
     deadzone,
+    reference_pitch=0.0,
 ):
     """Return unweighted terms; air accumulators are read before their update.
 
@@ -123,11 +124,11 @@ def paper_reward_terms(
             100 / foot_distance_scale,
         ),
         "feet_slip": -jp.sum(contact * jp.sum((foot_velocity_xy / scale) ** 2, axis=1)),
-        "align_ground": -jp.mean((pitch[:, 0] + pitch[:, 1] - pitch[:, 2]) ** 2),
+        "align_ground": -jp.mean((pitch[:, 0] + pitch[:, 1] - pitch[:, 2] - reference_pitch) ** 2),
         "stand_still": -(home_error**2)
         * (jp.linalg.norm(normalized_command) < deadzone),
         "torso_roll": range_reward(euler[0], -0.1, 0.1),
-        "torso_pitch": range_reward(euler[1], -0.2, 0.2),
+        "torso_pitch": range_reward(euler[1] - reference_pitch, -0.2, 0.2),
         "collision": -collision_count,
         "leg_action_rate": -jp.mean((action - last_action) ** 2),
         "leg_action_acc": -jp.mean(

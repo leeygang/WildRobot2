@@ -146,7 +146,8 @@ def rollout(env, wrapped, policy, keys, command, mode, length):
         before, alive = carry
         scheduled, _ = command_and_groups(index, command[:2], True, env.config.normalization_scale)
         before = jax.lax.cond(mode == 3,
-            lambda s: set_command(s, jp.tile(scheduled, (len(keys), 1)), env.config.normalization_scale),
+            lambda s: set_command(s, jp.tile(scheduled, (len(keys), 1)), env.config.normalization_scale,
+                                  zero_phase_at_rest=env.config.zero_phase_at_rest),
             lambda s: s, before)
         actor, _ = policy(before.obs, keys[0])
         action = jp.where((mode == 0) | (mode == 3), actor, jp.tile(jp.where(mode == 2, hold, jp.zeros_like(hold)), (len(keys), 1)))

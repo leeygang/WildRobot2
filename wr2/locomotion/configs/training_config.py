@@ -171,6 +171,8 @@ class WalkingEnvConfig:
     reference_frame_xy_tracking: bool = False
     model_home_hip_pitch_action_center: bool = False
     critic_landing_state: bool = False
+    walking_torso_pitch_rad: float = 0.0
+    zero_phase_at_rest: bool = False
 
 
 @dataclass(frozen=True)
@@ -392,7 +394,7 @@ def load_training_config(
         "episode_length", "solver_iterations", "action_delay_steps", "command_resample_steps"
     }
     boolean_fields = {"randomize_gait_phase_on_reset", "heading_observation", "reference_frame_xy_tracking",
-                      "model_home_hip_pitch_action_center", "critic_landing_state"}
+                      "model_home_hip_pitch_action_center", "critic_landing_state", "zero_phase_at_rest"}
     vector_fields = {"pose_weights"}
     float_fields = (
         env_fields
@@ -443,6 +445,7 @@ def load_training_config(
             env_raw["model_home_hip_pitch_action_center"], "environment.model_home_hip_pitch_action_center"
         ),
         critic_landing_state=_bool(env_raw["critic_landing_state"], "environment.critic_landing_state"),
+        zero_phase_at_rest=_bool(env_raw["zero_phase_at_rest"], "environment.zero_phase_at_rest"),
         episode_length=_positive_int(
             env_raw["episode_length"], "environment.episode_length"
         ),
@@ -483,6 +486,12 @@ def load_training_config(
         raise ValueError("reference-frame XY tracking requires the paper recipe and heading observations")
     if environment.model_home_hip_pitch_action_center and recipe != "tb_paper":
         raise ValueError("model-home hip action centers require the paper recipe")
+    if environment.zero_phase_at_rest and recipe != "tb_paper":
+        raise ValueError("zero_phase_at_rest requires the paper recipe")
+    if environment.walking_torso_pitch_rad and (
+        recipe != "tb_paper" or abs(environment.walking_torso_pitch_rad) >= math.pi / 2
+    ):
+        raise ValueError("walking_torso_pitch_rad requires tb_paper and a pitch within ±π/2")
     if not 0 <= environment.turn_command_probability <= 1 - environment.zero_command_probability:
         raise ValueError("standing and turning probabilities must sum to at most one")
     if environment.push_interval_steps < 0 or min(environment.push_linear_velocity_m_s, environment.push_angular_velocity_rad_s) < 0:
@@ -731,13 +740,15 @@ def load_training_config(
             )
         ),
     )
-    paper_metrics = {"paper_xy_error", "paper_reference_xy_error"}
+    paper_metrics = {"paper_xy_error", "paper_reference_xy_error", "paper_walk_stop"}
     if checkpoints.selection_metric not in {"acquisition", "walking_score", *paper_metrics}:
         raise ValueError(
-            "checkpoints.selection_metric must be acquisition, walking_score, paper_xy_error or paper_reference_xy_error"
+            "checkpoints.selection_metric must be acquisition, walking_score, paper_xy_error, paper_reference_xy_error or paper_walk_stop"
         )
     if (recipe == "tb_paper") != (checkpoints.selection_metric in paper_metrics):
         raise ValueError("Paper selection metrics must be paired with the paper recipe")
+    if checkpoints.selection_metric == "paper_walk_stop" and not environment.reference_frame_xy_tracking:
+        raise ValueError("paper_walk_stop requires reference-frame XY tracking")
     if checkpoints.qualification_goal is not None and (
         ppo.backend != "rsl_rl" or environment.episode_length != 1000
         or not ppo.evaluation_randomization or not environment.randomization.enabled

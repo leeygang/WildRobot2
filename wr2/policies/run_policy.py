@@ -17,7 +17,13 @@ from wr2.policies.bundle import OnnxPolicy, PolicyBundle
 from wr2.policies.walk import WalkPolicy
 from wr2.sensing.icm45686_imu import Icm45686Worker
 from wr2.sim.interface import RobotObservation, _vector
-from wr2.sim.real_world import HardwareBuild, RealWorld, StaleImuError, startup_target
+from wr2.sim.real_world import (
+    HardwareBuild,
+    RealWorld,
+    ServoVoltageError,
+    StaleImuError,
+    startup_target,
+)
 
 
 def json_value(value):
@@ -173,14 +179,21 @@ def run_trial(
             "read_only": read_only,
             "stand_only": stand_only,
             "action_delay_steps": policy.action_delay_steps,
+            "tempo_divisor": policy.tempo_divisor,
             "contract": c.layout_id,
             "max_steps": max_steps,
         }
     )
     try:
-        backend.start()
+        if read_only and isinstance(backend, RealWorld):
+            backend.start(read_only=True)
+        else:
+            backend.start()
         initial = backend.wait_ready()
         initial.validate(len(c.actuator_names))
+        pose = getattr(getattr(backend, "build", None), "standing_pose_rad", None)
+        if pose is not None:
+            policy.standing_target = pose
         start_position = initial.joint_position_rad.copy()
         if not read_only:
             start_position = startup_target(c, start_position)
@@ -198,7 +211,10 @@ def run_trial(
         previous_target = start_position.copy()
         for index in range(max_steps + (0 if read_only else prepare_steps)):
             start = clock()
-            observation = backend.read()
+            if read_only and isinstance(backend, RealWorld):
+                observation = backend.read(read_only=True)
+            else:
+                observation = backend.read()
             observation.validate(len(c.actuator_names))
             tilt = float(
                 np.arccos(np.clip(-observation.projected_gravity_torso[2], -1, 1))
@@ -222,7 +238,7 @@ def run_trial(
                         state = "stand"
                     fraction = min((index + 1) / max(move_steps, 1), 1.0)
                     target = start_position + fraction * (
-                        np.asarray(c.observation_home_rad) - start_position
+                        np.asarray(policy.standing_target) - start_position
                     )
                     target = previous_target + np.clip(
                         target - previous_target,
@@ -237,6 +253,7 @@ def run_trial(
                 else:
                     if state != "active":
                         policy.reset()
+                        policy.previous_target = previous_target.copy()
                         state = "active"
                         logger.emit({"event": "active", "time_s": start})
                     target, values = policy.step(observation, command_now)
@@ -276,7 +293,7 @@ def run_trial(
             )
             elapsed = clock() - start
             if realtime:
-                if elapsed > c.control_period_s + max_cycle_overrun_s:
+                if not read_only and elapsed > c.control_period_s + max_cycle_overrun_s:
                     raise RuntimeError("Control deadline exceeded")
                 # No compressed catch-up ticks after a late iteration.
                 sleep(max(0, c.control_period_s - elapsed))
@@ -286,6 +303,8 @@ def run_trial(
         details = {}
         if isinstance(exc, StaleImuError):
             details["imu_fault"] = exc.details
+        if isinstance(exc, ServoVoltageError):
+            details["voltage_fault"] = exc.details
         if diagnose_timing and backend.imu.last_poll is not None:
             stamp, empty = backend.imu.last_poll
             details["imu_poll"] = dict(completed_s=stamp, consecutive_empty=empty)
@@ -349,6 +368,13 @@ def main():
     )
     parser.add_argument("--log", type=Path)
     parser.add_argument(
+        "--walk-preflight",
+        nargs="?",
+        const="half",
+        choices=("half", "normal"),
+        help="Use the supported walk profile for read-only timing",
+    )
+    parser.add_argument(
         "--diagnose-timing",
         action="store_true",
         help="Trace slow IMU polls, register reads and GC during read-only qualification",
@@ -366,7 +392,20 @@ def main():
                 "Choose --action-delay-steps after measuring installed command latency"
             )
         delay = bundle.contract.training_action_delay_steps
-    policy = WalkPolicy(bundle.contract, OnnxPolicy(bundle), action_delay_steps=delay)
+    if args.walk_preflight:
+        if not args.read_only or delay != 0:
+            parser.error(
+                "--walk-preflight requires --read-only and --action-delay-steps 0"
+            )
+        from wr2.tools.qualify_walk import load_policy
+
+        if any(args.command[1:]):
+            parser.error("--walk-preflight requires a forward-only command")
+        policy = load_policy(bundle, speed=args.command[0], tempo=args.walk_preflight)
+    else:
+        policy = WalkPolicy(
+            bundle.contract, OnnxPolicy(bundle), action_delay_steps=delay
+        )
     command = _vector(args.command, 3, "command")
     if np.any(command < bundle.contract.command_lower) or np.any(
         command > bundle.contract.command_upper

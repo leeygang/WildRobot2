@@ -180,14 +180,71 @@ def test_missing_torque_confirmation_does_not_repeat_torque_write():
     assert raw.set_loaded.call_count == 1 and raw.read_loaded.call_count == 4
 
 
+@pytest.mark.parametrize("final", [False, True, None])
+def test_release_all_prioritizes_peers_and_retries_only_unconfirmed_servos(final):
+    raw = Mock()
+    raw.read_loaded.side_effect = [
+        False,
+        None,
+        False,
+        TimeoutError("missing"),
+        True,
+        final,
+    ]
+    bus = ServoIO(raw)
+    checks = bus.release_all([10, 11, 12], retry_delay_s=0)
+    assert [call.args for call in raw.mock_calls[:3]] == [
+        (10, False),
+        (11, False),
+        (12, False),
+    ]
+    assert [call.args for call in raw.set_loaded.call_args_list] == [
+        (10, False),
+        (11, False),
+        (12, False),
+        (11, False),
+        (11, False),
+        (11, False),
+    ]
+    assert checks[10] == checks[12] == [{"loaded": False}]
+    assert checks[11][1]["read_error"] == "missing"
+    assert checks[11][-1]["loaded"] is final
+    assert bus.read_retries == bus.write_retries == 3
+
+
 def test_no_retry_for_safety_signal():
     from wr2.actuation.servo_io import SafetyTimeout
 
     raw = Mock()
     raw.read_position.side_effect = SafetyTimeout("hold expired")
     with pytest.raises(SafetyTimeout):
-        ServoIO(raw).read_position(42)
+        ServoIO(raw).read_position(
+            42, on_timeout=lambda *_: pytest.fail("safety deadline")
+        )
     raw.read_position.assert_called_once()
+
+
+def test_serial_query_timeout_is_a_miss_only_for_monitored_feedback():
+    serial = pytest.importorskip("serial")
+    from wr2.actuation.htd45h import Htd45hBus, SerialTransport, SerialTransportConfig
+
+    transport = SerialTransport(SerialTransportConfig("dummy"))
+    transport._serial = Mock(is_open=True)
+    bus = Htd45hBus(transport)
+    bus.retry_allowed = lambda: False  # A target is waiting.
+    warn = Mock()
+    transport._serial.write.side_effect = serial.SerialTimeoutException("Write timeout")
+    assert bus.read_position(22, on_timeout=warn) is None
+    warn.assert_called_once_with(22, 1)
+    assert bus.last_read_misses == 1
+    with pytest.raises(TimeoutError, match="Write timeout"):
+        bus.read_loaded(22)
+    with pytest.raises(TimeoutError, match="Write timeout"):
+        bus.move(22, 515, 20)
+    transport._serial.write.side_effect = serial.SerialException("disconnected")
+    with pytest.raises(serial.SerialException, match="disconnected"):
+        bus.read_position(22, on_timeout=warn)
+    assert warn.call_count == 1
 
 
 def test_runtime_checks_deadline_before_replaying_write(monkeypatch):

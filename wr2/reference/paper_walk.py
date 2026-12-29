@@ -14,6 +14,7 @@ import numpy as np
 from scipy.linalg import expm, solve_continuous_are
 
 from wr2.reference.walk_zmp import WR2ZMPReference, _LEG_JOINT_SUFFIXES
+from wr2.sim.standing_pose import grounded_qpos
 
 
 @lru_cache(maxsize=32)
@@ -220,6 +221,8 @@ class PaperWalkReference:
         control_dt,
         normalization_scale,
         command_vectors=None,
+        standing_pose_rad=None,
+        progress=None,
     ):
         self._dt = control_dt
         self._cycle = config.gait_cycle_s
@@ -255,7 +258,6 @@ class PaperWalkReference:
                 "jnt_bodyid",
                 "jnt_pos",
                 "jnt_axis",
-                "jnt_range",
                 "site_pos",
                 "site_quat",
                 "site_bodyid",
@@ -264,10 +266,15 @@ class PaperWalkReference:
         )
         key = (
             signature,
+            # Brax changes the unbounded free root's range to +/-inf.
+            # Only the actuated joint limits can affect the leg IK.
+            model.jnt_range[joint_ids].tobytes(),
             home.tobytes(),
+            tuple(standing_pose_rad) if standing_pose_rad is not None else None,
             tuple(actuator_names),
             commands.tobytes(),
             self._cycle,
+            config.walking_torso_pitch_rad,
             config.swing_height_m,
             root_height,
             zmp.com_height_m,
@@ -290,6 +297,10 @@ class PaperWalkReference:
                 root_height,
                 config,
                 scale,
+                grounded_qpos(model, keyframe_id, actuator_names, standing_pose_rad)
+                if standing_pose_rad is not None
+                else None,
+                progress=progress,
             )
         self._host = _TABLE_CACHE[key]
         self._commands = jp.asarray(commands, dtype=jp.float32)
@@ -300,6 +311,7 @@ class PaperWalkReference:
             self._host["standing"][self._joint_indices], dtype=jp.float32
         )
         self.standing_qpos = self._host["standing"].copy()
+        self.moving_com_offset = self._host["moving_com_offset"]
         self.diagnostics = self._host["diagnostics"]
         if (
             self.diagnostics.max_ik_position_residual_m > zmp.max_position_residual_m
@@ -317,7 +329,17 @@ class PaperWalkReference:
             )
 
     def _build(
-        self, model, home, joint_ids, names, commands, root_height, config, scale
+        self,
+        model,
+        home,
+        joint_ids,
+        names,
+        commands,
+        root_height,
+        config,
+        scale,
+        saved_standing=None,
+        progress=None,
     ):
         data = mujoco.MjData(model)
         data.qpos[:] = home
@@ -397,6 +419,18 @@ class PaperWalkReference:
             initial_com[2] if zmp.com_height_m is None else zmp.com_height_m
         )
         com_offset = initial_com[:2] - standing[:2]
+        # Recompute the horizontal COM offset with soles fixed. The standing
+        # pose and the planner's initial support point remain unchanged.
+        pitch = config.walking_torso_pitch_rad
+        cp, sp = np.cos(pitch / 2), np.sin(pitch / 2)
+        moving_seed = standing.copy()
+        if pitch:
+            moving_seed[3:7] = [cp, 0, sp, 0]
+            moving_seed, seed_errors = solve(moving_seed, initial_feet, np.zeros(2))
+            standing_errors = np.maximum(standing_errors, seed_errors)
+            data.qpos[:] = moving_seed
+            mujoco.mj_forward(model, data)
+            com_offset = data.subtree_com[torso_id, :2] - moving_seed[:2]
         motors, masks, lifts, poses, cops, desired_cops, ik_errors = (
             [],
             [],
@@ -409,7 +443,7 @@ class PaperWalkReference:
         maximum_errors = standing_errors.copy()
         first_cycle = int(np.ceil(self._cycle / self._dt))
         end_frame = first_cycle + self._lookup_length
-        for command in commands:
+        for command_index, command in enumerate(commands):
             # Cover the full 20s training episode and preview two additional
             # cycles after the retained frames. The finite planner's stopping
             # tail must not become a repeating walking reference.
@@ -433,7 +467,7 @@ class PaperWalkReference:
                 cop[:] = initial_com[:2]
             qposes = []
             command_errors = []
-            previous = standing.copy()
+            previous = moving_seed.copy()
             for i in range(first_cycle, end_frame):
                 if np.linalg.norm(command) < 1e-6:
                     qpos, errors = standing.copy(), np.zeros(2)
@@ -445,7 +479,9 @@ class PaperWalkReference:
                     )
                     qpos[:2] = com[i] - rotation @ com_offset
                     qpos[2] = root_height
-                    qpos[3:7] = [np.cos(yaw / 2), 0, 0, np.sin(yaw / 2)]
+                    # Rz(heading) Ry(pitch), so forward follows a turn.
+                    cy, sy = np.cos(yaw / 2), np.sin(yaw / 2)
+                    qpos[3:7] = [cy * cp, -sy * sp, cy * sp, sy * cp]
                     qpos, errors = solve(qpos, feet[i], yaws[i])
                 previous = qpos
                 maximum_errors = np.maximum(maximum_errors, errors)
@@ -471,7 +507,20 @@ class PaperWalkReference:
             )
             desired_cops.append(desired[indices])
             ik_errors.append(command_errors)
+            if progress is not None:
+                progress("Leg IK", command_index + 1, len(commands))
         motors = np.asarray(motors)
+        if saved_standing is not None:
+            # Keep the moving IK trajectories independent of the saved stance,
+            # but measure first-step displacement from the actual start.
+            standing = saved_standing
+            data.qpos[:] = standing
+            mujoco.mj_forward(model, data)
+            initial_com = data.subtree_com[torso_id].copy()
+            for i in np.flatnonzero(np.linalg.norm(commands, axis=1) < 1e-6):
+                poses[i][:] = standing
+                motors[i][:] = standing[self._joint_indices]
+                cops[i][:] = desired_cops[i][:] = initial_com[:2]
         active = np.concatenate(legs)
         offsets = np.abs(motors[..., active] - standing[self._joint_indices[active]])
         diagnostics = PaperReferenceDiagnostics(
@@ -504,6 +553,7 @@ class PaperWalkReference:
             "cop": np.asarray(cops),
             "desired_cop": np.asarray(desired_cops),
             "standing": standing,
+            "moving_com_offset": com_offset,
             "commands": commands,
             "diagnostics": diagnostics,
             "sites": sites,

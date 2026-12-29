@@ -12,6 +12,9 @@ from wr2.sim.robot import RobotDescription
 
 
 LAYOUT = "wr2_paper_euler_v1"
+# Same dimensions, different meaning of the first two features at rest.
+# Older runtimes must reject this layout instead of silently running v1.
+ZERO_PHASE_LAYOUT = "wr2_paper_euler_v2"
 
 
 def file_sha256(path):
@@ -44,6 +47,10 @@ class PolicyContract:
     model_sha256: str
 
     @property
+    def zero_phase_at_rest(self):
+        return self.layout_id == ZERO_PHASE_LAYOUT
+
+    @property
     def frame_size(self):
         return (
             11
@@ -58,7 +65,7 @@ class PolicyContract:
 
     def validate(self):
         robot = RobotDescription.load(include_local_calibration=False)
-        if self.layout_id != LAYOUT or self.actuator_names != robot.actuator_names:
+        if self.layout_id not in (LAYOUT, ZERO_PHASE_LAYOUT) or self.actuator_names != robot.actuator_names:
             raise ValueError("Unsupported policy layout or actuator order")
         if self.active_indices != tuple(robot.active_actuator_indices()) or any(
             type(i) is not int for i in self.active_indices

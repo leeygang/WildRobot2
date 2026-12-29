@@ -16,6 +16,7 @@ dependencies = [
 [project.optional-dependencies]
 sim = [
     "mujoco>=3.3,<4",
+    "pillow>=10",
 ]
 zmp-viewer = [
     # Imports required by the frozen ToddlerBot Paper reference code.

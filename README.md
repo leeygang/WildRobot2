@@ -8,6 +8,8 @@ action/observation contract, and the first flat-ground MJX walking environment
 with ToddlerBot-aligned RSL-RL and Brax PPO backends. The Raspberry Pi runtime
 provides CPU ONNX inference, three USB HTD-45H bus workers and calibrated SPI
 ICM-45686 feedback with six-axis orientation fusion.
+The [experimental Rust runtime](runtime/README.md) supports offline ONNX
+replay, mock trials and a Linux hardware backend using the same policy bundle.
 Physical calibration and timing qualification precede supported policy trials.
 On the Pi, run `uv run --locked --python 3.10 --extra runtime python -m wr2.tools.check_hardware` to
 [check the OS, 19 servos and ICM-45686 wiring](docs/design/runtime.md#check-connections-on-the-pi)
@@ -17,6 +19,12 @@ See [runtime setup, export and validation](docs/design/runtime.md) and the
 After a read-only pass, use the [operator-attended command delivery test](docs/design/runtime.md#3-supported-command-delivery-from-the-mac)
 with WR2 secured on a fixture. Use the [dedicated elbow comparison](docs/design/runtime.md#dedicated-elbow-comparison)
 to compare the response of servos 32 and 42 under matched loading.
+After a verified [standing test](docs/design/runtime.md#4-suspended-standing-from-the-mac-stage-a),
+you can [tune and save the standing pose](docs/design/runtime.md#tune-and-save-the-standing-pose)
+with `python -m wr2.tools.setup_standing`,
+[compare the poses in MuJoCo](docs/design/runtime.md#compare-standing-poses-in-mujoco) or
+preview the [supported walking and stopping test](docs/design/runtime.md#5-supported-walking-policy-test-from-the-mac)
+from the Mac. Use a full-weight safety harness for the powered trial.
 Use [servo setup](docs/hardware/servo_setup.md) to discover a USB board, program
 isolated servo IDs, and move or calibrate selected HTD-45H servos.
 Use the [ICM-45686 SPI board test](docs/hardware/icm45686_board_test.md)
@@ -98,8 +106,13 @@ front / side / top / perspective. TB uses the local frozen Paper checkout;
 `--tb-root` selects its location. See the
 [commands, reference sources and overlay guide](docs/design/zmp_reference_viewer.md).
 
-For the updated ICM-45686 assembly, use the
-[GPU walking continuation from +40M](docs/design/wr2_imu_cad_retraining_20261220.md#reproduce-and-continue).
+For the saved 655/364 stance, the [neutral phase experiment](docs/design/wr2_phase_at_rest.md)
+continues the [walking and stopping run from 160M](docs/design/wr2_pitch10_stop.md).
+See the
+[backward lean analysis and +10° walking experiment](docs/design/wr2_walking_pitch_20261228.md)
+for the parent policy. The earlier
+[GPU continuation from +40M](docs/design/wr2_imu_cad_retraining_20261220.md#reproduce-and-continue)
+used the previous standing reference.
 
 On Linux, the training extra installs CUDA 12 JAX. Confirm that JAX sees the
 GPU before starting a long run:

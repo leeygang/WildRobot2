@@ -1,7 +1,9 @@
 """Pi-side, operator-attended command delivery test on a supported WR2."""
 
 import argparse
-from contextlib import closing
+from collections import deque
+from contextlib import closing, nullcontext
+import gc
 import json
 from pathlib import Path
 import signal
@@ -16,9 +18,17 @@ from wr2.actuation.servo_io import ServoIO
 from wr2.policies.bundle import OnnxPolicy, PolicyBundle
 from wr2.policies.run_policy import json_value
 from wr2.policies.walk import WalkPolicy
-from wr2.sim.real_world import HardwareBuild, RealWorld, startup_target
+from wr2.sim.real_world import (
+    HardwareBuild,
+    RealWorld,
+    ServoStateError,
+    ServoVoltageError,
+    StaleImuError,
+    startup_target,
+)
 from wr2.tools import servo_setup
 from wr2.tools.qualify_runtime import summarize
+from wr2.tools.stand_feedback import print_warning
 
 
 # 0.24 degrees per tick at 50 Hz is 12 degrees/s, below setup's 20 degrees/s.
@@ -29,31 +39,65 @@ TOLERANCE = servo_setup.POSITION_TOLERANCE
 RIGHT_ELBOW = "right_elbow_pitch"
 
 
-def check_buses(build):
-    """Read the actual EEPROM stops before handing each bus to its worker."""
+def check_buses(build, *, walk=False, initialization=None):
+    """Validate each configured ID and start each powered test with torque off."""
     limits = {}
+    voltage_limits = {}
     for role, motors in build.boards.items():
         port = build.config["boards"][role]["port"]
         if subprocess.run(["fuser", port], capture_output=True).returncode != 1:
             raise RuntimeError(f"Busy or inaccessible servo port {port}")
         with closing(ServoIO.wrap(servo_setup.open_bus(port))) as bus:
+            reset = []
             for motor in motors:
                 sid = motor.servo_id
-                bounds = bus.read_angle_limits(sid)
+                label = f"{role} {motor.name} (ID {sid})"
+                actual_id = bus.read_id(sid)
+                if actual_id != sid:
+                    raise RuntimeError(f"{label} ID read returned {actual_id!r}")
                 mode = bus.read_motor_mode(sid)
-                if (
-                    bus.read_id(sid) != sid
-                    or not mode
-                    or mode[0] != 0
-                    or not bounds
-                    or not 0 <= bounds[0] < bounds[1] <= 1000
-                    or servo_setup.read_torque_state(bus, sid) is not False
-                ):
+                if not mode or mode[0] != 0:
                     raise RuntimeError(
-                        f"Check ID, mode, limits and torque-off for {motor.name} (ID {sid})"
+                        f"{label} expected position mode 0, received {mode!r}"
                     )
+                bounds = bus.read_angle_limits(sid)
+                if not bounds or not 0 <= bounds[0] < bounds[1] <= 1000:
+                    raise RuntimeError(f"{label} invalid angle limits {bounds!r}")
                 limits[motor.name] = bounds
-    return limits
+                if walk:
+                    protection = bus.read_voltage_limits_v(sid)
+                    if not protection or not 0 < protection[0] < protection[1]:
+                        raise RuntimeError(
+                            f"Cannot verify EEPROM voltage limits for {motor.name} (ID {sid}). No torque enabled."
+                        )
+                    voltage_limits[motor.name] = protection
+                torque = servo_setup.read_torque_state(bus, sid)
+                if torque is not False:
+                    reset.append(motor)
+            if not reset:
+                continue
+            ids = [m.servo_id for m in reset]
+            print_warning(
+                f"{role} resetting torque OFF for IDs {ids}. Keep WR2 supported."
+            )
+            checks = bus.release_all(ids, retry_delay_s=0.02)
+            if initialization is not None:
+                initialization[role] = checks
+            for motor in reset:
+                sid = motor.servo_id
+                torque = checks[sid][-1]["loaded"]
+                if torque is not False:
+                    reason = (
+                        "still reports torque ON"
+                        if torque is True
+                        else "did not return a valid torque state"
+                    )
+                    raise RuntimeError(
+                        f"{role} {motor.name} (ID {sid}) {reason} after {len(checks[sid])} release attempts. "
+                        "Support WR2 and cut servo power."
+                    )
+            print(f"[init] {role} confirmed torque OFF for IDs {ids}.", flush=True)
+    return limits, voltage_limits
 
 
 def plan(backend, observation, limits, *, held=None):
@@ -169,14 +213,23 @@ def check_hold(backend, report, holds, retry):
     return result, failed
 
 
-def checked_feedback(backend):
+def checked_feedback(backend, *, suspended_stand=False, walk_voltage=None):
     period = backend.control_period_s
     timing = backend.build.config["timing"]
-    obs = backend.read()
+    if walk_voltage is not None:
+        obs = backend.read(walk_voltage=walk_voltage)
+    else:
+        obs = backend.read(suspended_stand=True) if suspended_stand else backend.read()
     for role, worker in backend.workers.items():
-        if worker.replaced_targets:
+        if worker.replaced_targets and not suspended_stand:
             raise RuntimeError(f"Target replaced before delivery on {role}")
-        if worker.delivery_trace:
+        # The supported walk checks each completion on its bus owner.
+        # Standalone delivery and elbow qualification keep the strict gate.
+        if (
+            worker.delivery_trace
+            and not suspended_stand
+            and getattr(worker, "delivery_progress", None) is None
+        ):
             batch = worker.delivery_trace[-1]
             if batch["writes"] and batch["finish_s"] - batch["submit_s"] > period:
                 raise RuntimeError(f"Delivery exceeded one control period on {role}")
@@ -195,6 +248,23 @@ def finish_tick(begin, period, deadline, clock, sleep):
     end = begin + period
     while (remaining := end - clock()) > 0:
         sleep(min(remaining, 0.003))
+
+
+def stroke_offset(index):
+    """Target displacement for one tick, excluding alignment and extra holds."""
+    return max(0, min(TRAVEL, index - HOLD + 1, STEPS - HOLD - index - 1))
+
+
+def position_failure(name, miss, attempt):
+    target = miss["target_units"]
+    travel = miss["travel_units"]
+    reason = f"failed to settle at {target}"
+    if travel is not None and travel < TRAVEL - TOLERANCE:
+        reason = (
+            f"moved {travel:g} units toward {target}, "
+            f"below the {TRAVEL - TOLERANCE}-unit minimum"
+        )
+    return f"{name} {reason} after {attempt} retries. Readings {miss['before_units']}"
 
 
 def exercise(
@@ -332,7 +402,7 @@ def exercise(
         ):
             raise RuntimeError("Measured movement exceeds the supported test envelope")
         policy.step(obs, (0, 0, 0))
-        offset = max(0, min(TRAVEL, index - HOLD + 1, STEPS - HOLD - index - 1))
+        offset = stroke_offset(index)
         if clock() - begin > deadline:
             raise RuntimeError("Delivery deadline exceeded before submission")
         target = reference + direction * offset
@@ -355,17 +425,7 @@ def exercise(
                 attempt = retry["attempt"] if retry else 0
                 if attempt == servo_setup.VERIFY_RETRIES:
                     name, miss = next(iter(failed.items()))
-                    target_units = miss["target_units"]
-                    travel = miss["travel_units"]
-                    reason = f"failed to settle at {target_units}"
-                    if travel is not None and travel < TRAVEL - TOLERANCE:
-                        reason = (
-                            f"moved {travel:g} units toward {target_units}, "
-                            f"below the {TRAVEL - TOLERANCE}-unit minimum"
-                        )
-                    raise RuntimeError(
-                        f"{name} {reason} after {attempt} retries. Readings {miss['before_units']}"
-                    )
+                    raise RuntimeError(position_failure(name, miss, attempt))
                 retry = dict(
                     hold=("initial", "out", "return")[len(holds)],
                     attempt=attempt + 1,
@@ -470,7 +530,21 @@ def assess(backend, report):
             )
 
 
-def run_check(backend, policy, limits, *, elbows=False, hold_42=False, **kwargs):
+def run_check(
+    backend,
+    policy,
+    limits,
+    *,
+    elbows=False,
+    hold_42=False,
+    stand=False,
+    walk=False,
+    measure_stand=False,
+    setup_stand=False,
+    diagnose_timing=False,
+    progress=None,
+    **kwargs,
+):
     report = dict(
         passed=False,
         errors=[],
@@ -479,32 +553,176 @@ def run_check(backend, policy, limits, *, elbows=False, hold_42=False, **kwargs)
         all_torque_enabled=False,
         shutdown_complete=False,
     )
+    supported = walk or measure_stand
+    after_release = None
+    stages = None
+    restore_gc = False
     try:
         try:
-            if elbows and hold_42:
-                raise ValueError("Cannot hold servo 42 during elbow comparison")
-            if elbows:
+            if setup_stand and not measure_stand:
+                raise ValueError("Standing setup requires the supported pose sequence")
+            if sum((stand, elbows, hold_42, walk, measure_stand)) > 1:
+                raise ValueError("Choose one powered qualification mode")
+            if supported and diagnose_timing:
+                backend.imu.timing_events = deque(maxlen=64)
+            if stand or supported:
+                from wr2.tools import qualify_stand
+
+                if supported:
+                    from wr2.tools import qualify_walk
+
+                    stages = qualify_walk.WalkStages(
+                        report,
+                        backend.control_period_s,
+                        kwargs.get("clock", time.monotonic),
+                        progress,
+                    )
+                if measure_stand and not kwargs.get("stand_sha256"):
+                    raise ValueError(
+                        "Standing measurement requires verified standing evidence"
+                    )
+                if walk and (
+                    not isinstance(policy, qualify_walk.TrialPolicy)
+                    or policy.action_delay_steps != 0
+                    or policy.tempo_divisor != qualify_walk.TEMPO_DIVISORS[policy.tempo]
+                    or not kwargs.get("stand_sha256")
+                ):
+                    raise ValueError(
+                        "Walking requires verified standing evidence and a real-time policy"
+                    )
+                # Full collections of the retained trace took 47–113 ms on the
+                # Pi. Defer cyclic scans until the hardware workers have closed.
+                restore_gc = gc.isenabled()
+                if restore_gc:
+                    gc.disable()
+                report["cyclic_gc_deferred"] = True
+                qualify_stand.exercise(
+                    backend,
+                    limits,
+                    report,
+                    walk_policy=policy if walk else None,
+                    measure_stand=measure_stand,
+                    setup_stand=setup_stand,
+                    stages=stages,
+                    **kwargs,
+                )
+            elif elbows:
                 from wr2.tools import elbow_comparison
 
                 elbow_comparison.exercise(backend, limits, report, **kwargs)
             else:
                 exercise(backend, policy, limits, report, hold_42=hold_42, **kwargs)
+        except (Exception, KeyboardInterrupt) as exc:
+            # Keep the initiating fault even when cleanup raises a second one.
+            report["errors"].append(str(exc) or type(exc).__name__)
+            if supported:
+                report["fault"] = dict(
+                    stage=stages.current["stage"]
+                    if stages and stages.current
+                    else None,
+                    tick=len(report["ticks"]),
+                    error_type=type(exc).__name__,
+                    message=str(exc),
+                )
+            if supported and diagnose_timing:
+                report["fault_time_s"] = time.monotonic()
+                poll = getattr(backend.imu, "last_poll", None)
+                if poll:
+                    report["imu_poll"] = dict(
+                        completed_s=poll[0], consecutive_empty=poll[1]
+                    )
+            if stages:
+                stages.finish("failed", str(exc) or type(exc).__name__)
+            if isinstance(exc, ServoVoltageError):
+                report["voltage_fault"] = exc.details
+            if isinstance(exc, StaleImuError):
+                report["imu_fault"] = exc.details
+            if (
+                supported
+                and report["all_torque_enabled"]
+                and isinstance(exc, (ServoVoltageError, ServoStateError))
+            ):
+                qualify_walk.protection_warning(exc, report, kwargs.get("warn"))
+
+                def after_release(imu):
+                    stages.begin("post_release_imu", detail="Up to 1 s.")
+                    qualify_walk.record_after_release(
+                        imu,
+                        report,
+                        clock=kwargs.get("clock", time.monotonic),
+                        sleep=kwargs.get("sleep", time.sleep),
+                    )
+                    if "post_release_imu_error" in report:
+                        stages.finish("failed", report["post_release_imu_error"])
+
+            raise
         finally:
-            backend.close()
-            report["shutdown_complete"] = True
+            try:
+                try:
+                    if stages:
+                        stages.begin(
+                            "release" if report["all_torque_enabled"] else "close"
+                        )
+                finally:
+                    # A logging error must never prevent torque release.
+                    report["shutdown_requested_s"] = time.monotonic()
+                    try:
+                        if after_release is None:
+                            backend.close()
+                        else:
+                            backend.close(after_release=after_release)
+                    except Exception as exc:
+                        report["shutdown_error"] = str(exc)
+                        raise
+                    report["shutdown_complete_s"] = time.monotonic()
+                    report["shutdown_complete"] = True
+                if stages:
+                    stages.finish()
+            finally:
+                if restore_gc:
+                    gc.enable()
+                if supported and diagnose_timing:
+                    report["imu_timing_events"] = list(backend.imu.timing_events)
+                report["delivery_trace"] = {
+                    role: w.delivery_trace for role, w in backend.workers.items()
+                }
+                report["release_checks"] = {
+                    role: worker.release_checks
+                    for role, worker in backend.workers.items()
+                    if getattr(worker, "release_checks", None)
+                }
+                if supported:
+                    report["delivery_progress"] = {}
+                    for role, worker in backend.workers.items():
+                        monitor = getattr(worker, "delivery_progress", None)
+                        if monitor is not None:
+                            report["delivery_progress"][role] = monitor.snapshot()
+                            report["warnings"].extend(monitor.late_writes)
         for worker in backend.workers.values():
             if worker.error:
                 raise RuntimeError(worker.error)
-        if not elbows:
+        if stand or supported:
+            if stages:
+                stages.begin("replay")
+            qualify_stand.assess(
+                report,
+                backend.build,
+                backend.contract,
+                walk_policy=policy if walk else None,
+                measure_stand=measure_stand,
+                setup_stand=setup_stand,
+            )
+        elif not elbows:
             assess(backend, report)
     except (Exception, KeyboardInterrupt) as exc:
-        report["errors"].append(str(exc) or type(exc).__name__)
+        reason = str(exc) or type(exc).__name__
+        if reason not in report["errors"]:
+            report["errors"].append(reason)
+        if stages:
+            stages.finish("failed", reason)
     report["release_verified"] = (
         report["all_torque_enabled"] and report["shutdown_complete"]
     )
-    report["delivery_trace"] = {
-        role: w.delivery_trace for role, w in backend.workers.items()
-    }
     held = report.get("held_home")
     if held and "alignment_ticks" in held:
         trace = report["delivery_trace"]["upper_body"] or ()
@@ -516,6 +734,37 @@ def run_check(backend, policy, limits, *, elbows=False, hold_42=False, **kwargs)
         for role, w in backend.workers.items()
         if isinstance(getattr(w, "bus", None), ServoIO)
     }
+    if (stand or supported) and "warnings" in report:
+        for role, checks in report.get("release_checks", {}).items():
+            for sid, attempts in checks.items():
+                if len(attempts) > 1 and attempts[-1]["loaded"] is False:
+                    report["warnings"].append(
+                        dict(
+                            kind="release_recovered",
+                            bus=role,
+                            id=sid,
+                            attempts=len(attempts),
+                        )
+                    )
+        for role, counts in report["io_retries"].items():
+            if counts["read"] or counts["write"]:
+                report["warnings"].append(dict(kind="io_retries", bus=role, **counts))
+        for event in report["encoder_events"]:
+            if event["decision"] == "confirmed_in_range":
+                report["warnings"].append(
+                    dict(kind="encoder_spike", joint=event["joint"], id=event["id"])
+                )
+            elif event["decision"] == "hold_joint":
+                # Isolation can clear between two control ticks.
+                report["warnings"].append(
+                    dict(
+                        kind="encoder_rejected",
+                        joint=event["joint"],
+                        id=event["id"],
+                        units=event["suspect"]["units"],
+                        target_units=event["target_units"],
+                    )
+                )
     # A later stop should not erase earlier complete elbow strokes.
     if elbows and "samples" in report and report["shutdown_complete"]:
         try:
@@ -523,22 +772,89 @@ def run_check(backend, policy, limits, *, elbows=False, hold_42=False, **kwargs)
         except (ValueError, RuntimeError) as exc:
             report["errors"].append(str(exc))
     report["passed"] = not report["errors"] and report["release_verified"]
+    if stand or supported:
+        report["completed"] = report["passed"]
+        report["passed"] = (
+            report["completed"]
+            and report["pose_verified"]
+            and report["command_trace_verified"]
+        )
+        if report["ticks"] and "standing_orientation" not in report:
+            orientation = qualify_stand.standing_orientation(report["ticks"])
+            if orientation:
+                report["standing_orientation"] = orientation
+        if supported:
+            report["execution_passed"] = report["passed"]
+            report["passed"] = (
+                report["execution_passed"]
+                and report["stability"]["passed"]
+                and (
+                    not measure_stand
+                    or setup_stand
+                    or (
+                        report["pitch_in_range"] is not False
+                        and report["level_comparison"]["within_tolerance"]
+                    )
+                )
+            )
+        if stages:
+            stages.finish("done" if report["passed"] else "unverified")
     return report
 
 
-def main():
+def main(*, setup_stand=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--session", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--elbows", action="store_true")
     mode.add_argument("--hold-42", action="store_true")
+    mode.add_argument("--stand", action="store_true")
+    mode.add_argument(
+        "--stand-sha256" if setup_stand else "--measure-stand",
+        dest="measure_stand",
+        metavar="STAND_SHA256",
+    )
+    mode.add_argument(
+        "--walk",
+        metavar="STAND_SHA256",
+        help="One supported trial pinned to the Mac's standing record",
+    )
+    parser.add_argument("--reviewed-delivery")
+    parser.add_argument("--speed", type=float, metavar="M/S")
+    parser.add_argument("--tempo", choices=("half", "normal"))
+    parser.add_argument("--diagnose-timing", action="store_true")
     args = parser.parse_args()
+    if setup_stand and not args.measure_stand:
+        parser.error("Standing setup requires the reviewed stand digest")
+    if args.reviewed_delivery is not None and not args.stand:
+        parser.error("--reviewed-delivery requires --stand")
+    if args.walk is None and (args.speed is not None or args.tempo is not None):
+        parser.error("--speed and --tempo require --walk")
     session = args.session
     if not sys.stdin.isatty():
         parser.error("Powered delivery requires an attended terminal")
     bundle = PolicyBundle.load(session / "bundle")
     build = HardwareBuild.load(session / "motors.yml", bundle.contract)
-    if not summarize(session / "ticks.jsonl", build, bundle.contract)["passed"]:
+    walk = args.walk is not None
+    measure_stand = args.measure_stand is not None
+    supported = walk or measure_stand
+    policy = None
+    if supported:
+        from wr2.tools import qualify_walk
+
+    if walk:
+        policy = qualify_walk.load_policy(
+            bundle, speed=args.speed, tempo=args.tempo or qualify_walk.DEFAULT_TEMPO
+        )
+    if not summarize(
+        session / "ticks.jsonl",
+        build,
+        bundle.contract,
+        stand=args.stand,
+        walk=supported,
+        walk_policy=policy,
+        diagnostic_only=args.stand or supported,
+    )["passed"]:
         parser.error("Read-only qualification failed")
 
     def stop(signum, frame):
@@ -546,37 +862,151 @@ def main():
 
     for sig in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, stop)
-    limits = check_buses(build)
-    if args.elbows:
+    options = {}
+    output = nullcontext()
+    if supported:
+        from wr2.tools.stand_feedback import terminal_stream
+
+        output = terminal_stream()
+        print(
+            "[Pi] Checking standing evidence and servo limits, then verifying torque OFF.",
+            flush=True,
+        )
+        options = qualify_walk.evidence(
+            session.parent, build, bundle, measure_stand=measure_stand
+        )
+        if options["stand_sha256"] != (args.walk if walk else args.measure_stand):
+            parser.error(
+                "Pi standing evidence differs from the Mac. No torque enabled."
+            )
+    elif args.stand:
+        from wr2.tools.qualify_stand import delivery_evidence
+        from wr2.tools.stand_feedback import warning_stream
+
+        output = warning_stream()
+        try:
+            options = delivery_evidence(
+                session.parent, build, bundle, reviewed_delivery=args.reviewed_delivery
+            )
+        except (
+            ValueError,
+            KeyError,
+            OSError,
+            RuntimeError,
+            IndexError,
+            TypeError,
+        ) as exc:
+            parser.error(f"Standing preflight failed. No torque enabled. {exc}")
+    path = session / (
+        "standing_setup.json"
+        if setup_stand
+        else "standing_orientation.json"
+        if measure_stand
+        else "walk.json"
+        if walk
+        else "stand.json"
+        if args.stand
+        else "elbows.json"
+        if args.elbows
+        else "delivery.json"
+    )
+    initialization = {}
+    try:
+        limits, voltage_limits = check_buses(
+            build, walk=supported, initialization=initialization
+        )
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        # No worker was started. Do not claim to have released pre-existing torque.
+        with path.open("x") as stream:
+            json.dump(
+                dict(
+                    passed=False,
+                    completed=False,
+                    preflight_only=True,
+                    initial_torque_reset=initialization,
+                    all_torque_enabled=False,
+                    release_verified=False,
+                    errors=[str(exc)],
+                    fault=dict(
+                        stage="bus_preflight",
+                        error_type=type(exc).__name__,
+                        message=str(exc),
+                    ),
+                ),
+                stream,
+            )
+        print_warning(f"Servo preflight failed before arming. {exc}")
+        return 1
+    if supported:
+        options["voltage_limits"] = voltage_limits
+        options["diagnose_timing"] = args.diagnose_timing
+    elif args.elbows:
         from wr2.tools.elbow_comparison import elbow_build
 
         build = elbow_build(build)
-        policy = None
-    else:
+    elif not args.stand:
         policy = WalkPolicy(
             bundle.contract,
             OnnxPolicy(bundle),
             action_delay_steps=bundle.contract.training_action_delay_steps,
         )
-    path = session / ("elbows.json" if args.elbows else "delivery.json")
-    with path.open("x") as stream:
+    with path.open("x") as stream, output as send:
+        if supported:
+
+            def confirm(prompt):
+                # Queue the prompt behind startup messages so it stays readable.
+                send(prompt.rstrip())
+                return input()
+
+            options["confirm"] = confirm
+            options["warn"] = lambda message: send(f"WARNING {message}")
+            options["progress"] = send
+        elif args.stand:
+            options["warn"] = send
         result = run_check(
             RealWorld(bundle.contract, build),
             policy,
             limits,
             elbows=args.elbows,
             hold_42=args.hold_42,
+            stand=args.stand,
+            walk=walk,
+            measure_stand=measure_stand,
+            setup_stand=setup_stand,
+            **options,
         )
+        result["initial_torque_reset"] = initialization
         json.dump(result, stream, default=json_value, allow_nan=False)
     label = "Elbow comparison" if args.elbows else "Delivery test"
-    if args.hold_42:
+    if setup_stand:
+        label = "Standing setup and release checks"
+    elif measure_stand:
+        label = "Standing measurement and stability checks"
+    elif walk:
+        label = "Walking execution and final stance checks"
+    elif args.stand:
+        label = "Suspended standing test"
+    elif args.hold_42:
         label = "18-servo delivery with ID 42 holding home"
-    print(f"{label} passed." if result["passed"] else f"{label} did not pass.")
+    if (
+        supported
+        and result["passed"]
+        and any(w["kind"] == "servo_voltage" for w in result["warnings"])
+    ):
+        print_warning(
+            f"{label} completed with voltage warnings. Inspect the power system before further motion."
+        )
+    elif args.stand and result["completed"] and not result["passed"]:
+        print_warning(
+            "Suspended test completed and released torque. Pose or command verification incomplete."
+        )
+    else:
+        print(f"{label} passed." if result["passed"] else f"{label} did not pass.")
     for reason in result["errors"]:
         print(reason)
     if not result["shutdown_complete"]:
         print("Cut servo power. Shutdown was not confirmed.")
-    return 0 if result["passed"] else 1
+    return 0 if result["completed" if args.stand else "passed"] else 1
 
 
 if __name__ == "__main__":

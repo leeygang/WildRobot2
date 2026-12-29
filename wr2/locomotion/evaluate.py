@@ -383,7 +383,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     schedules = parser.add_mutually_exclusive_group()
     schedules.add_argument(
         "--paper-benchmark", action="store_true",
-        help="TB's 15-condition per-episode suite, with normalized timing",
+        help="TB's normalized evaluation suite plus any recipe-specific conditions",
     )
     parser.add_argument(
         "--nominal", action="store_true",
@@ -411,7 +411,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     if args.random_commands and (args.commands is not None or args.xy_commands is not None):
         parser.error("--random-commands cannot be combined with --commands")
     if args.paper_benchmark and (args.commands is not None or args.xy_commands is not None or args.random_commands or args.transitions):
-        parser.error("--paper-benchmark defines its own 15 conditions")
+        parser.error("--paper-benchmark defines its own conditions")
     if args.engineering_horizon and not args.paper_benchmark:
         parser.error("--engineering-horizon requires --paper-benchmark")
     if args.nominal and not args.paper_benchmark:
@@ -492,6 +492,7 @@ def evaluate_paper_checkpoint(args):
     for seed in args.seeds:
         report = PaperEvaluator(env, make_policy, args.num_envs, randomize, seed=seed,
                                engineering_horizon=args.engineering_horizon,
+                               selection_metric=config.checkpoints.selection_metric,
                                pushes=getattr(args, "pushes", None)).evaluate(params)
         reports.append({"summary": selection_summary(report, config.checkpoints.selection_metric), **report})
     return {

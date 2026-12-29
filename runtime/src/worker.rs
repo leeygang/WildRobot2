@@ -1,0 +1,779 @@
+//! Three independent bus owners. The shared lock covers only snapshot and queue copies.
+use crate::{
+    config::{Hardware, Motor, PERIOD, ROLES, Units},
+    htd::{Bus, HEALTH, POSITION},
+};
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use std::{
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct Feedback {
+    pub position: Option<u16>,
+    pub position_s: f64,
+    pub velocity_units_s: f64,
+    pub misses: u32,
+    pub recoveries: u32,
+    pub max_read_s: f64,
+    pub writes: u64,
+    pub health: [Option<u16>; 3],
+    pub health_s: [f64; 3],
+    pub health_misses: [u32; 3],
+}
+impl Feedback {
+    fn position(&mut self, value: Option<u16>, now: f64) -> Result<()> {
+        if let Some(units) = value {
+            ensure!(units <= 1000, "bad encoder");
+            if let Some(prev) = self.position {
+                ensure!(now > self.position_s, "non-monotonic encoder time");
+                self.velocity_units_s = (units as f64 - prev as f64) / (now - self.position_s);
+            }
+            self.position = Some(units);
+            self.position_s = now;
+        } else {
+            self.misses += 1;
+        }
+        Ok(())
+    }
+    fn health(&mut self, k: usize, value: Option<u16>, now: f64) {
+        if value.is_some() {
+            self.health[k] = value;
+            self.health_s[k] = now;
+        } else {
+            self.health_misses[k] += 1;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Delivery {
+    pub sequence: u64,
+    pub submit_s: f64,
+    pub start_s: f64,
+    pub finish_s: f64,
+    pub writes: u8,
+}
+
+#[derive(Clone, Copy)]
+struct Batch {
+    units: Units,
+    sequence: u64,
+    submitted: f64,
+    arm: bool,
+    // Only the fixture test can request a resend of an unchanged hold.
+    retry: Option<[bool; 19]>,
+}
+#[derive(Default)]
+struct Slot {
+    pending: Option<Batch>,
+    started: Option<f64>,
+    completed: Option<Delivery>,
+    armed_at: Option<f64>,
+    last_submit: Option<f64>,
+}
+impl Slot {
+    fn check(&self, now: f64, timeout: f64) -> Result<()> {
+        if let Some(t) = self
+            .started
+            .or_else(|| self.pending.filter(|b| !b.arm).map(|b| b.submitted))
+        {
+            ensure!(
+                now - t < (2. * PERIOD).min(timeout),
+                "oldest command exceeded delivery deadline"
+            );
+        }
+        if let Some(t) = self.last_submit.or(self.armed_at) {
+            ensure!(now - t < timeout, "command watchdog expired");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Hub {
+    readings: [Feedback; 19],
+    released: [bool; 19],
+    slots: [Slot; 3],
+    fault: Option<String>,
+    sequence: u64,
+}
+impl Hub {
+    fn check(&self, now: f64, timeout: f64) -> Result<()> {
+        ensure!(self.fault.is_none(), "worker fault: {:?}", self.fault);
+        for slot in &self.slots {
+            slot.check(now, timeout)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Shared {
+    hub: Arc<Mutex<Hub>>,
+    stop: Arc<AtomicBool>,
+    origin: Instant,
+    timeout: f64,
+}
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Hub> {
+        self.hub.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+    fn now(&self) -> f64 {
+        self.origin.elapsed().as_secs_f64()
+    }
+    fn fail(&self, msg: String) {
+        self.stop.store(true, Ordering::Release);
+        self.lock().fault.get_or_insert(msg);
+    }
+}
+
+pub struct Workers {
+    shared: Shared,
+    threads: Vec<JoinHandle<Result<()>>>,
+}
+
+impl Workers {
+    #[cfg(not(target_os = "linux"))]
+    pub fn open(_: &Hardware, _: Instant, _: Arc<AtomicBool>, _: bool) -> Result<Self> {
+        anyhow::bail!("physical serial ports require Linux")
+    }
+    #[cfg(target_os = "linux")]
+    pub fn open(
+        h: &Hardware,
+        origin: Instant,
+        stop: Arc<AtomicBool>,
+        read_only: bool,
+    ) -> Result<Self> {
+        let shared = Shared {
+            hub: Default::default(),
+            stop,
+            origin,
+            timeout: h.timing.command_timeout_s,
+        };
+        let mut workers = Self {
+            shared,
+            threads: vec![],
+        };
+        for (b, role) in ROLES.iter().enumerate() {
+            let mut bus =
+                crate::htd::Htd::open(&h.ports[b]).with_context(|| format!("opening {role}"))?;
+            if !read_only {
+                for motor in &h.buses[b] {
+                    bus.preflight(motor)?;
+                }
+            }
+            let s = workers.shared.clone();
+            let motors = h.buses[b].clone();
+            let health = h.timing.health_poll_interval_s;
+            let priority = 0.7 * h.timing.max_position_age_s[*role];
+            workers.threads.push(
+                thread::Builder::new()
+                    .name(role.to_string())
+                    .spawn(move || owner(bus, &s, b, &motors, health, priority))?,
+            );
+        }
+        Ok(workers)
+    }
+    pub fn snapshot(&self) -> Result<([Feedback; 19], [Option<Delivery>; 3])> {
+        let s = &self.shared;
+        let h = s.lock();
+        h.check(s.now(), s.timeout)?;
+        ensure!(!s.stopped(), "servo workers stopped");
+        Ok((h.readings, std::array::from_fn(|i| h.slots[i].completed)))
+    }
+    pub fn arm(&self, units: Units) -> Result<()> {
+        let s = &self.shared;
+        {
+            let mut h = s.lock();
+            h.check(s.now(), s.timeout)?;
+            ensure!(
+                !s.stopped()
+                    && h.slots
+                        .iter()
+                        .all(|v| v.armed_at.is_none() && v.pending.is_none()),
+                "already armed or stopped"
+            );
+            let batch = Batch {
+                units,
+                sequence: 0,
+                submitted: s.now(),
+                arm: true,
+                retry: None,
+            };
+            for slot in &mut h.slots {
+                slot.pending = Some(batch);
+            }
+        }
+        let end = s.now() + 2.;
+        loop {
+            {
+                let h = s.lock();
+                h.check(s.now(), s.timeout)?;
+                ensure!(
+                    !s.stopped() && s.now() < end,
+                    "arm interrupted or timed out"
+                );
+                if h.slots.iter().all(|v| v.armed_at.is_some()) {
+                    return Ok(());
+                }
+            }
+            thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    pub fn submit(&self, units: Units, expires: f64) -> Result<u64> {
+        self.post(units, expires, None)
+    }
+
+    pub fn fixture_batch(
+        &self,
+        units: Units,
+        expires: f64,
+        retry: [bool; 19],
+    ) -> Result<[Delivery; 3]> {
+        let sequence = self.post(units, expires, Some(retry))?;
+        // Wait before the next submission so even a skipped write has one
+        // unambiguous completion record. Never hold the lock during I/O.
+        self.drain()?;
+        let (_, completed) = self.snapshot()?;
+        let [Some(a), Some(b), Some(c)] = completed else {
+            anyhow::bail!("missing completion on batch {sequence}")
+        };
+        let records = [a, b, c];
+        ensure!(
+            records.iter().all(|d| d.sequence == sequence),
+            "unexpected delivery sequence"
+        );
+        Ok(records)
+    }
+
+    pub fn verified_off(&self) -> [bool; 19] {
+        self.shared.lock().released
+    }
+
+    fn post(&self, units: Units, expires: f64, retry: Option<[bool; 19]>) -> Result<u64> {
+        let s = &self.shared;
+        loop {
+            {
+                let mut h = s.lock();
+                let now = s.now();
+                h.check(now, s.timeout)?;
+                ensure!(
+                    !s.stopped() && now < expires,
+                    "submission deadline expired or stopped"
+                );
+                ensure!(
+                    h.slots.iter().all(|v| v.armed_at.is_some()),
+                    "cannot submit before arming"
+                );
+                // Publish all three slots together. No owner can see a partially posted tick.
+                if h.slots.iter().all(|v| v.pending.is_none()) {
+                    let batch = Batch {
+                        units,
+                        submitted: now,
+                        sequence: h.sequence,
+                        arm: false,
+                        retry,
+                    };
+                    for slot in &mut h.slots {
+                        slot.pending = Some(batch);
+                        slot.last_submit = Some(now);
+                    }
+                    h.sequence += 1;
+                    return Ok(batch.sequence);
+                }
+            }
+            thread::sleep(Duration::from_micros(100));
+        }
+    }
+
+    pub fn drain(&self) -> Result<()> {
+        loop {
+            {
+                let h = self.shared.lock();
+                h.check(self.shared.now(), self.shared.timeout)?;
+                ensure!(!self.shared.stopped(), "stopped before final delivery");
+                if h.slots
+                    .iter()
+                    .all(|v| v.pending.is_none() && v.started.is_none())
+                {
+                    return Ok(());
+                }
+            }
+            thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    pub fn close(&mut self) -> Result<()> {
+        self.shared.stop.store(true, Ordering::Release);
+        let mut errors = vec![];
+        for t in self.threads.drain(..) {
+            match t.join() {
+                Ok(Ok(())) => (),
+                Ok(Err(e)) => errors.push(e.to_string()),
+                Err(_) => errors.push("bus owner panic; release unverified".into()),
+            }
+        }
+        ensure!(errors.is_empty(), "{}", errors.join(", "));
+        Ok(())
+    }
+}
+impl Drop for Workers {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+fn release(bus: &mut impl Bus, motors: &[Motor], s: &Shared) -> Result<()> {
+    let mut pending = [true; 7];
+    for attempt in 0..4 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Send torque-off to every remaining ID before waiting on a silent servo.
+        for (i, m) in motors.iter().enumerate() {
+            if pending[i] {
+                let _ = bus.torque(m.id, false);
+            }
+        }
+        for (i, m) in motors.iter().enumerate() {
+            if pending[i] && matches!(bus.read_field(m.id, 32), Ok(Some(0))) {
+                pending[i] = false;
+                s.lock().released[m.index] = true;
+            }
+        }
+        if !pending[..motors.len()].contains(&true) {
+            return Ok(());
+        }
+    }
+    let failed = motors
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| pending[*i])
+        .map(|(_, m)| m.id)
+        .collect::<Vec<_>>();
+    anyhow::bail!("TORQUE RELEASE UNVERIFIED on IDs {failed:?}")
+}
+
+// A fresh field gets one attempt. For an absent/old reading, yield to any
+// waiting command between attempts. The outer loop resumes the same field.
+fn poll(
+    bus: &mut impl Bus,
+    s: &Shared,
+    b: usize,
+    m: Motor,
+    field: Option<usize>,
+    misses: &mut usize,
+) -> Result<bool> {
+    let f = s.lock().readings[m.index];
+    let (cmd, cached) = if let Some(k) = field {
+        (HEALTH[k], f.health[k].map(|_| f.health_s[k]))
+    } else {
+        (POSITION, f.position.map(|_| f.position_s))
+    };
+    let attempts = if cached.is_some_and(|stamp| s.now() - stamp <= 0.2) {
+        1
+    } else {
+        4
+    };
+    loop {
+        if s.stopped() {
+            return Ok(false);
+        }
+        let begin = s.now();
+        let value = bus.read_field(m.id, cmd)?;
+        let now = s.now();
+        let mut h = s.lock();
+        let f = &mut h.readings[m.index];
+        if let Some(k) = field {
+            f.health(k, value, now);
+        } else {
+            f.position(value, now)?;
+            f.max_read_s = f.max_read_s.max(now - begin);
+            if value.is_some() && *misses > 0 {
+                f.recoveries += 1;
+            }
+        }
+        *misses += usize::from(value.is_none());
+        if value.is_some() || *misses >= attempts {
+            *misses = 0;
+            return Ok(true);
+        }
+        h.slots[b].check(now, s.timeout)?;
+        if h.slots[b].pending.is_some() {
+            return Ok(false);
+        }
+    }
+}
+
+fn owner(
+    mut bus: impl Bus,
+    s: &Shared,
+    b: usize,
+    motors: &[Motor],
+    health_interval: f64,
+    priority: f64,
+) -> Result<()> {
+    let mut touched = false;
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+        let mut sent: [Option<u16>; 19] = [None; 19];
+        let (mut cursor, mut field, mut skips) = (0, 0, 0);
+        let mut next_health = 0.;
+        let (mut encoder_misses, mut health_misses) = (0, 0);
+        while !s.stopped() {
+            let batch = {
+                let mut h = s.lock();
+                let slot = &mut h.slots[b];
+                slot.check(s.now(), s.timeout)?;
+                let next = slot.pending.take();
+                slot.started = next.filter(|v| !v.arm).map(|v| v.submitted);
+                next
+            };
+            if let Some(batch) = batch {
+                let start = s.now();
+                let mut writes = 0;
+                for m in motors {
+                    if s.stopped() {
+                        return Ok(());
+                    }
+                    let units = batch.units[m.index];
+                    if batch.arm {
+                        ensure!(
+                            s.now() - batch.submitted < s.timeout,
+                            "arming hold expired on {}",
+                            ROLES[b]
+                        );
+                    } else {
+                        s.lock().slots[b].check(s.now(), s.timeout)?;
+                    }
+                    let resend = batch.retry.is_some_and(|retry| retry[m.index]);
+                    if batch.retry.is_some() {
+                        let prior = sent[m.index].context("fixture command before initial hold")?;
+                        ensure!(
+                            s.now() - batch.submitted < PERIOD,
+                            "late fixture batch on {}",
+                            ROLES[b]
+                        );
+                        ensure!(
+                            prior.abs_diff(units) <= 1 && (!resend || units == prior),
+                            "invalid fixture movement on ID {}",
+                            m.id
+                        );
+                    }
+                    if batch.arm || resend || sent[m.index] != Some(units) {
+                        touched = true;
+                        bus.move_to(m.id, units)?;
+                        s.lock().readings[m.index].writes += 1;
+                        sent[m.index] = Some(units);
+                        writes += 1;
+                    }
+                    if batch.arm {
+                        ensure!(
+                            !s.stopped() && s.now() - batch.submitted < s.timeout,
+                            "arming interrupted or expired"
+                        );
+                        bus.torque(m.id, true)?;
+                        ensure!(
+                            bus.read_field(m.id, 32)? == Some(1),
+                            "ID {} failed torque confirmation",
+                            m.id
+                        );
+                        s.lock().readings[m.index].health(2, Some(1), s.now());
+                    }
+                }
+                let mut h = s.lock();
+                let slot = &mut h.slots[b];
+                let now = s.now();
+                slot.check(now, s.timeout)?;
+                if batch.arm {
+                    slot.armed_at = Some(now);
+                } else {
+                    slot.started = None;
+                    slot.completed = Some(Delivery {
+                        sequence: batch.sequence,
+                        submit_s: batch.submitted,
+                        start_s: start,
+                        finish_s: now,
+                        writes,
+                    });
+                }
+                if slot.pending.is_some() {
+                    continue;
+                }
+            }
+            let m = motors[cursor];
+            if !poll(&mut bus, s, b, m, None, &mut encoder_misses)? {
+                continue;
+            }
+            let now = s.now();
+            cursor = (cursor + 1) % motors.len();
+            let poll_health = {
+                let h = s.lock();
+                if h.slots[b].pending.is_some() {
+                    continue;
+                }
+                let urgent = motors
+                    .iter()
+                    .any(|m| now - h.readings[m.index].position_s >= priority);
+                if now >= next_health && urgent && skips + 1 < motors.len() {
+                    skips += 1;
+                    false
+                } else {
+                    now >= next_health
+                }
+            };
+            if poll_health && !s.stopped() {
+                let m = motors[field / 3];
+                let k = field % 3;
+                if !poll(&mut bus, s, b, m, Some(k), &mut health_misses)? {
+                    continue;
+                }
+                let now = s.now();
+                field = (field + 1) % (motors.len() * 3);
+                skips = 0;
+                next_health = now + health_interval / (motors.len() * 3) as f64;
+            }
+            thread::sleep(Duration::from_micros(500));
+        }
+        Ok(())
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("bus owner panic")));
+    if let Err(e) = &run {
+        s.fail(format!("{}: {e}", ROLES[b]));
+    }
+    if touched {
+        release(&mut bus, motors, s)?;
+    }
+    run
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_feedback_never_refreshes_the_sample() -> Result<()> {
+        let mut f = Feedback::default();
+        f.position(Some(520), 1.)?;
+        f.position(None, 1.02)?;
+        assert_eq!(f.position_s, 1.);
+        assert_eq!(f.misses, 1);
+        f.position(Some(518), 1.05)?;
+        assert!((f.velocity_units_s + 40.).abs() < 1e-6);
+        f.health(1, Some(12000), 1.);
+        f.health(1, None, 1.05);
+        assert_eq!(f.health_s[1], 1.);
+        assert_eq!(f.health[1], Some(12000));
+        assert!(f.position(Some(530), 1.05).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_batch_cannot_extend_an_older_deadline() {
+        let mut slot = Slot {
+            started: Some(0.),
+            pending: Some(Batch {
+                units: [0; 19],
+                submitted: 0.02,
+                arm: false,
+                sequence: 1,
+                retry: None,
+            }),
+            last_submit: Some(0.02),
+            ..Default::default()
+        };
+        assert!(slot.check(0.039, 0.1).is_ok());
+        assert!(slot.check(0.04, 0.1).is_err());
+        slot.started = None;
+        assert!(slot.check(0.041, 0.1).is_ok());
+        assert!(slot.check(0.061, 0.1).is_err());
+        slot.pending = None;
+        assert!(slot.check(0.121, 0.1).is_err());
+    }
+
+    struct TestBus {
+        events: Arc<Mutex<Vec<(u8, u8)>>>,
+        enabled: bool,
+        fail_arm: bool,
+        silent: bool,
+    }
+    impl Bus for TestBus {
+        fn read_field(&mut self, id: u8, cmd: u8) -> Result<Option<u16>> {
+            if cmd == 32 {
+                self.events.lock().unwrap().push((id, 32));
+                if self.silent && id == 10 {
+                    return Ok(None);
+                }
+                return Ok(Some(self.enabled.into()));
+            }
+            Ok(Some(if cmd == POSITION { 500 } else { 0 }))
+        }
+        fn move_to(&mut self, id: u8, _: u16) -> Result<()> {
+            self.events.lock().unwrap().push((id, 1));
+
+            Ok(())
+        }
+        fn torque(&mut self, id: u8, enable: bool) -> Result<()> {
+            self.events
+                .lock()
+                .unwrap()
+                .push((id, if enable { 31 } else { 0 }));
+            ensure!(!(self.fail_arm && enable && id == 11), "simulated failure");
+            self.enabled = enable;
+            Ok(())
+        }
+    }
+    fn bus() -> TestBus {
+        TestBus {
+            events: Default::default(),
+            enabled: false,
+            fail_arm: false,
+            silent: false,
+        }
+    }
+    fn motors() -> [Motor; 2] {
+        [10u8, 11].map(|id| Motor {
+            id,
+            index: (id - 10) as usize,
+            zero: 500.,
+            scale: 0.004,
+            low: 0,
+            high: 1000,
+        })
+    }
+    fn shared() -> Shared {
+        Shared {
+            hub: Default::default(),
+            stop: Default::default(),
+            origin: Instant::now(),
+            timeout: 0.1,
+        }
+    }
+
+    #[test]
+    fn silent_servo_does_not_block_first_release_of_its_peers() {
+        let mut bus = bus();
+        bus.silent = true;
+        let state = shared();
+        assert!(release(&mut bus, &motors(), &state).is_err());
+        assert_eq!(&state.lock().released[..2], &[false, true]);
+        let e = bus.events.lock().unwrap();
+        assert_eq!(&e[..4], &[(10, 0), (11, 0), (10, 32), (11, 32)]);
+        assert_eq!(e.iter().filter(|&&v| v == (10, 0)).count(), 4);
+    }
+
+    #[test]
+    fn failed_arm_still_releases_every_motor() {
+        let mut bus = bus();
+        bus.fail_arm = true;
+        let events = bus.events.clone();
+        let s = shared();
+        s.lock().slots[0].pending = Some(Batch {
+            units: [500; 19],
+            submitted: 0.,
+            arm: true,
+            sequence: 0,
+            retry: None,
+        });
+        assert!(owner(bus, &s, 0, &motors(), 1., 0.07).is_err());
+        assert!(s.stopped());
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .ends_with(&[(10, 0), (11, 0), (10, 32), (11, 32)])
+        );
+    }
+
+    #[test]
+    fn watchdog_releases_without_controller_progress() {
+        let bus = bus();
+        let e = bus.events.clone();
+        let mut s = shared();
+        s.timeout = 0.025;
+        s.lock().slots[0].pending = Some(Batch {
+            units: [500; 19],
+            submitted: 0.,
+            arm: true,
+            sequence: 0,
+            retry: None,
+        });
+        let error = owner(bus, &s, 0, &motors(), 1., 0.07).unwrap_err();
+        assert!(error.to_string().contains("watchdog"));
+        assert!(
+            e.lock()
+                .unwrap()
+                .ends_with(&[(10, 0), (11, 0), (10, 32), (11, 32)])
+        );
+    }
+
+    #[test]
+    fn a_read_only_owner_never_moves_or_releases() -> Result<()> {
+        let bus = bus();
+        let e = bus.events.clone();
+        let s = shared();
+        let signal = s.clone();
+        let t = thread::spawn(move || owner(bus, &signal, 0, &motors(), 1., 0.07));
+        let start = Instant::now();
+        while s.lock().readings[1].position.is_none() && start.elapsed().as_secs() < 1 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        s.stop.store(true, Ordering::Release);
+        t.join().unwrap()?;
+        assert_eq!(s.lock().readings[1].position, Some(500));
+        assert!(e.lock().unwrap().iter().all(|v| v.1 == 32));
+        Ok(())
+    }
+
+    #[test]
+    fn fixture_retries_only_the_requested_joint_and_verifies_release() -> Result<()> {
+        let mut workers = Workers {
+            shared: shared(),
+            threads: Vec::new(),
+        };
+        workers.shared.timeout = 1.;
+        let mut events = Vec::new();
+        for b in 0..3 {
+            let state = workers.shared.clone();
+            let bus = bus();
+            events.push(bus.events.clone());
+            let mut group = motors();
+            for m in &mut group {
+                m.index += b * 2;
+            }
+            workers.threads.push(thread::spawn(move || {
+                owner(bus, &state, b, &group, 1., 0.07)
+            }));
+        }
+        workers.arm([500; 19])?;
+        let movement = workers.fixture_batch([501; 19], workers.shared.now() + 0.1, [false; 19])?;
+        assert_eq!(movement.map(|b| b.writes), [2, 2, 2]);
+        let mut retry = [false; 19];
+        retry[3] = true;
+        let batches = workers.fixture_batch([501; 19], workers.shared.now() + 0.1, retry)?;
+        assert_eq!(batches.map(|b| b.writes), [0, 1, 0]);
+        assert_eq!(batches.map(|b| b.sequence), [1; 3]);
+        workers.close()?;
+        assert_eq!(workers.verified_off()[..6], [true; 6]);
+        assert_eq!(
+            events[1]
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&e| e == (11, 1))
+                .count(),
+            3
+        );
+        Ok(())
+    }
+}

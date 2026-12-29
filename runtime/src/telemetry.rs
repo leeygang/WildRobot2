@@ -1,0 +1,156 @@
+//! A bounded writer keeps formatting and disk IO off the control thread.
+use crate::{
+    config::{Hardware, Joints, Motor, ROLES, Units},
+    policy::Output,
+    robot::Snapshot,
+};
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    fs::File,
+    io::{BufWriter, Write},
+    path::Path,
+    sync::mpsc::{self, SyncSender},
+    thread::{self, JoinHandle},
+};
+
+#[derive(Serialize)]
+pub struct Tick {
+    pub event: &'static str,
+    pub index: usize,
+    pub state: &'static str,
+    pub command: [f32; 3],
+    pub time_s: f64,
+    #[serde(flatten)]
+    pub feedback: Snapshot,
+    pub read_s: f64,
+    pub inference_s: f64,
+    pub submit_s: f64,
+    pub sequence: Option<u64>,
+    #[serde(flatten)]
+    pub output: Option<Output>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_rad: Option<Joints>,
+    pub target_units: Option<Units>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Record {
+    Tick(Box<Tick>),
+    Event(Value),
+}
+
+pub struct Log {
+    tx: SyncSender<Record>,
+    writer: JoinHandle<Result<()>>,
+    blocking: bool,
+}
+
+impl Log {
+    pub fn open(path: &Path, hardware: Option<&Hardware>) -> Result<Self> {
+        let blocking = hardware.is_none();
+        let boards = hardware.map(|h| h.buses.clone());
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = BufWriter::with_capacity(65536, File::create_new(path)?);
+        let (tx, rx) = mpsc::sync_channel(256);
+        let writer = thread::Builder::new()
+            .name("wr2-log".into())
+            .spawn(move || {
+                for record in rx {
+                    if let (Record::Tick(tick), Some(boards)) = (&record, &boards) {
+                        let mut row = serde_json::to_value(tick)?;
+                        row["hardware"] = hardware_record(tick, boards)?;
+                        serde_json::to_writer(&mut file, &row)?;
+                    } else {
+                        serde_json::to_writer(&mut file, &record)?;
+                    }
+                    file.write_all(b"\n")?;
+                }
+                file.flush()?;
+                Ok(())
+            })?;
+        Ok(Self {
+            tx,
+            writer,
+            blocking,
+        })
+    }
+    fn write(&self, r: Record) -> Result<()> {
+        if self.blocking {
+            ensure!(self.tx.send(r).is_ok(), "logger failed");
+        } else {
+            ensure!(self.tx.try_send(r).is_ok(), "logger failed or fell behind");
+        }
+        Ok(())
+    }
+    pub fn tick(&self, tick: Tick) -> Result<()> {
+        self.write(Record::Tick(Box::new(tick)))
+    }
+    pub fn event(&self, value: Value) -> Result<()> {
+        self.write(Record::Event(value))
+    }
+    pub fn finish(self) -> Result<()> {
+        drop(self.tx);
+        self.writer.join().ok().context("logger panicked")?
+    }
+}
+
+// Retain the Python qualify_runtime.summarize input, including nulls for missing
+// replies. All collection and conversion below runs on the log thread.
+fn hardware_record(tick: &Tick, boards: &[Vec<Motor>; 3]) -> Result<Value> {
+    let data = tick.feedback.hardware.context("missing hardware record")?;
+    let now = tick.feedback.observation_time_s;
+    let imu = data.imu;
+    let mut result = json!({"imu":imu,"imu_age_s":[now-imu.quaternion_s,now-imu.gyro_s],
+        "unobserved_joints":["head_pitch","neck_yaw"],"buses":{}});
+    for (b, role) in ROLES.iter().enumerate() {
+        let f = boards[b]
+            .iter()
+            .map(|m| data.servos[m.index])
+            .collect::<Vec<_>>();
+        let positions = f.iter().map(|v| v.position).collect::<Vec<_>>();
+        let times = f
+            .iter()
+            .map(|v| v.position.map(|_| v.position_s))
+            .collect::<Vec<_>>();
+        let ages = times.iter().map(|v| v.map(|t| now - t)).collect::<Vec<_>>();
+        let health = f
+            .iter()
+            .map(|v| {
+                [
+                    v.health[0].map(f64::from),
+                    v.health[1].map(|mv| mv as f64 / 1000.),
+                    v.health[2].map(f64::from),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let stamps = f
+            .iter()
+            .map(|v| std::array::from_fn::<_, 3, _>(|k| v.health[k].map(|_| v.health_s[k])))
+            .collect::<Vec<_>>();
+        let health_age = stamps
+            .iter()
+            .map(|a| a.map(|t| t.map(|t| now - t)))
+            .collect::<Vec<_>>();
+        result["buses"][*role] = json!({
+            "position_units":positions,"position_time_s":times,"position_age_s":ages,
+            "velocity_units_s":f.iter().map(|v|v.position.map(|_|v.velocity_units_s)).collect::<Vec<_>>(),
+            "health":health,"health_time_s":stamps,"health_age_s":health_age,
+            "position_misses":f.iter().map(|v|v.misses).collect::<Vec<_>>(),
+            "position_recoveries":f.iter().map(|v|v.recoveries).collect::<Vec<_>>(),
+            "max_position_read_s":f.iter().map(|v|v.max_read_s).fold(0.,f64::max),
+            "health_misses":f.iter().map(|v|v.health_misses).collect::<Vec<_>>(),
+            "write_commands":f.iter().map(|v|v.writes).sum::<u64>(),
+            "last_submit_s":data.delivery[b].map(|d|d.submit_s),"completed":data.delivery[b]
+        });
+        if let Some(units) = tick.target_units {
+            result["target_units"][*role] =
+                json!(boards[b].iter().map(|m| units[m.index]).collect::<Vec<_>>());
+        }
+    }
+    Ok(result)
+}

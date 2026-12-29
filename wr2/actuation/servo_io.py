@@ -34,9 +34,20 @@ class ServoIO:
     def _can_retry(self):
         return self.retry_allowed is None or self.retry_allowed()
 
-    def _read(self, operation, sid, *, warn=False):
+    def _read(
+        self,
+        operation,
+        sid,
+        *,
+        warn=False,
+        prior_misses=0,
+        on_timeout=None,
+        retries=RETRIES,
+    ):
+        # A worker can yield the bus to a command between attempts. Count
+        # only new misses here, but resume the original retry budget.
         self.last_read_misses = 0
-        for attempt in range(RETRIES + 1):
+        for attempt in range(prior_misses, retries + 1):
             if attempt:
                 if warn:
                     print(
@@ -48,8 +59,12 @@ class ServoIO:
                 value = operation(sid)
             except SafetyTimeout:
                 raise
-            except OSError:
-                if attempt == RETRIES or not self._can_retry():
+            except OSError as exc:
+                # Only background feedback polls opt in. A timed-out query
+                # counts as a miss even when a queued target preempts retry.
+                if on_timeout is not None and isinstance(exc, TimeoutError):
+                    on_timeout(sid, attempt + 1)
+                elif attempt == retries or not self._can_retry():
                     raise
                 value = None
             if value is not None:  # Zero position and torque-off are valid.
@@ -59,17 +74,64 @@ class ServoIO:
                 break
         return None
 
-    def read_position(self, servo_id: int) -> int | None:
-        return self._read(self.raw.read_position, servo_id)
+    def read_position(
+        self, servo_id: int, *, prior_misses=0, on_timeout=None, retries=RETRIES
+    ) -> int | None:
+        return self._read(
+            self.raw.read_position,
+            servo_id,
+            retries=retries,
+            prior_misses=prior_misses,
+            on_timeout=on_timeout,
+        )
 
-    def read_loaded(self, servo_id: int, *, warn=False) -> bool | None:
-        return self._read(self.raw.read_loaded, servo_id, warn=warn)
+    def confirm_position_once(self, servo_id: int) -> int | None:
+        """One new wire transaction inside a time-bounded anomaly check."""
+        return self.raw.read_position(servo_id)
 
-    def read_voltage_v(self, servo_id: int) -> float | None:
-        return self._read(self.raw.read_voltage_v, servo_id)
+    @property
+    def position_frame(self):
+        return getattr(self.raw, "last_position_frame", None)
 
-    def read_temperature_c(self, servo_id: int) -> int | None:
-        return self._read(self.raw.read_temperature_c, servo_id)
+    def read_loaded(
+        self,
+        servo_id: int,
+        *,
+        warn=False,
+        prior_misses=0,
+        on_timeout=None,
+        retries=RETRIES,
+    ) -> bool | None:
+        return self._read(
+            self.raw.read_loaded,
+            servo_id,
+            retries=retries,
+            warn=warn,
+            prior_misses=prior_misses,
+            on_timeout=on_timeout,
+        )
+
+    def read_voltage_v(
+        self, servo_id: int, *, prior_misses=0, on_timeout=None, retries=RETRIES
+    ) -> float | None:
+        return self._read(
+            self.raw.read_voltage_v,
+            servo_id,
+            retries=retries,
+            prior_misses=prior_misses,
+            on_timeout=on_timeout,
+        )
+
+    def read_temperature_c(
+        self, servo_id: int, *, prior_misses=0, on_timeout=None, retries=RETRIES
+    ) -> int | None:
+        return self._read(
+            self.raw.read_temperature_c,
+            servo_id,
+            retries=retries,
+            prior_misses=prior_misses,
+            on_timeout=on_timeout,
+        )
 
     def read_id(self, servo_id: int) -> int | None:
         return self._read(self.raw.read_id, servo_id)
@@ -115,6 +177,11 @@ class ServoIO:
                 raise error
             self.write_retries += 1
 
+    def move_once(self, servo_id: int, position: int, duration_ms: int) -> None:
+        """Stream one setpoint without a retry or a stored-command query."""
+        if self.raw.move(servo_id, position, duration_ms) is False:
+            raise IncompleteWrite(f"Servo {servo_id} write failed")
+
     def move(self, servo_id: int, position: int, duration_ms: int) -> None:
         # Timed position commands have no ACK. Only read the stored command
         # after an I/O failure, keeping the successful 50 Hz path write-only.
@@ -145,6 +212,35 @@ class ServoIO:
             confirmed=confirmed,
             verify="torque enable" if loaded else "torque unload",
         )
+
+    def release_all(self, servo_ids, *, retry_delay_s):
+        """Send torque-off to the entire bus before waiting for any reply."""
+        checks = {sid: [] for sid in servo_ids}
+        pending = list(checks)
+        for attempt in range(RETRIES + 1):
+            if attempt:
+                time.sleep(retry_delay_s)
+                self.write_retries += len(pending)
+                self.read_retries += len(pending)
+            # One raw write/read pair per round. Torque-off is idempotent.
+            # A silent servo must never delay the first unload of its peers.
+            for sid in pending:
+                row = {"loaded": None}
+                checks[sid].append(row)
+                try:
+                    if self.raw.set_loaded(sid, False) is False:
+                        row["write_error"] = "Incomplete torque-off write"
+                except Exception as exc:
+                    row["write_error"] = str(exc)
+            for sid in pending:
+                try:
+                    checks[sid][-1]["loaded"] = self.raw.read_loaded(sid)
+                except Exception as exc:
+                    checks[sid][-1]["read_error"] = str(exc)
+            pending = [sid for sid in pending if checks[sid][-1]["loaded"] is not False]
+            if not pending:
+                break
+        return checks
 
     def write_id(self, old_id: int, new_id: int, *, sleep_fn=time.sleep) -> None:
         def confirmed():

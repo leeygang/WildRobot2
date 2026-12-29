@@ -1,0 +1,29 @@
+[package]
+name = "wr2-runtime"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+[[bin]]
+name = "wr2"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic"] }
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_yaml = "0.9"
+sha2 = "0.10"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+serialport = { version = "4", default-features = false }
+ctrlc = { version = "3", features = ["termination"] }
+spidev = "0.7"
+gpio-cdev = "0.6"
+
+[build-dependencies]
+cc = "1"

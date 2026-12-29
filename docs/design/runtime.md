@@ -125,8 +125,9 @@ verifies the physical `imu.axis_map` in `motors.yml` and measures a fixed
 
 Three bus owners operate independently at 115200 baud with a 6/6/7-servo split.
 They round-robin encoders, stagger temperature/voltage/torque-enable reads and
-accept only the latest queued target. Identical targets can skip redundant
-writes; no nonzero deadband changes policy outputs. Encoder velocities use the
+keep one pending target per board. The supported walk stops before replacing
+an outstanding queued target. Identical targets can skip redundant writes.
+Encoder velocities use the
 actual intervals between successful replies. The command duration is 20 ms,
 matching WR2's low-load qualification protocol. Command submission, completion
 and queue latency are recorded separately.
@@ -262,24 +263,75 @@ validated ONNX bundle and takes a snapshot of the Pi's installed
 `motors.yml`. It collects 1,500 ticks at 50 Hz (about 30 seconds after
 startup). It returns the configuration snapshot, manifest, raw ticks and
 `summary.json` under `results/runtime/qualification/<session>/` on the Mac.
-The report checks the 19 encoder ages, health ages, IMU sample rate and
+The report checks the 19 encoder ages, health ages, torque states, IMU sample rate and
 freshness, inference and loop timing, zero servo target submissions and
-clean shutdown. With the current settings a tick interval over 25 ms fails.
+clean shutdown. In standalone diagnostics, `--stand`, `--measure-stand` and `--walk`,
+all sensor readings and timing findings are warnings. This includes a
+tick interval over 25 ms, stale feedback, repeated samples and an early
+sensor fault with a clean shutdown. `diagnostic_only` in `summary.json`
+indicates this mode. A completed diagnostic never authorizes motion.
+Interrupts, unexpected commands, invalid session evidence or unconfirmed
+shutdown still block the handoff to the next process.
+
+Read-only operation leaves existing torque unchanged. `torque_on_samples`
+counts distinct feedback timestamps per affected joint. Repeated snapshots
+of the same sample count once. A clean read-only shutdown only confirms
+that the workers closed.
+
+**Support the full weight of WR2 before starting any powered test.** After
+the read-only stage, the Pi initializes every powered attempt with torque
+off, including retries. This can release a joint **before the motion
+prompt**. The Pi checks the configured IDs, modes and travel limits, then
+sends torque-off to servos still on or missing a torque reply. It verifies
+release with up to three retries and records the attempts under
+`initial_torque_reset`. Already-off servos need no write. Unconfirmed
+release blocks arming. The reset leaves servo zeros, EEPROM and policy
+targets unchanged. The Pi measures the starting pose again before motion.
 
 Runtime and alignment share [ServoIO](../../wr2/actuation/servo_io.py).
-Each read or write gets one attempt and **up to three retries**. Stop requests,
-pending commands and the watchdog take priority. A moving target also has
-a retry deadline of one control period (20 ms) from submission. Torque release
-has its own retry budget during shutdown. Only a valid response updates the
-position timestamp. The leg and upper-body freshness limits remain 100 ms
-and 250 ms. A stale reading stops the run and names the joint and ID.
+The default is one attempt and up to three retries. Walking uses
+[single-attempt streaming writes and cache-aware polling](#walking-servo-requests).
+Stop requests, pending commands and the watchdog take priority.
+Torque release has its own retry budget. Only a valid response updates the
+position timestamp. The leg and upper-body age limits are 100 ms and
+250 ms. After initialization, the read-only loop keeps collecting if
+valid cached servo readings exceed their age limits. During `--walk`
+preflight, both hosts treat late or missing encoder and health readings as warnings.
+The Mac prints one warning per joint and reading type after collection.
+Look for `stale_encoder` and `stale_health` in `summary.json` for the first
+affected tick, number of late ticks, peak age and limit.
+
+If a servo does not reply within its retry budget, the read-only worker keeps
+polling the other servos and returns to that ID on the next sweep.
+`missed_replies` counts unanswered attempts, including timeouts. A cached
+reading keeps its actual timestamp. When the first reply is still missing
+after the five-second startup wait, the raw value and timestamp are
+`null` in `hardware.buses`. The `missing_feedback` warnings count affected
+ticks by joint. A missing torque reading stays unknown.
+
+For timing only, the read-only actor uses zero position error and zero
+velocity for joints without an encoder reading. See
+`hardware.neutral_input_joints` for those joints. Their policy inputs
+are placeholders. The next valid reply restores measured inputs.
+[ToddlerBot's bulk reader](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_control/dynamixel_client.cpp#L221-L263)
+also continues after missing replies. WR2 uses the policy home for a neutral
+input because a raw HTD encoder value of zero represents an endpoint.
+The read-only process discards all targets and cannot enable torque.
+
+Walking preflight checks the integrity of the log and reports incomplete
+sensor collection as a warning when shutdown is confirmed.
+The Pi checks fresh feedback again before enabling torque. During powered
+`--walk`, a late encoder on a responding board triggers a
+[per-joint hold](#walking-servo-requests). Delivery, elbow comparison and
+standalone measurements retain their own freshness checks.
 
 On a failed run, the summary retains metrics from completed ticks. The fault
 message gives the age at the rejected tick, which can be higher than the last
 logged age. `position_misses` counts requests with no valid position reply,
 including failed retries. `position_recoveries` counts reads that succeeded
 after one or more misses. Both counters include startup. `max_position_read_s`
-includes retries within a single position read. `io_retries` reports extra
+includes consecutive retries within one read call. If a command interrupts
+the read, the resumed call is timed separately. `io_retries` reports extra
 reads and writes per worker bus. `shutdown_complete` records cleanup separately.
 
 For a stale IMU failure, keep WR2 supported with servo power on, torque off
@@ -290,8 +342,10 @@ the Mac.
 uv run --extra dev python -m wr2.tools.qualify_runtime --host wrdev.local --diagnose-timing
 ```
 
-The 50 ms IMU limit and the requirement for a new sample every tick still
-apply. `max_imu_age_s` covers completed ticks. `imu_fault.age_s` records the
+The read-only IMU age and sample gap thresholds remain 50 ms. The walking
+preflight reports repeated samples as warnings. Delivery and the elbow
+comparison require a new sample every tick.
+`max_imu_age_s` covers completed ticks. `imu_fault.age_s` records the
 ages rejected by the runtime. `imu_stalled_ticks` lists zero-based indices
 where the sample counter or timestamp failed to advance. A sample gap
 measures two received reports, so it cannot include an unfinished wait.
@@ -302,12 +356,16 @@ Python garbage collection, SPI reads, sample calls and time between polls.
 Compare their monotonic timestamps with `fault_time_s` and `imu_poll`, which
 records the last completed poll and consecutive polls without data. A long
 register read can include scheduling delays. Overlapping intervals must
-not be added together. The tracer only runs during the read-only stage.
+not be added together. With `--walk --diagnose-timing`, the Pi also records
+the powered portion separately in `walk.json`.
 
 WildRobot's `servo_io_worker.py` gives encoder reads priority when the oldest
 position reaches 70% of the configured age limit. WR2 follows that rule at
-70 ms on either leg and 175 ms on the upper body. A pending command also takes
-priority. The worker keeps the delayed health request at the front of the
+70 ms on either leg and 175 ms on the upper body. Like WildRobot's retry
+queue, WR2 preserves an interrupted encoder read. It sends the pending
+command first, then retries the same servo before advancing to the next ID.
+The original three-retry budget spans those interruptions. The worker keeps
+the delayed health request at the front of the
 queue and services it within one sweep so health checks continue under load.
 
 ToddlerBot's Dynamixel client supports bulk reads. WR2 polls individual
@@ -326,6 +384,34 @@ actions are not sent to hardware; it is a timing test, not a balance evaluation.
 They never enable, disable or move servos, including on exit. Fresh valid
 encoder, gyro/quaternion and health samples are required before startup succeeds.
 
+#### Compare Python and Rust without commanding the motors
+
+After [deploying and testing the Rust build](../../scripts/deploy_wrdev.sh),
+keep WR2 supported with feet unloaded, torque off and all three servo buses
+and the IMU powered. Stop other USB and SPI controllers. From the Mac run
+
+```bash
+bash scripts/compare_wrdev.sh
+```
+
+The launcher reads the verified Pi build path and binary digest from
+`build/wrdev/deploy.log`. It uses the installed motor configuration and
+standing pose, falling back to the deployed session pose if there is no
+installed pose. Both runners use the same ONNX Runtime library, policy bundle,
+0.06 × scale forward command, half tempo, zero software delay and 50 Hz tick.
+Python runs first and last, with two Rust runs between them to balance
+time-order effects. Each run records 1,500 ticks and replays them offline.
+The comparison leaves existing torque unchanged and never sends a target.
+
+Look in `results/runtime/comparison/<run>/` for the collection log and
+`traces/comparison.json`. Review each trial's qualification errors and
+warnings alongside the pooled metrics. The analyzer measures absolute tick
+period error, feedback age at observation assembly and the spacing of new
+encoder timestamps seen by the policy. A cached reading counts toward
+repetition, never as a new sample. Periods never cross process boundaries.
+The policy time includes observation processing and target generation.
+This test cannot measure command delivery or authorize powered operation.
+
 ### 3. Supported command delivery from the Mac
 
 The read-only pass checks the input side. The optional delivery stage
@@ -342,8 +428,8 @@ torque off. Keep the separately controlled head and neck at home.
 uv run --extra dev python -m wr2.tools.qualify_runtime --host wrdev.local --delivery
 ```
 
-Add `--dry-run` for a local preview with no SSH or hardware access. With
-neither `--delivery` nor `--elbows` the command stays read-only.
+Add `--dry-run` for a local preview with no SSH or hardware access. Without
+`--delivery`, `--elbows`, `--stand`, `--measure-stand` or `--walk` the command stays read-only.
 
 1. The Mac collects a fresh 1,500-tick read-only run using the same pinned
    code, bundle and hardware snapshot as the delivery test. Failure stops
@@ -502,7 +588,805 @@ An unsafe reading, missed deadline or failed settling check stops motion.
 Keep `timing.qualified` false and review the comparison before repeating full
 delivery. This diagnostic never runs the walking policy during motion.
 
-### 4. Supported trials on the Pi, only after qualification
+### 4. Suspended standing from the Mac (Stage A)
+
+Use a rigid support that carries the full weight of WR2 by the torso, upright.
+**Both feet must stay clear of the floor**, including when the knees extend
+again. Leave room for the hips, knees, ankles and arms to move freely. Keep
+head and neck at home, stop other controllers and keep the physical motor
+power cutoff within reach. Support WR2 through torque release. A Wi-Fi
+disconnect may take time to reach the Pi.
+
+From the Mac repository root, preview the command and local delivery record
+without opening a connection.
+
+```bash
+uv run --extra dev python -m wr2.tools.qualify_runtime --host wrdev.local --stand --dry-run
+```
+
+With the fixture secure, servo power on and torque initially off, run the
+attended test.
+
+```bash
+uv run --extra dev python -m wr2.tools.qualify_runtime \
+  --host wrdev.local --stand --diagnose-timing
+```
+
+1. The Mac and Pi repeat the 1,500-tick read-only check. By default the Pi requires
+   the latest delivery on that Pi to have passed with verified release,
+   matching hardware configuration and the same policy bundle. It checks
+   actual servo IDs, torque, position modes, EEPROM limits and telemetry.
+2. Review **both** movements in the Mac terminal. The table shows measured
+   position, first legal hold, standing home and calibrated zero for all
+   19 servos. Check clearance through full extension, including the floor,
+   wiring and fixture. Press Enter to cancel or type **ARM** to authorize
+   the test. A pose change over five units during confirmation cancels it.
+3. Like ToddlerBot's `StandPolicy` in `toddlerbot/policies/stand.py`, the
+   Pi interpolates to the policy bundle's observation home. Only the
+   read-only workload runs walking inference. Both ramps use independent
+   durations at 50 Hz, up to one unit every two ticks (6°/s), with a minimum
+   of 84 ticks per ramp. Brief tracking errors do not pause the ramps.
+4. Check home for one second, then hold for five seconds. Check the last
+   three distinct readings at each endpoint. At least two must be within
+   five units (1.2°) of home. The reviewed joint and right elbow require
+   all three. A missed check produces a warning. The schedule continues.
+5. Return toward each servo's measured `zero_unit` in the Pi's `motors.yml`.
+   Zero means MJCF joint angle zero. The knees normally extend 165 units
+   (39.6°) over 6.60 seconds. Left ankle roll stays at 496 and the right
+   elbow at 503. After one second at zero, all three final readings per
+   joint must be within five units for verification. The workers release
+   and verify torque. Keep supporting WR2 until release is confirmed.
+
+#### Suspended standing warnings and stops
+
+- **Repeated IMU samples during read-only diagnostics.** Review `warnings`
+  and `imu_stalled_ticks` in `summary.json`. The Pi checks live freshness
+  again before and during motion. This follows the latest-state
+  read in [ToddlerBot](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/sim/real_world.py)
+  with WR2's additional freshness and recovery checks.
+- **One or more joints silent.** Hold only their previous targets and
+  keep polling. There is no individual encoder timeout that stops this
+  sequence. The other joints follow the scheduled ramps. A joint with
+  fresh feedback can rejoin a ramp at the usual speed. During the return
+  it moves only toward zero. No joint jumps to catch up.
+- **Whole board silent.** Stop when the board's freshness window has expired
+  and every servo on that board has been polled without a position reply
+  since the last response. Also stop if polling itself stalls for that
+  window. The installed windows are 100 ms per leg board and 250 ms for
+  the upper body. A slow sweep with retries gets time to reach the last
+  responding ID. A valid reply with an implausible position proves that
+  the board is communicating. It cannot refresh the trusted position.
+  The distinction follows the separate transaction and per-ID checks
+  in ToddlerBot's [Dynamixel client](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_control/dynamixel_client.cpp).
+  WR2 polls HTD servos individually and uses its own board timings.
+- **Unexpected tilt.** Stop when torso tilt reaches the configured 0.5 rad
+  (28.6°). The IMU detects tilt, so an upright vertical drop may go
+  undetected. Use a secure fixture. Lost IMU monitoring, command watchdog
+  expiry, transport failure, unsafe voltage, temperature, torque or installed
+  travel, and invalid data still invoke safety shutdown. A stop skips the
+  return and triggers torque release. Cut power if motion is unsafe or
+  release cannot be confirmed.
+- **Individual tracking or health issue.** A tracking error over 15 units
+  (3.6°), overdue health data, or a protected joint outside its hold band
+  isolates that joint. A sudden 16–20 unit jump at a steady unprotected
+  target can receive up to three read-only checks within one tick. Two
+  agreeing good replies clear the spike. Otherwise the worker continues
+  polling until a reading is within five units of its target. Suspect
+  samples stay out of the trusted cache. No stale sample counts toward
+  verification or authorizes a resend.
+- **Ordinary position misses.** Three distinct readings 6–15 units from a
+  stationary target can trigger a resend for that joint. Each joint gets
+  up to three such retries at home and three at zero. Right elbow 42 and
+  the reviewed joint receive no automatic correction. Retries never
+  restart the hold or extend a phase. Late batches and missed endpoint
+  checks produce warnings.
+
+Review `stand.json` under `results/runtime/qualification/<session>/` on the Mac.
+The adjacent `summary.json` covers the read-only stage. The Pi streams warnings
+outside the control thread. Check these fields before further motion.
+
+- `completed` means the sequence finished with verified release. The diagnostic
+  command can exit successfully with `passed: false`. A pass also requires
+  `pose_verified` at all three endpoints and `command_trace_verified`. The Mac
+  checks the recorded targets and diagnostics even for an unverified pose.
+  Check `unverified_joints`, `settled_units`, `phase_ticks` and `metrics`.
+- `warnings` records the first and peak age for each delay and the tick
+  where fresh feedback returned. An absent recovery tick means recovery was
+  unconfirmed. Communication retry counts are cumulative across the session.
+- `encoder_events` records raw frames when available, timestamps, preceding
+  readings, rereads and the decision. Use synchronized video or an independent
+  encoder to distinguish movement from a sensor error. `position_retries`
+  lists resend requests. `endpoint_outliers` and `hold_misses` record misses.
+
+These exceptions apply only to the suspended standing test and its preflight.
+Delivery, general qualification, walking checks and `timing.qualified` are unchanged.
+
+#### Resume after reviewing a short return
+
+For suspended standing only, the operator can name the latest reviewed
+delivery session when a single joint returned one encoder count short of
+the travel threshold. For the December 25 left hip roll result, run this
+from the Mac with the same fixture and precautions as above.
+
+```bash
+uv run --extra dev python -m wr2.tools.qualify_runtime \
+  --host wrdev.local --stand --diagnose-timing \
+  --reviewed-delivery 20261225_204549_569770
+```
+
+The Mac and Pi check the named delivery and the immediately preceding pass
+against the hardware configuration and policy bundle. The review checks
+the recorded strokes, timing, fresh feedback, all three return retries,
+endpoint accuracy and verified torque release. A different failure, a
+newer delivery, or a missing prior pass blocks this path.
+
+The original delivery stays failed. The standing test repeats its read-only
+preflight and starts from the current pose after **ARM**. The reviewed joint
+must already be within five units of standing home before and after
+confirmation. A deviation during motion generates a warning and holds that joint. For ID 11 this
+means 503–513 around a target of 508 with the reviewed configuration.
+The test records both sessions in `stand.json` under `delivery_session`
+and `delivery_review`. It never repeats the powered delivery stroke or
+changes authorization for walking.
+
+### Tune and save the standing pose
+
+From the Mac repository root, use the standalone command
+
+```bash
+uv run --extra dev --extra runtime python -m wr2.tools.setup_standing \
+  --host wrdev.local --diagnose-timing
+```
+
+Add `--dry-run` to preview the initial hip targets without SSH.
+**Fit a full-weight overhead harness before starting.** Put both feet
+flat on a level, nonslip floor. Leave room for full knee extension and
+keep the power cutoff within reach. Initialization can release residual
+torque before the motion prompt. Keep hands clear throughout.
+
+1. After read-only diagnostics and torque-off initialization, inspect the
+   starting pose and type **SETUP**. WR2 moves to each servo's calibrated
+   zero, verifies it, then moves to the saved standing pose. On first use
+   it starts from the same hip targets as `--measure-stand`.
+2. Let WR2 settle for five seconds. At **READY**, read the IMU pitch, roll
+   and left/right hip targets. Positive pitch means forward. Type one key
+   and press **Enter**. Wait for the next **READY** before another change.
+
+   | Key | Action |
+   |---|---|
+   | `f` or `F` | Lean forward by adjusting each hip 3 or 5 encoder units |
+   | `b` or `B` | Lean backward by adjusting each hip 3 or 5 encoder units |
+   | `s` | Accept the stable targets, release torque, verify and save |
+   | `q` | Release torque without changing the saved pose |
+
+   The joints are mirrored. For the current wiring `f` adds 3 units to
+   ID 10 and subtracts 3 from ID 20. Each change ramps at one count per
+   40 ms. Both limits are checked before either hip moves. The increments
+   correspond to 0.72° or 1.20° of **joint travel**. Read the resulting
+   torso angle from the IMU. No walking policy runs during motion.
+3. Setup uses the last half-second of feedback to check for verified joint
+   targets and gyro RMS at most 0.05 rad/s. Pitch, roll and combined tilt
+   are diagnostic. A steady lean above 5° allows both adjustment directions
+   and saving. Inputs during movement or settling are discarded. Press
+   `q` and Enter at any time to release without saving.
+   Servo travel limits and the independent fall cutoff (`timing.max_tilt_rad`)
+   still apply. The walking trial reports torso tilt separately from
+   stillness and joint tracking.
+
+The Mac replays the Pi's `standing_setup.json` before installing a saved
+pose. Both machines store `wr2/descriptions/wr2/standing_pose.json` with
+the model fingerprint and absolute joint targets in radians. Servo zeros,
+IMU calibration and existing policy artifacts are unchanged. Each trial
+keeps a snapshot of its starting pose. After saving, include the new JSON
+file in the checkout used for Linux training.
+
+New training runs use the saved stance for the grounded reset, standing
+reference, observation home and action center. Existing actors keep the
+input normalization and action center recorded in their bundles. Runtime
+starts and returns at the saved targets and limits the first policy step
+from that pose. The launcher replays the latest matching setup and its
+original suspended stand before offering a supported walk. A changed
+or unverified setup cannot authorize a walk.
+
+### Compare standing poses in MuJoCo
+
+On the Mac, run these commands from the repository root. They use the
+local restored 40M bundle, the servo calibration and `standing_pose.json`.
+No SSH or hardware is used.
+
+```bash
+uv run --extra sim python -m wr2.tools.compare_standing
+open results/runtime/standing_comparison/comparison.png
+uv run --extra sim mjpython -m wr2.tools.compare_standing --view
+```
+
+The [one-time macOS setup](wr2_stance_diagnostic_20261018.md#one-time-macos-library-setup-for-uvs-standalone-python)
+applies if a fresh uv environment cannot load libpython. In the viewer, press
+**1** for the original policy home, **2** for the untuned forward stance,
+or **3** for the saved pose. The camera stays fixed when switching poses.
+The PNG compares all three at the same scale. The adjacent `metrics.json`
+contains the numeric results.
+
+Each simulation holds the position targets in `scene.xml` with a free base
+on level ground for five seconds. The measurements average the last
+second. The torso angle comes from the torso quaternion. The whole-body
+center of mass includes every body under the torso. Its forward offset is
+relative to the midpoint of the two foot-center sites. Rear and front
+margins are horizontal distances to the rearmost and foremost loaded
+contact points. These static margins do not measure dynamic balance.
+
+See [the saved-pose evaluation](wr2_stance_655_364.md) before using this
+pose for training or interpreting a first-step warning.
+
+### Measure the standing pose before taking a step
+
+`--measure-stand` checks the saved stance against the digital level.
+The +2° to +3° pitch goal applies only to the fallback pose when there
+is no saved stance. That pose changes only the two hip pitch targets during the ramp from
+calibrated zero to standing. The pose remains fixed during the hold.
+Check the targets on the Pi confirmation screen before enabling torque.
+
+| WR2 servo | Policy home | Forward stance | Calibrated zero |
+|---|---:|---:|---:|
+| Left hip pitch, ID 10 | 598 | 620 | 528 |
+| Right hip pitch, ID 20 | 421 | 399 | 491 |
+
+The initial targets come from the bundle and installed servo mapping.
+The saved pose replaces these targets without applying another offset.
+After a front-to-back recalibration, setup and measurement can reuse the
+previous mechanical standing check if the latest matching forward check
+passed. Both machines still verify the original trace and torque release.
+The model, motor mapping, lateral reference, sensor axes, sensor calibration
+and timing settings must match. The walking trial requires a matching
+standing test with the current configuration.
+The mirrored axes follow the joint signs used for hip pitch in
+[ToddlerBot's balance controller](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/policies/balance_pd.py).
+WR2 uses a fixed offset so we can measure the response without chasing
+IMU noise or servo backlash. The measured baseline in `20261227_034254_955778`
+was −2.98°. It provided 248 hold ticks before a right-leg feedback timeout.
+In WR2's nominal training simulation, a 22-count (5.28°) adjustment at
+each hip changed torso pitch from −0.86° to +4.67°. Applying that **change**
+to the measured baseline predicts +2.55° on hardware. The IMU reading is
+the acceptance measurement. Use `--dry-run` to inspect the local targets.
+
+Use the walking trial's overhead harness and level, nonslip floor. The
+suspended `--stand` test leaves the feet clear of the floor, so its angles
+can reflect the support. For a comparable loaded measurement, place both
+soles flat and keep the harness from pulling WR2 in any direction. It must
+be able to catch the robot's full weight immediately. Keep the power cutoff
+in reach and resolve any power or wiring faults first.
+
+From the Mac, run
+
+```bash
+uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
+  --host wrdev.local --measure-stand --diagnose-timing
+```
+
+1. The Mac and Pi check the latest passing suspended stand and run the same
+   1,500 read-only ticks as walking. The Pi discards the policy outputs.
+2. Before motion, secure the digital level front to back on a
+   [fixed shoulder pad](../hardware/icm45686_calibration.md#use-a-single-axis-digital-level).
+   Use absolute mode and check the arrow convention on a known slope.
+   Some levels point toward the end to raise. Leave room for full knee extension.
+   Type **MEASURE** to authorize this one trial. Press Enter to cancel.
+3. WR2 moves to calibrated zero, verifies it, moves to the forward stance
+   and verifies it. **Torque stays on after five seconds.** Keep hands clear
+   and stay at the terminal. The powered test never takes a step.
+4. Wait for **[level]**. Enter the signed angle in degrees and press Enter.
+   Include the sign for every nonzero reading. Omit direction words.
+
+   | Shoulder pad slope | Type |
+   |---|---|
+   | Forward, front lower than back | `+0.8` |
+   | Backward, front higher than back | `-0.8` |
+   | Horizontal | `0` |
+
+   Invalid input keeps torque on and prompts again. A `level_retry` warning
+   means the Pi discarded a late pairing while fresh feedback confirmed
+   the pose was still stationary. **Torque remains on.** Enter a new reading
+   or type `q` and press Enter. **Torque releases
+   after capture, on `q` followed by Enter, or on a fault.** The Pi
+   continues checking feedback at 50 Hz throughout the wait. Use the
+   physical cutoff for emergencies.
+
+The Mac saves `results/runtime/qualification/<session>/standing_orientation.json`.
+Use **`level_comparison`** for the paired reading. The Pi polls for input
+each control tick and timestamps the completed line on its own clock.
+It requires fresh IMU data acquired at or after that timestamp and within
+20 ms, while the servos still hold the pose. `sample_delay_ms` measures
+this interval. It excludes typing, SSH transit and terminal polling delay.
+`error_deg` is IMU pitch minus signed level pitch. The Mac replays the
+comparison using the final powered observation. A difference over 1°
+fails the same accuracy check used in front-to-back calibration.
+
+The `standing_orientation` section reports the mean and standard deviation
+of pitch and roll over the last 50 hold ticks. Each distinct IMU sample
+counts once. The signed change is the last second's mean minus the first
+second's mean. Negative pitch means backward, positive pitch forward.
+Positive roll means right, negative roll left. A negative pitch change
+means WR2 leaned farther back over the hold.
+
+For a verified stance the level comparison must agree within 1°,
+the final half-second must pass the stability check,
+and the full motion, replay and torque release must pass. A partial recording
+can show the lean without qualifying the pose. The report saves the tested
+targets under `forward_pose`. Keep harness loading consistent between trials.
+The measurement leaves the saved pose, servo zeros and IMU calibration
+unchanged. A saved pose has no required pitch band (`pitch_in_range` is null).
+
+#### How to diagnose an interrupted standing measurement
+
+Check `stages`, `fault`, `warnings`, `shutdown_complete` and
+`release_verified`. A failed qualification can mean the pose was outside
+the target band even when motion ran to completion. These paths cover
+the Mac launcher, Pi control loop and both replays for `--measure-stand`.
+
+| Stage | What happens |
+|---|---|
+| Launch and read-only diagnostics | All sensor and timing findings produce warnings. The launcher still requires a valid session, matching policy and calibration, no servo commands, and clean shutdown. |
+| Startup and confirmation | The Pi resets residual torque to off. A busy port, invalid EEPROM limits, missing live feedback, unconfirmed torque-off, unreachable target, changed starting pose or missing `MEASURE` confirmation blocks arming. A partial arm or failed torque verification invokes cleanup. |
+| Zero and standing ramps | Isolated tracking problems and interrupted queries generate warnings and bounded retries. A partial encoder delay can recover within one ramp increment (40 ms). No targets advance until the complete feedback check passes. The controller withholds standing if zero cannot be verified. Travel outside installed limits stops the trial. An unverified standing endpoint prevents a pass even if angles were recorded. |
+| Fixed standing pose | One short IMU interruption can recover under the [stationary hold rules](#standing-orientation-and-imu-recovery-before-walking). For a partial encoder delay, the Pi can wait one 20 ms period for all encoders to meet their original age limits. No target advances during the wait. Success logs `encoder_recovered`. Entire-bus staleness, invalid timestamps and persistent staleness still stop the trial. |
+| Level entry | Early or malformed input prompts again. A valid reading needs a new IMU sample within 20 ms. A late, fresh reading can trigger a new prompt. Failure to advance, loss of reliable feedback or motion during recovery triggers release. |
+| All powered stages | An ordinary operating-voltage excursion warns. EEPROM voltage violations, overtemperature, unexpected torque loss, missing health data, invalid observations, excessive tilt and worker faults trigger release. Delivery and command watchdogs, queue integrity checks and movement verification still apply. |
+| Operator and connection | Successful capture, `q` and Enter, Ctrl-C, terminal EOF, hangup or termination request end the powered run. Disconnect detection depends on SSH and the OS. Keep the harness and physical cutoff ready. |
+| Release and result review | The Pi stops workers and verifies unload before replay. If release is unconfirmed, secure WR2 and cut power. Report transfer, evidence, schedule, command trace, stability, pitch or digital agreement failures can prevent qualification after release. |
+
+If the Pi's separate ID, mode, travel or torque checks fail after the
+timing review, `standing_orientation.json` records `preflight_only: true`
+and the failed check. No movement was requested in that attempt.
+
+For a failed `--measure-stand` result or a missing Pi report the Mac stays at a retry prompt.
+Use `r` for a new read-only preflight and a separate `MEASURE` confirmation,
+or `q` to quit. Check the fault and verify that torque is off before retrying.
+A retry starts a new session. It never resumes midway through a movement.
+
+In session `20261227_050343_969012`, left hip roll feedback reached
+103.87 ms during preparation. The same servo failed to confirm torque-off
+during cleanup. The report now preserves the initial `fault` and any
+`shutdown_error` separately, with both messages in `errors`.
+
+Each bus worker sends torque-off to all its configured servos before it
+waits for responses. Like [ToddlerBot's torque control](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_control/dynamixel_client.cpp),
+it retries only unresolved IDs. WR2 checks the actual load state after
+each round. There are up to three further torque-off and readback rounds
+spaced one control period apart. `release_checks` records each attempt.
+Only an explicit off reply verifies release. A later success produces a
+`release_recovered` warning. Missing confirmation leaves release unverified.
+
+Two Pi traces showed generation-2 Python garbage collection interrupting
+control. Session `20261227_043401_059255` recorded a 112.77 ms pause and a
+100 ms command watchdog fault. Session `20261227_044204_775272` recorded a
+46.72 ms pause, a 51.36 ms IMU age and an early exit during recovery.
+The Pi now [defers automatic cyclic collection](https://docs.python.org/3/library/gc.html#gc.disable)
+from before worker startup through hardware cleanup for `--stand`,
+`--measure-stand` and `--walk`. It restores the previous setting even on
+failure. Normal reference counting continues. The trace remains in memory
+until release, so stay at the terminal and finish or quit promptly.
+
+### 5. Supported walking policy test from the Mac
+
+**Fit an overhead harness that can take WR2's full weight immediately.**
+The goal is to observe several steps during 4.8 seconds of forward walking
+and a controlled return to standing. A fault still releases torque immediately, possibly mid-step.
+There is no automatic fall recovery or return to zero. Leave room for
+the torso to travel forward and for either foot to lift. Keep people and
+cables out of the leg path. Keep the physical motor cutoff within reach.
+
+Preview from the Mac repository root. This checks the local standing record
+and runs the actual ONNX actor for 240 ticks followed by 125 ticks of
+return and hold, with ideal joint following.
+It opens no SSH connection or hardware. It cannot establish balance.
+
+```bash
+uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
+  --host wrdev.local --walk --dry-run
+```
+
+Use `--speed` for forward travel in **physical m/s** and `--tempo` for
+stepping rhythm. Both are optional and only apply to `--walk`. This
+preview requests 4.5 cm/s at half tempo.
+
+```bash
+uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
+  --host wrdev.local --walk --speed 0.045 --tempo half --dry-run
+```
+
+Omitting `--speed` keeps the scaled 0.06 ToddlerBot m/s default, about
+0.04984 m/s on WR2. Explicit speeds need no scaling. The restored 40M
+bundle accepts forward walking commands above 0.000001 m/s up to
+approximately 0.16612 m/s. Below 0.04153 m/s, the launcher warns that
+WR2 may step in place. These are policy inputs. Actual travel depends
+on the robot and floor, and the full range has not been tested on WR2.
+
+| Tempo | Phase period | History spacing | Maximum joint target change per tick |
+|---|---:|---:|---:|
+| `half` (default) | 1.20 s | 40 ms | 3.12° |
+| `normal` | 0.60 s | 20 ms | 6.48° |
+
+Both run the feedback and inference loop at 50 Hz. The walking window spans
+four nominal phase periods at half tempo or eight at normal tempo.
+Actual foot contacts can differ from the policy phase. The same speed and
+tempo apply to the preview, read-only workload, powered trial and replay.
+Check them in the prompt before confirming. The Mac records the selection
+in `manifest.json` and the Pi records `walk_command` and `tempo` in `walk.json`.
+
+For the attended trial, use a clear, level, nonslip floor. Secure the head
+and neck at home. Support the torso upright, stop other controllers,
+power the servo buses and leave torque off. You do not need to position
+the 19 servos at zero by hand. Check clearance from the current pose
+through full knee extension, including the feet, arms, cables and harness.
+The controller checks joint travel. It cannot detect crossed limbs or
+obstructions along that path.
+
+```bash
+uv run --extra dev --extra runtime python -m wr2.tools.qualify_runtime \
+  --host wrdev.local --walk --diagnose-timing
+```
+
+1. The Mac and Pi independently replay the latest standing record for this
+   robot. A newer failed record blocks the test. A saved setup must match
+   the installed joint targets and its underlying suspended stand. Both
+   hosts check the same evidence digest, policy artifacts, hardware configuration,
+   verified endpoints, command trace and torque release. The
+   launcher publishes the committed revision and repeats 1,500 read-only
+   ticks at the forward command. Sensor and timing findings produce warnings.
+   Keep the installed `timing.qualified` unchanged.
+   This takes about 30 seconds at 50 Hz. The Pi reads live encoders and
+   the IMU, runs the same ONNX policy and discards its targets. This checks
+   current timing and feedback before torque enable. Voltage under load,
+   foot contact and balance require separate evidence.
+2. Check the measured positions, calibrated zeros, standing targets and
+   harness before typing **WALK**. Press Enter to cancel. The Pi reads
+   the pose again before enabling torque. If a joint moved more than five
+   encoder units during confirmation, it cancels the trial.
+3. The Pi holds each joint at its measured encoder position, then moves
+   all 19 servos to their individual `zero_unit` values from `motors.yml`.
+   This includes the reviewed hip roll and right elbow 42. A passive
+   position within installed travel but outside the policy range can move
+   only toward zero. Each command changes by at most one encoder unit
+   every two ticks (6°/s). The one-second zero check examines the last
+   three distinct readings per joint. Leg errors outside five units but
+   within the 15-unit handoff limit produce a warning. WR2 withholds motion
+   when it cannot verify a safe transition. Otherwise WR2
+   moves from zero to standing at the same speed, checks home for one
+   second and holds for five. All phases proceed automatically.
+4. The Pi resets the policy history and runs the twelve leg outputs,
+   including left hip roll, for 240 ticks at 50 Hz. The seven upper-body
+   servos including ID 42 hold home. The selected forward speed is applied
+   with zero lateral and yaw commands.
+5. On a normal finish, the Pi ends network control and eases the last
+   joint targets back to the bent-knee standing pose over 25 ticks
+   (0.5 s) using a cubic smoothstep. It holds home for 100 ticks (2 s)
+   and releases torque. This is a position transition without active
+   balance correction. Keep the harness in place through verified release.
+   Ctrl-C requests shutdown. Use the physical cutoff for emergencies.
+6. Once release is verified and the Mac has replayed the trial, secure WR2
+   and switch motor power off. If the automatic checks passed, answer the
+   physical review prompt. Press Enter if the outcome was unclear.
+
+#### What can stop a supported walk
+
+For `--walk`, first check `summary.json` for the read-only stage. For a
+powered run, find `fault.stage`, `fault.tick`, `errors` and `release_verified`
+in `walk.json`. Ticks count from zero at the beginning of the entire motion
+sequence. Subtract the stage's `start_tick` to locate the step within that
+stage. A completed tick records submission. Use `delivery_trace` and
+`delivery_progress` to check which buses finished writing it.
+
+| Stage | Conditions that block progress or stop motion |
+|---|---|
+| Mac launch and deployment | Invalid arguments, missing attended terminal, uncommitted runtime sources, SSH or deployment errors, incompatible policy or calibration, or standing evidence that fails replay or differs between hosts. |
+| Read-only preflight | Unexpected motor commands, unclean shutdown, an invalid session or inference workload, cancellation or a failed deployment. Sensor and timing findings warn. A hot servo produces a warning while the unarmed logger continues monitoring. The independent pre-arm temperature check remains mandatory. |
+| Before torque enable | Busy or inaccessible port, wrong ID or mode, unreadable limits, unconfirmed torque-off reset, missing fresh feedback, invalid zero or target, unsafe tilt, cancellation, or movement over five encoder units during confirmation. The initial pose need not match standing. |
+| Arming and preparation | A worker fails to arm within two seconds, zeroing moves outside its bounded path, or a joint cannot verify a safe handoff. Brief tracking errors can warn or hold the affected joint. Walking preparation sends no extra position correction strokes. |
+| All powered phases | No fresh encoder on a whole board, invalid timestamps, stale health data (5 s), bus or IMU failure, installed travel violation, torso tilt ≥0.50 rad (28.65°), unexpected torque loss, temperature ≥80°C, voltage outside the servo's EEPROM limits, or an unrecovered command or write error. The stationary pre-walk IMU recovery exception is described below. |
+| Walking, return and final hold | The handoff lacks a new IMU sample within 20 ms, the input expires or regresses, a target takes 40 ms to prepare, or the policy violates a finite-value, range or step limit. At handoff each leg joint must be within 15 units of standing. Upper-body joints must stay within five units of home throughout these phases. |
+| Command delivery | A queue that clears in time produces a warning. The oldest outstanding command reaching 40 ms, a command watchdog timeout (100 ms), replacement, or a sequence error stops motion. See [delivery timing](#delivery-timing-during-the-supported-walk). |
+
+Ctrl-C, terminal hangup and termination signals also request shutdown on
+the Pi. An interruption while powered can release torque mid-step. If
+communication is lost or release is uncertain, keep WR2 supported and cut
+motor power. A failed SSH connection alone cannot confirm torque state.
+
+**After release**, unverified torque-off, missing reports, inconsistent
+command or policy replay, failed endpoint checks, or excessive final gyro
+motion can prevent a pass. These retrospective checks do not interrupt a
+step. The [physical review](#exit-criteria) is also required. A negative
+answer fails the test and an uncertain answer leaves it unverified.
+
+The relevant code is in [Mac preflight](../../wr2/tools/qualify_runtime.py),
+[Pi setup and release](../../wr2/tools/qualify_delivery.py),
+[standing preparation and replay](../../wr2/tools/qualify_stand.py),
+[walking](../../wr2/tools/qualify_walk.py),
+[live feedback](../../wr2/sim/real_world.py) and
+[servo delivery](../../wr2/actuation/servo_worker.py).
+
+#### Standing orientation and IMU recovery before walking
+
+WR2 holds the saved standing targets for five seconds, falling back to the
+trained home if no pose is saved. There is no active torso balance correction
+during this hold.
+The final 50 available standing ticks contribute to `standing_orientation`
+in `walk.json`, including when a trial stops early. Negative pitch means
+backward lean. Compare it with the [front-to-back digital level
+reading](../hardware/icm45686_calibration.md#use-a-single-axis-digital-level)
+on a fixed shoulder pad. A constant tilt and a tilt growing during the
+first steps are separate measurements.
+
+Like [ToddlerBot](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/sim/real_world.py),
+WR2 reads the latest IMU sample from a background worker. During the verified
+stationary hold only, WR2 allows one recovery if a sample is older than
+50 ms or the worker sees an acquisition gap over 50 ms. The deadline is
+70 ms from the last sample (50 ms plus one 20 ms control period). While
+waiting, the Pi sends no new commands. Recovery requires an advancing
+sample count and timestamps, age at most 20 ms, and gyro magnitude at most
+0.05 rad/s before and after the gap. The worker also checks gravity magnitude
+on the first sample after an acquisition gap. A second gap, motion during
+recovery, or an expired deadline ends the trial.
+
+`imu_hold_wait` records the rejected reading when the controller had to wait.
+An intermediate reading older than 20 ms but within 50 ms can pass the
+normal freshness check while still being too old for recovery. The controller
+skips it and checks again within the original deadline. `skipped_polls`
+counts retries that returned data which failed the recovery freshness check.
+`imu_hold_recovery` records the new reading even if the worker recovered
+between control ticks. Both the Pi and Mac check the recorded recovery.
+The first walking command requires another new sample at most 20 ms old.
+Ramps, active walking, return and final hold retain the 50 ms limit. After
+the handoff, a repeated IMU sample with the same count and timestamps
+produces a warning while it remains fresh.
+
+#### Walking servo requests
+
+* During zeroing, standing preparation, walking, return and hold, a late
+  encoder (over 100 ms for a leg or 250 ms for the upper body) produces
+  one `encoder_age` warning per incident. WR2 keeps that joint's previous
+  command while the other joints continue. The board must still have at
+  least one current encoder. Cached readings never count as new position
+  evidence. A handoff still requires verified endpoints.
+* When fresh feedback returns, the affected joint resumes at the usual
+  rate limit. Preparation can finish a missed increment during verification
+  at one unit per two ticks. While the actor runs, `target_rad` records the
+  policy request and `target_units` records the guarded servo command.
+  Check `peak_age_s` and `recovered_tick` in `walk.json` → `warnings`.
+  The Mac and Pi replay the same holds and verify the recovery records.
+* The regular poll still runs for each position, temperature, voltage and
+  torque field. For read-only collection and `--walk`, the worker checks that
+  servo's timestamp for that field before polling. If the cached value is at
+  most 200 ms old, one query is enough. With no value or one older than
+  200 ms, up to three retries are available. This applies to retries only.
+  The controller still requires current feedback for safe motion.
+* During powered walking preparation, walking, return and hold, each changed
+  target gets one write per cycle. On a timeout, short write or temporary
+  busy response, the worker logs `missed_write` and records the ID in
+  `delivery_trace` under `missed_ids`. It skips the stored-command query
+  and sends the next cycle's target, even if it equals the last successful
+  one. There is no queue of old retries.
+* The servo might have received a timed-out command. The new target must
+  respect the step limit from every possible prior target. An unsafe step,
+  a disconnect or 100 ms of unsuccessful delivery to that joint ends motion.
+  Replay checks the write counts against the missed IDs and warnings. An
+  unresolved final write leaves command delivery unverified.
+* The initial hold before torque enable, torque operations, EEPROM checks,
+  release verification and separate servo setup retain their retry rules.
+
+#### Delivery timing during the supported walk
+
+From zeroing through the final hold, each board numbers its submissions
+starting at zero. A batch covers one control tick on one board. The bus
+owner records completion only after processing every target in the batch.
+These timestamps measure host-side I/O. HTD move writes have no servo
+acknowledgement. Check encoder feedback separately for physical motion.
+
+| Condition at 50 Hz | Response |
+|---|---|
+| Completion within 20 ms of submission | Continue normally. |
+| A moving batch completes after 20 ms and before 40 ms | Warn in yellow and continue. Keep the original 50 Hz schedule. Do not resend a completed move. |
+| The oldest unfinished batch reaches 40 ms, or a batch finishes at or beyond 40 ms | Stop motion and request torque release. |
+| The next submission finds a batch pending | Wait for the owner to take the queued batch before submitting the new targets to any bus. Warn and continue if the slot opens within the existing deadlines. |
+
+The provisional delivery watchdog allows one extra period beyond the
+20 ms target. It uses the shorter of two control periods and the configured
+command timeout. Only one command can be in flight and one waiting.
+Submitting a newer target cannot reset the oldest command's timer.
+The controller checks progress when reading feedback and before dispatch.
+The bus owner checks while delivering and at completion. Linux scheduling
+and blocking serial calls can delay detection and release.
+
+On a backlog, the worker takes the pending command before starting another
+feedback query. The controller releases the worker lock while waiting and
+rechecks all buses before dispatch. It never replaces a queued command or
+extends its deadline. A `delivery_backlog` warning records the bus,
+`pending_sequence`, next `tick`, `wait_s` and `recovered`. Recovery means
+the queue slot opened. A subsequent delivery fault can still stop the run.
+The controller checks and dispatches the same converted servo units.
+
+In `walk.json`, `delivery_progress` shows the last submitted and completed
+sequence numbers, outstanding sequences, oldest outstanding timestamp,
+watchdog limit and late write count for each bus. Every `late_write`
+warning includes queue time, write time and total elapsed time. The first
+subsequent batch processed within 20 ms supplies `recovered_sequence` and
+`recovered_s`, even if unchanged targets required no writes. Missing recovery
+fields mean no such completion was recorded. The Mac and Pi replay every
+sequence and compare the timings and warnings. Missing batches and
+unexplained partial writes cannot pass verification.
+
+These delivery deadlines apply to `--walk` and `--measure-stand`.
+The standalone delivery test keeps its
+20 ms acceptance criterion. Walking control intervals over 25 ms warn.
+If a target takes a full period to prepare, the controller allows another
+period after submission to avoid a burst. The controller discards an
+unsafe target when its IMU sample expires or preparation reaches 40 ms.
+WR2 follows WildRobot's per-board
+workers and separate queue/write timing. [ToddlerBot waits for all
+controllers](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_mch.cpp#L266-L282)
+on each dispatch. Its [Dynamixel
+client](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_control/dynamixel_client.cpp)
+uses a grouped position write. WR2 still sends individual HTD commands.
+
+#### Serial timeouts while polling feedback
+
+Even when the target stays fixed, the Pi writes a request packet to read
+an encoder, temperature, voltage or torque state. The serial port's 20 ms
+write timeout can interrupt that request before the worker receives a
+reply. A `late_write` warning requires a completed motor batch, so it cannot
+describe this failure.
+
+During `--stand`, `--measure-stand` and `--walk`, a periodic query timeout
+produces a yellow `feedback_timeout` warning. The report records the bus,
+servo ID, field, attempt number, time and whether a command was pending.
+The worker keeps the last valid value and its original timestamp. It
+services queued commands first. The [walking retry rules](#walking-servo-requests)
+apply to `--walk`. A valid observation must still satisfy the applicable
+feedback age checks. Disconnects and expired safety deadlines remain faults.
+
+#### Exit criteria
+
+The supported test limits exposure while checking the initial steps and
+return to stance. General walking must sustain balance for longer,
+respond to changing commands and stop on demand. A short supported pass
+does not authorize general walking or change `timing.qualified`.
+
+| Check | Requirement | Record |
+|---|---|---|
+| Execution | Fresh preflight, verified starting poses, all commands replayed, no safety stop, torque release verified | `walk.json` → `execution_passed` |
+| Final stance | Last 25 ticks of hold with RMS gyro magnitude ≤0.10 rad/s and verified standing targets | `walk.json` → `stability` |
+| Physical walking | Operator saw alternating steps, net forward progress and a stable finish without slipping, falling or harness support before release | `walk_review.json` → `operator_confirmed` |
+
+The saved hip targets can cause a large torso motion at the handoff to
+walking and again on return. The first 75 ticks (1.5 s) of the final hold
+allow this motion to settle. The report records `settling_gyro_rms_rad_s`
+for diagnosis. Only the last 25 ticks (0.5 s) contribute to `gyro_rms_rad_s`
+for the final stance verdict. The provisional WR2 limit of 0.10 rad/s
+allows roughly 2.9° of angular travel over that interval at 50 Hz.
+Standing setup, level measurements and stationary IMU recovery retain
+their 0.05 rad/s limit.
+
+The report compares the mean torso pitch over the last 25 ticks of each
+standing hold. Pitch and tilt are diagnostic. The independent fall cutoff
+remains active throughout the trial.
+At the endpoint, each joint needs three distinct encoder readings.
+At least two must be within five units of home. ID 42 and the reviewed
+joint require all three. These checks score the recorded hold after release.
+They do not extend the hold or change the emergency cutoff.
+
+Use **`walk_review.json` → `verdict`** as the overall result. A physical
+pass requires all three checks. A failed automatic check or a negative
+answer produces `failed`. Skipping the observation produces `unverified`
+when the automatic checks passed. Only a pass returns success to the
+shell. A missing review file leaves the trial unqualified. The Pi's
+`walk.json` → `passed` covers the automatic checks only. The robot cannot
+measure travel distance, foot contacts or harness load directly.
+
+#### Reading the walking stage log
+
+The Mac prints deployment, read-only, collection and replay progress.
+The Pi streams stage changes through a queue to keep SSH output off the
+50 Hz control thread. A typical transition looks like this.
+
+```text
+[stand] DONE  250/250 ticks, 5.04 s
+[walk] START  Walking policy controls the 12 leg joints. 240 ticks, 4.80 s. Forward 0.04984 m/s, half tempo.
+[walk] DONE  240/240 ticks, 4.84 s
+[return_stand] START  Ease the leg targets back to standing. 25 ticks, 0.50 s.
+[return_stand] DONE  25/25 ticks, 0.50 s
+[hold_stand] START  Hold standing and measure stability before release. 100 ticks, 2.00 s.
+[hold_stand] DONE  100/100 ticks, 2.02 s
+[release] START  Release torque and verify all buses.
+```
+
+The start line gives the planned duration. The ending line gives completed
+ticks and actual elapsed time. Check `summary.json` for `read_only_stage`
+and the preflight verdict. In `walk.json`, `stages` lists the Pi stages in
+order with monotonic timestamps, elapsed seconds and status. For motion
+stages, `start_tick` indexes the first tick in the full trace and
+`completed_ticks` counts only finished ticks. A failed stage includes its
+reason. A successful release or post-release recording does not erase a
+motion failure. Warnings print in yellow on color terminals. Set
+`NO_COLOR` for plain output. The saved reports contain no terminal codes.
+
+#### Why the supported test runs more slowly
+
+The restored 40M policy uses the [ToddlerBot real-hardware delay path](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/policies/mjx_policy.py)
+with no additional software delay. As in [ToddlerBot's preparation](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/policies/stand.py),
+motion starts at the measured pose. WR2 also verifies calibrated zero.
+[ToddlerBot checks recent commands before switching away from walking](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/policies/walk.py).
+WR2 checks the measured stance and asks about the physical result as well.
+
+By default the supported trial scales a 0.06 m/s ToddlerBot command by 0.8306.
+This stays above the training command threshold of 0.05 ToddlerBot m/s.
+Reducing the command alone shortened steps without reducing their frequency
+in simulation. The experimental trial keeps the latest feedback and 50 Hz
+inference, doubles the phase period from 0.60 to 1.20 s, and samples the
+15 history frames at 40 ms intervals. The network weights and standard
+runner retain their trained settings. This change is outside the trained
+timing distribution. The phase period is an input to the network. Actual
+foot timing depends on the dynamics.
+
+The [MJX regression test](../../tests/test_supported_walk_sim.py) uses the
+local 40M bundle and training dynamics. In three-second simulation-only
+runs, same-foot landing intervals were 0.38 s originally, 0.36 s with the
+lower speed alone and 0.64 s with the slower trial profile. Torso travel
+was 25.5 cm, 12.6 cm and 8.8 cm respectively. In a 4.8-second simulation
+from the saved 655/364 pose at half tempo, WR2 finished 12.3–13.4 cm
+ahead after return and hold across four simulated delay conditions.
+Mark the floor and use side video to check actual movement. Physical
+speed remains to be verified.
+
+In session `20261226_211657_618344`, 220 distinct leg encoder samples
+arrived during the 50 walking ticks. The median observed per-joint
+interval was 54.3 ms. Comparing samples to completed command batches
+shifted by 0–150 ms in 5 ms increments reduced mean absolute error from
+1.97° at zero delay to 1.23° near 55 ms. This includes mechanical tracking
+and sampling effects. The gyro reached −110.4°/s before release, but the
+trace cannot isolate the cause of the backward lean. New reports include
+the observed encoder interval, final pitch and peak pitch rate in
+`walk_metrics`.
+
+**Voltage reporting during a supported walk.** Read-only preflight warns on
+voltage excursions. The live checks before torque enable require 9.6–12.6 V. Before arming,
+the Pi also reads each servo's EEPROM voltage protection limits and records
+them in `voltage_limits_v`. Missing or invalid settings block arming.
+
+After torque enable, during preparation, walking, return and hold,
+a reading outside 9.6–12.6 V but inside that servo's programmed limits
+produces a live warning and a `servo_voltage` entry in `walk.json` under
+`warnings`. The trial continues on schedule. Cached copies of the same
+sample generate one warning. Both machines verify the warnings against the
+trace. A passing trial with warnings does not establish electrical safety.
+EEPROM settings do not extend the manufacturer's operating range.
+
+During the powered trial the Pi sends a live warning for a voltage beyond
+the programmed limits, a servo at or above the thermal shutdown threshold
+(80°C on WR2), or unexpected torque loss. Look for `eeprom_voltage`,
+`overtemperature` or `torque_loss` in `walk.json` under `warnings`.
+The warning identifies the joint, ID, measured state and sample time.
+
+These faults end movement immediately. Keep the harness in place. Once
+every bus has verified torque release, the Pi records up to one second of
+IMU data without issuing any motor commands. The report includes
+`motors_released_s` and `post_release_imu` with timestamped roll, pitch and
+pitch rate. If release is unverified, the Pi skips this recording. Cut
+motor power immediately if release is uncertain. The test stays failed
+and never re-arms automatically.
+
+The standalone standing test, delivery, calibration and general policy runner retain their
+existing voltage checks. Rejected readings appear in `voltage_fault`.
+Warnings and faults include the bus, joint, servo ID, voltage, low/high
+direction, applicable range, sample time and check time. The last
+completed tick can still show normal voltages. After any voltage excursion,
+keep WR2 supported and switch motor power off. Inspect the supply, power
+distribution and connectors before another trial.
+Each board polls health fields in turn, so the values in a single tick
+can have different ages. A servo voltage reading alone cannot establish
+the voltage at the power supply. Powered reports record
+`shutdown_requested_s` and, on successful cleanup, `shutdown_complete_s`
+on the Pi's monotonic clock. Those timestamps bracket the shutdown
+procedure. Each servo releases at its own point during that interval.
+
+### 6. General runtime trials on the Pi, only after qualification
 
 **A read-only pass leaves `timing.qualified` false.** It cannot establish
 loaded write latency or physical command delivery. Review those measurements

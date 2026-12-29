@@ -835,11 +835,19 @@ def calibrate(
 
 def verification_status(config, output):
     """Find the latest result of each check for the current IMU and SPI settings."""
-    if output is None:
+    root = Path(output).parent if output is not None else None
+    return {
+        check: report.get("passed") is True
+        for check, (_, report) in latest_verifications(config, root).items()
+    }
+
+
+def latest_verifications(config, root, *, host=None):
+    """Return the latest matching report and path, including failed checks."""
+    if root is None:
         reports = Path("results/imu").glob("icm45686_runtime_*/summary.json")
     else:
         # The Mac launcher gives each Pi session a timestamped output directory.
-        root = Path(output).parent
         reports = [
             *root.glob("[0-9]*_*/summary.json"),
             *root.glob("[0-9]*_*/verify_*/summary.json"),
@@ -866,6 +874,11 @@ def verification_status(config, output):
     results = {}
     for path in sorted(reports, reverse=True):
         try:
+            if host is not None:
+                session = root / path.relative_to(root).parts[0]
+                manifest = json.loads((session / "manifest.json").read_text())
+                if not isinstance(manifest, dict) or manifest.get("host") != host:
+                    continue
             report = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
@@ -878,7 +891,7 @@ def verification_status(config, output):
         if not isinstance(report.get("imu"), dict):
             continue
         if report.get("duration_s") == duration and match_fields(report["imu"]) == imu:
-            results[check] = report.get("passed") is True
+            results[check] = (path, report)
     return results
 
 

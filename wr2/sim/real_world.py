@@ -20,6 +20,159 @@ from wr2.sensing.icm45686_imu import (
 from wr2.sensing.imu import hardware_imu_mount, quaternion_multiply_wxyz
 from wr2.sim.interface import RobotObservation, _vector
 from wr2.sim.robot import EXTERNAL_JOINTS
+from wr2.sim.standing_pose import load_pose
+
+
+def check_walk_encoders(role, state, limit):
+    """Allow isolated delays only while the board still supplies feedback."""
+    ages = state["position_age_s"]
+    if not np.isfinite(ages).all() or min(ages) < 0:
+        raise RuntimeError(f"Invalid encoder timestamps on {role}")
+    if min(ages) > limit:
+        raise RuntimeError(f"Stale encoder feedback on all of {role}")
+
+
+def check_stand_bus(role, state, limit):
+    """Require live encoder feedback on each USB board during suspended motion."""
+    ages = np.asarray(state["position_age_s"])
+    bus_age = state["bus_age_s"]
+    poll_age = state["poll_age_s"]
+    if (
+        not np.isfinite(ages).all()
+        or np.any(ages < 0)
+        or not 0 <= poll_age <= bus_age < np.inf
+    ):
+        raise RuntimeError(f"Invalid encoder timestamps on {role}")
+    # A full retry sweep can take longer than a board's freshness window.
+    # The last responding ID must have had another chance to answer.
+    if poll_age > limit:
+        raise RuntimeError(
+            f"{role} bus unavailable. No encoder polling progress for {poll_age * 1000:.1f} ms"
+        )
+    if bus_age > limit and len(state.get("silent_ids", ())) == len(ages):
+        raise RuntimeError(
+            f"{role} bus unavailable. No fresh encoder replies from any of "
+            f"{len(ages)} servos within {limit * 1000:g} ms"
+        )
+
+
+class ServoVoltageError(RuntimeError):
+    """Preserve the rejected snapshot separately from completed observations."""
+
+    def __init__(self, role, motors, state, checked_s, bounds, *, eeprom_index=None):
+        low, high = bounds
+        readings = []
+        for i, motor in enumerate(motors):
+            if eeprom_index is not None and i != eeprom_index:
+                continue
+            volts = float(state["health"][i][1])
+            if volts < low or volts > high:
+                readings.append(
+                    dict(
+                        id=motor.servo_id,
+                        joint=motor.name,
+                        voltage_v=volts,
+                        sample_s=float(state["health_time_s"][i][1]),
+                        direction="low" if volts < low else "high",
+                    )
+                )
+        self.details = dict(
+            bus=role, range_v=list(bounds), checked_s=checked_s, readings=readings
+        )
+        source = "operating range"
+        if eeprom_index is not None:
+            source = "EEPROM protection range"
+            self.details["source"] = "eeprom"
+        values = ", ".join(
+            f"{r['joint']} (ID {r['id']}) {r['voltage_v']:.3f} V ({r['direction']})"
+            for r in readings
+        )
+        super().__init__(
+            f"Servo voltage outside the {source} on {role} ({low:g}–{high:g} V): {values}"
+        )
+
+
+class ServoStateError(RuntimeError):
+    """Keep the sample that triggered thermal or torque protection."""
+
+    def __init__(self, role, motors, state, checked_s, *, temperature_limit=None):
+        hot = temperature_limit is not None
+        field = 0 if hot else 2
+        self.kind = "overtemperature" if hot else "torque_loss"
+        self.readings = []
+        values = state["health"][:, field]
+        affected = values >= temperature_limit if hot else values != 1
+        for i in np.flatnonzero(affected):
+            motor = motors[i]
+            reading = dict(
+                id=motor.servo_id,
+                joint=motor.name,
+                bus=role,
+                sample_s=float(state["health_time_s"][i, field]),
+                checked_s=checked_s,
+            )
+            if hot:
+                reading.update(
+                    temperature_c=float(values[i]), limit_c=temperature_limit
+                )
+            else:
+                reading["torque_on"] = bool(values[i])
+            self.readings.append(reading)
+        reason = "Servo temperature shutdown" if hot else "Unexpected torque disable"
+        joints = ", ".join(f"{r['joint']} (ID {r['id']})" for r in self.readings)
+        super().__init__(f"{reason} on {role}: {joints}")
+
+
+class WalkVoltageMonitor:
+    """Use each installed servo's protection limits during the attended walk."""
+
+    def __init__(self, build, nominal, limits, warning):
+        self.nominal = nominal
+        self.limits = limits
+        self.warning = warning
+        self.last_warning = {}
+        for motors in build.boards.values():
+            for motor in motors:
+                bounds = limits.get(motor.name) if limits else None
+                if not bounds or not 0 < bounds[0] < bounds[1] < np.inf:
+                    raise ValueError(
+                        f"Missing or invalid EEPROM voltage limits for {motor.name}"
+                    )
+
+    def check(self, role, motors, state):
+        for i, motor in enumerate(motors):
+            voltage = float(state["health"][i][1])
+            low, high = self.limits[motor.name]
+            if low <= voltage <= high and self.nominal[0] <= voltage <= self.nominal[1]:
+                continue
+            stamp = float(state["health_time_s"][i][1])
+            now = stamp + float(state["health_age_s"][i][1])
+            if not low <= voltage <= high:
+                raise ServoVoltageError(
+                    role, motors, state, now, (low, high), eeprom_index=i
+                )
+            # One voltage sample can appear in many consecutive 50 Hz ticks.
+            if self.last_warning.get(motor.name) == stamp:
+                continue
+            self.last_warning[motor.name] = stamp
+            direction = "low" if voltage < self.nominal[0] else "high"
+            self.warning(
+                "servo_voltage",
+                f"{role} {motor.name} (ID {motor.servo_id}) {voltage:.3f} V "
+                f"({direction}, operating range {self.nominal[0]:g}–{self.nominal[1]:g} V).",
+                bus=role,
+                joint=motor.name,
+                id=motor.servo_id,
+                direction=direction,
+                voltage_v=voltage,
+                range_v=list(self.nominal),
+                sample_s=stamp,
+                checked_s=now,
+            )
+
+
+class StaleEncoderError(RuntimeError):
+    """Some encoders are late while others on the same bus are current."""
 
 
 class StaleImuError(RuntimeError):
@@ -60,6 +213,7 @@ class HardwareBuild:
     config: dict
     boards: dict
     timing_qualified: bool
+    standing_pose_rad: tuple[float, ...] | None = None
 
     @classmethod
     def load(cls, path, contract):
@@ -184,7 +338,14 @@ class HardwareBuild:
             raise ValueError("Invalid command watchdog or tilt threshold")
         validate_imu_config(config)
         hardware_imu_mount(config, contract.sensor_to_torso_quat_wxyz)
-        return cls(config, mapped, timing.get("qualified") is True)
+        pose = load_pose(
+            Path(path).parent,
+            names,
+            contract.lower_rad,
+            contract.upper_rad,
+            contract.model_sha256,
+        )
+        return cls(config, mapped, timing.get("qualified") is True, pose)
 
 
 class RealWorld:
@@ -193,6 +354,9 @@ class RealWorld:
         self.actuator_names = contract.actuator_names
         self.control_period_s = contract.control_period_s
         self.armed = False
+        self.read_only = False
+        self._temperature_warnings = set()
+        self._zeroing_units = None
         self.zero_yaw = None
         self.last_diagnostics = {}
         self.workers = workers if workers is not None else {}
@@ -222,13 +386,20 @@ class RealWorld:
             )
         )
 
-    def start(self):
+    def start(self, *, read_only=False):
+        self.read_only = read_only
         for worker in self.workers.values():
+            worker.read_only = read_only
             worker.start()
         self.imu.start()
 
-    def read(self):
+    def read(self, *, suspended_stand=False, walk_voltage=None, read_only=False):
         timing, c = self.build.config["timing"], self.contract
+        diagnostic = suspended_stand and self.armed
+        # Missing first replies have a paired NaN / -inf sentinel in the worker.
+        # Only the no-command workload can use a neutral input for such a joint.
+        read_only = read_only and not self.armed
+        allow_cached = diagnostic or read_only
         position, velocity = (
             # Keep the trained 21-joint observation layout. The two external
             # joints contribute zero position error and zero velocity.
@@ -241,8 +412,29 @@ class RealWorld:
             now = time.monotonic()
             ages = now - state["position_time_s"]
             limit = timing["max_position_age_s"][role]
-            bad = np.flatnonzero(~np.isfinite(ages) | (ages < 0) | (ages > limit))
-            if bad.size:
+            state["position_age_s"] = ages
+            if diagnostic:
+                reply = state.get("last_position_reply_s", max(state["position_time_s"]))
+                state["bus_age_s"] = now - reply
+                state["poll_age_s"] = now - state.get("last_position_poll_s", reply)
+                check_stand_bus(role, state, limit)
+            invalid = ~np.isfinite(ages) | (ages < 0)
+            if read_only:
+                missing = np.isnan(state["position_units"]) & np.isneginf(
+                    state["position_time_s"]
+                )
+                invalid &= ~missing
+            bad = np.flatnonzero(invalid if allow_cached else invalid | (ages > limit))
+            # The supported walk holds each late joint at its last target.
+            # A missing bus, invalid timestamps and pre-arm reads stay strict.
+            if (
+                bad.size
+                and self.armed
+                and walk_voltage is not None
+                and getattr(worker, "walk_step_units", None) is not None
+            ):
+                check_walk_encoders(role, state, limit)
+            elif bad.size and not diagnostic:
                 details = []
                 for index in bad:
                     motor = worker.motors[index]
@@ -253,26 +445,73 @@ class RealWorld:
                             f"recovered by retry {state['position_recoveries'][index]}"
                         )
                     details.append(detail)
-                raise RuntimeError(
+                partial = bad.size < len(ages) and not invalid.any()
+                error = StaleEncoderError if partial else RuntimeError
+                raise error(
                     f"Stale encoder feedback on {role} (limit {limit * 1000:g} ms): "
                     + " | ".join(details)
                 )
             health, health_ages = state["health"], now - state["health_time_s"]
-            if not np.isfinite(health).all() or np.any(
-                health_ages > timing["max_health_age_s"]
+            state["health_age_s"] = health_ages
+            invalid_health = (
+                ~np.isfinite(health) | ~np.isfinite(health_ages) | (health_ages < 0)
+            )
+            if read_only:
+                unknown = np.isnan(health) & np.isneginf(state["health_time_s"])
+                invalid_health &= ~unknown
+            if invalid_health.any() or (
+                not allow_cached and np.any(health_ages > timing["max_health_age_s"])
             ):
                 raise RuntimeError(f"Missing or stale servo health on {role}")
+            # The unarmed logger records excursions for the preflight summary.
+            # The separate live check before arming and every powered read stop.
             if np.any(health[:, 0] >= c.temperature_shutdown_c):
-                raise RuntimeError(f"Servo temperature shutdown on {role}")
-            if np.any(health[:, 1] < c.voltage_range_v[0]) or np.any(
-                health[:, 1] > c.voltage_range_v[1]
+                hot = ServoStateError(
+                    role,
+                    worker.motors,
+                    state,
+                    now,
+                    temperature_limit=c.temperature_shutdown_c,
+                )
+                if not read_only:
+                    raise hot
+                for reading in hot.readings:
+                    if reading["id"] not in self._temperature_warnings:
+                        self._temperature_warnings.add(reading["id"])
+                        print(
+                            f"WARNING {reading['joint']} (ID {reading['id']}) "
+                            f"at {reading['temperature_c']:g}°C. Support WR2 and cut motor power.",
+                            flush=True,
+                        )
+            if self.armed and walk_voltage is not None:
+                walk_voltage.check(role, worker.motors, state)
+            elif not read_only and (
+                np.any(health[:, 1] < c.voltage_range_v[0])
+                or np.any(health[:, 1] > c.voltage_range_v[1])
             ):
-                raise RuntimeError(
-                    f"Servo voltage outside the operating range on {role}"
+                raise ServoVoltageError(
+                    role, worker.motors, state, now, c.voltage_range_v
                 )
             if self.armed and np.any(health[:, 2] != 1):
-                raise RuntimeError(f"Unexpected torque disable on {role}")
+                raise ServoStateError(role, worker.motors, state, now)
+            if read_only and unknown.any():
+                for key in ("health", "health_time_s", "health_age_s"):
+                    state[key] = np.where(unknown, None, state[key])
+            if read_only and missing.any():
+                for key in (
+                    "position_units",
+                    "velocity_units_s",
+                    "position_time_s",
+                    "position_age_s",
+                ):
+                    state[key] = np.where(missing, None, state[key])
             for i, motor in enumerate(worker.motors):
+                if read_only and missing[i]:
+                    diagnostics["unobserved_joints"].append(motor.name)
+                    diagnostics.setdefault("neutral_input_joints", []).append(
+                        motor.name
+                    )
+                    continue
                 index = self.actuator_names.index(motor.name)
                 position[index] = motor.radians(
                     state["position_units"][i], c.command_resolution_rad
@@ -282,11 +521,7 @@ class RealWorld:
                     * state["velocity_units_s"][i]
                     * c.command_resolution_rad
                 )
-            diagnostics["buses"][role] = {
-                **state,
-                "position_age_s": ages,
-                "health_age_s": health_ages,
-            }
+            diagnostics["buses"][role] = state
         if isinstance(self.imu, Icm45686Worker):
             # Pair the ICM sample counter with the timestamp from the same read.
             reading, imu_diagnostics = self.imu.read(with_diagnostics=True)
@@ -340,6 +575,9 @@ class RealWorld:
                 ):
                     break
             time.sleep(0.01)
+        if self.read_only:
+            # Give the workers the usual warmup before benchmarking with gaps.
+            return self.read(read_only=True)
         raise RuntimeError(f"Hardware startup failed: {last_error}")
 
     def arm(self):
@@ -349,8 +587,24 @@ class RealWorld:
             )
         return self._hold_start_pose()
 
-    def _hold_start_pose(self, observation=None):
+    def _start_pose(self, observation, *, zero_first):
+        """Use the same torque-enable targets for preview, confirmation and arming."""
+        if not zero_first:
+            start = startup_target(self.contract, observation.joint_position_rad)
+            return start, self._target_units(start)
+        # A passive joint can be outside the policy range. Hold its encoder
+        # exactly and restrict subsequent commands to the path toward zero.
+        return observation.joint_position_rad.copy(), {
+            role: [
+                round(v) for v in self.last_diagnostics["buses"][role]["position_units"]
+            ]
+            for role in self.workers
+        }
+
+    def _hold_start_pose(self, observation=None, *, zero_first=False):
         """Stage a safe hold on every bus before enabling any of them."""
+        if self.read_only:
+            raise RuntimeError("Cannot arm a read-only session")
         if sensor_kind(self.build.config) == "icm45686":
             imu = self.build.config.get("imu", {})
             if imu.get("axis_map") is None or not IcmCalibration.load(imu).calibrated:
@@ -365,8 +619,7 @@ class RealWorld:
         ):
             raise RuntimeError("Initial torso tilt exceeds the configured limit")
         c = self.contract
-        start = startup_target(c, observation.joint_position_rad)
-        commands = self._target_units(start)
+        start, commands = self._start_pose(observation, zero_first=zero_first)
         for role, units in commands.items():
             measured = self.last_diagnostics["buses"][role]["position_units"]
             if not np.all((measured >= 0) & (measured <= 1000)):
@@ -383,6 +636,7 @@ class RealWorld:
         for worker in self.workers.values():
             if not worker.arm_done.wait(2) or worker.error:
                 raise RuntimeError(f"Arming failed on {worker.name}: {worker.error}")
+        self._zeroing_units = commands if zero_first else None
         self.armed = True
         return start
 
@@ -406,10 +660,55 @@ class RealWorld:
                 )
         return commands
 
-    def write_joint_targets(self, target_position_rad, *, retry_joints=()):
+    def write_zero_step(self, targets, *, retry_joints=()):
+        """A passive pose may only move inward, one encoder count at a time."""
+        if not self.armed or self._zeroing_units is None:
+            raise RuntimeError("Initial zeroing is not active")
+        commands = {}
+        for role, worker in self.workers.items():
+            commands[role] = []
+            for motor, previous in zip(worker.motors, self._zeroing_units[role]):
+                value = targets[motor.name]
+                zero = round(motor.zero_unit)
+                if (
+                    type(value) is not int
+                    or abs(value - previous) > 1
+                    or not min(previous, zero) <= value <= max(previous, zero)
+                ):
+                    raise RuntimeError(f"Unsafe zeroing step for {motor.name}")
+                commands[role].append(value)
+        self._submit_units(commands, retry_joints)
+        self._zeroing_units = commands
+
+    def _prepare_joint_targets(self, target_position_rad):
         if not self.armed:
             raise RuntimeError("Robot is not armed")
         commands = self._target_units(target_position_rad)
+        if self._zeroing_units is not None:
+            if self._zeroing_units != self._target_units(
+                np.zeros(len(self.actuator_names))
+            ):
+                raise RuntimeError("Initial zeroing is incomplete")
+            self._zeroing_units = None
+        return commands
+
+    def write_joint_targets(self, target_position_rad, *, retry_joints=()):
+        self._submit_units(
+            self._prepare_joint_targets(target_position_rad), retry_joints
+        )
+
+    def _submit_units(self, commands, retry_joints, *, deadline_s=None):
+        # Wait before posting to any bus. Recheck earlier buses if a later
+        # one kept us waiting, since their watchdogs continued to run.
+        waited = False
+        for worker in self.workers.values():
+            if getattr(worker, "delivery_progress", None) is not None:
+                if worker.check_submission(deadline_s):
+                    waited = True
+        if waited:
+            for worker in self.workers.values():
+                if getattr(worker, "delivery_progress", None) is not None:
+                    worker.check_submission(deadline_s)
         for role, values in commands.items():
             worker = self.workers[role]
             if retry_joints:
@@ -419,7 +718,7 @@ class RealWorld:
                 worker.submit(values)
         self.last_diagnostics["target_units"] = commands
 
-    def close(self):
+    def close(self, *, after_release=None):
         errors = []
         for worker in self.workers.values():
             worker.stop()
@@ -428,10 +727,14 @@ class RealWorld:
                 worker.join()
             except Exception as exc:
                 errors.append(str(exc))
-        try:
-            self.imu.close()
-        except Exception as exc:
-            errors.append(str(exc))
         self.armed = False
+        try:
+            if not errors and after_release is not None:
+                after_release(self.imu)
+        finally:
+            try:
+                self.imu.close()
+            except Exception as exc:
+                errors.append(str(exc))
         if errors:
             raise RuntimeError("; ".join(errors))

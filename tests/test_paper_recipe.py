@@ -18,8 +18,10 @@ from wr2.locomotion.paper_evaluation import (
     CONDITIONS,
     GROUPS,
     MEASUREMENTS,
+    WALK_STOP_CONDITIONS,
     command_and_groups,
     selection_summary,
+    set_command,
     summarize,
 )
 from wr2.locomotion.paper_rewards import paper_reward_terms, range_reward
@@ -526,6 +528,65 @@ def test_hip_center_configs_preserve_the_qualified_training_recipe():
                    environment=replace(candidate.environment, model_home_hip_pitch_action_center=False)) == control
 
 
+def test_walking_pitch_changes_only_the_moving_reference(paper_env):
+    from wr2.locomotion.walking_env import paper_torso_reference, torso_euler
+
+    baseline = load_training_config(CONFIG.with_name("ppo_walking_cad20261220.yaml"))
+    candidate = load_training_config(CONFIG.with_name("ppo_walking_pitch10.yaml"))
+    config = candidate.environment
+    pitch = config.walking_torso_pitch_rad
+    assert np.degrees(pitch) == pytest.approx(10)
+    assert replace(config, walking_torso_pitch_rad=0.0) == baseline.environment
+    assert candidate.ppo == baseline.ppo and candidate.checkpoints == baseline.checkpoints
+    assert "torso_pitch_rad" in MEASUREMENTS
+    robot = paper_env.robot
+    model = paper_env.sys.mj_model
+    forward = np.asarray([0.06 * config.normalization_scale, 0, 0])
+    turn = np.asarray([0, 0, 0.3])
+
+    def build(cfg):
+        return PaperWalkReference(
+            model, keyframe_id=model.key("walk_home").id,
+            actuator_names=robot.actuator_names, standing_pose_rad=robot.standing_pose_rad,
+            config=cfg, control_dt=robot.control_period_s,
+            normalization_scale=cfg.normalization_scale, command_vectors=[np.zeros(3), forward, turn],
+        )
+
+    upright, leaning = build(baseline.environment), build(config)
+    np.testing.assert_array_equal(upright.standing_qpos, leaning.standing_qpos)
+    for command, time_s in ((forward, 0.0), (np.zeros(3), 1.3), (forward, 0.2), (turn, 1.6)):
+        pose, stance, *_ = leaning.sample_time(time_s, command)
+        old_pose, old_stance, *_ = upright.sample_time(time_s, command)
+        np.testing.assert_array_equal(stance, old_stance)
+        static = time_s == 0 or not np.any(command)
+        if static:
+            np.testing.assert_array_equal(pose, leaning.standing_qpos)
+        else:
+            assert not np.allclose(pose[7:], old_pose[7:])
+            assert float(torso_euler(pose[3:7])[1]) == pytest.approx(pitch)
+            assert float(torso_euler(old_pose[3:7])[1]) == pytest.approx(0)
+        yaw = torso_euler(pose[3:7])[2]
+        reward_quat = paper_torso_reference(
+            yaw, jp.asarray(command), time_s, pitch, jp.asarray(leaning.standing_qpos[3:7])
+        )
+        np.testing.assert_allclose(reward_quat, pose[3:7], atol=1e-6)
+
+
+def test_pitched_pose_ground_alignment_and_torso_reward():
+    args = reward_inputs()
+    pitch = np.deg2rad(10)
+    # Mirrored hip, ankle and knee magnitudes yield the intended pitch.
+    joints = jp.zeros(21).at[args["alignment_indices"]].set(
+        jp.asarray([[-0.3 - pitch, -0.4, -0.7], [0.3 + pitch, 0.4, 0.7]])
+    )
+    args.update(motor_position=joints, euler=jp.asarray([0.0, pitch + 0.04, 0.0]))
+    aligned = paper_reward_terms(**args, reference_pitch=pitch)
+    upright = paper_reward_terms(**args)
+    assert float(aligned["align_ground"]) == pytest.approx(0.0, abs=1e-12)
+    assert float(upright["align_ground"]) == pytest.approx(-pitch**2)
+    assert aligned["torso_pitch"] > upright["torso_pitch"]
+
+
 @pytest.mark.parametrize("config_name, value", [
     ("ppo_walking_hip_model_home.yaml", "true"),
     ("ppo_walking.yaml", True),
@@ -604,12 +665,14 @@ def test_goal_xy_config_requires_heading_feedback_and_boolean_flag(tmp_path, hea
     (0.0, np.pi/3, 0.0, 0.0), (1.2, np.pi/3, 0.0, 0.0),
     (1.2, np.pi/3, .2, 0.0), (1.2, np.pi/3, 0.0, np.pi/3),
 ])
+@pytest.mark.parametrize("reference_pitch", [0.0, np.deg2rad(10.0)])
 def test_goal_xy_reward_uses_desired_frame_without_changing_other_terms(
-    paper_env, monkeypatch, heading, yaw_error, pitch, world_error,
+    paper_env, monkeypatch, heading, yaw_error, pitch, world_error, reference_pitch,
 ):
     from unittest.mock import patch
 
     config = replace(paper_env.config, heading_observation=True,
+                     walking_torso_pitch_rad=reference_pitch,
                      rewards=replace(paper_env.config.rewards, lin_vel_xy=15.0))
     with patch("wr2.locomotion.walking_env.PaperWalkReference", return_value=paper_env._zmp_reference):
         body = WR2WalkingEnv(config, add_observation_noise=False)
@@ -617,7 +680,9 @@ def test_goal_xy_reward_uses_desired_frame_without_changing_other_terms(
                             add_observation_noise=False)
     command = jp.asarray([.1*config.normalization_scale, 0., 0.])
     before = jax.jit(body.reset)(jax.random.PRNGKey(0), command)
-    before = before.replace(info={**before.info, "reference_heading": jp.asarray(heading)})
+    # Use a moving frame. Frame zero is the saved stationary reference.
+    before = before.replace(info={**before.info, "reference_heading": jp.asarray(heading),
+                                  "step_count": jp.asarray(1)})
     yaw = heading+yaw_error
     quat = jp.asarray([np.cos(yaw/2)*np.cos(pitch/2), -np.sin(yaw/2)*np.sin(pitch/2),
                        np.cos(yaw/2)*np.sin(pitch/2), np.sin(yaw/2)*np.cos(pitch/2)])
@@ -994,3 +1059,152 @@ def test_heading_experiment_selects_direction_error_without_changing_body_metric
     assert feedback["walking_reference_xy_error_TB_equivalent_m_s"] == pytest.approx(.1)
     assert feedback["walking_heading_error_abs_rad"] == pytest.approx(.5)
     assert feedback["eligible"]
+
+
+def test_walk_stop_continuation_preserves_parent_mapping_and_timing():
+    parent = load_training_config(CONFIG.with_name("ppo_walking_pitch10.yaml"))
+    candidate = load_training_config(CONFIG.with_name("ppo_walking_pitch10_stop.yaml"))
+    assert candidate.ppo == parent.ppo
+    assert candidate.ppo.num_timesteps == 200_000_000
+    assert candidate.network == parent.network
+    assert candidate.checkpoints.save_every_evaluation
+    assert candidate.checkpoints.selection_metric == "paper_walk_stop"
+    assert candidate.environment == replace(
+        parent.environment, rewards=replace(parent.environment.rewards, stand_still=3.0)
+    )
+    assert candidate.environment.walking_torso_pitch_rad == pytest.approx(
+        np.deg2rad(10)
+    )
+
+
+def test_phase_continuation_changes_only_actor_phase_at_rest():
+    parent = load_training_config(CONFIG.with_name("ppo_walking_pitch10_stop.yaml"))
+    candidate = load_training_config(CONFIG.with_name("ppo_walking_pitch10_phase.yaml"))
+    assert not parent.environment.zero_phase_at_rest
+    assert candidate.environment == replace(parent.environment, zero_phase_at_rest=True)
+    assert candidate.ppo == parent.ppo
+    assert candidate.network == parent.network
+    assert candidate.checkpoints == parent.checkpoints
+
+
+def test_batched_phase_at_stop_and_immediate_turn_restart():
+    from brax.envs.base import State
+
+    critic = jp.asarray([[0., 1.], [1., 0.]])
+    history = jp.arange(16).reshape(2, 8).astype(jp.float32)
+    obs = {"state": history, "privileged_state": history.at[:, :2].set(critic)}
+    state = State(None, obs, jp.zeros(2), jp.zeros(2), {}, {})
+    commands = jp.asarray([[0., 0., 0.], [0., 0., -0.2]])
+    legacy = set_command(state, commands, 0.8)
+    np.testing.assert_array_equal(legacy.obs["state"][:, :2], history[:, :2])
+    for command in (commands, commands[::-1]):
+        state = set_command(state, command, 0.8, zero_phase_at_rest=True)
+        expected = jp.where(command[:, 2:] == 0., 0., critic)
+        np.testing.assert_array_equal(state.obs["state"][:, :2], expected)
+        np.testing.assert_array_equal(state.obs["privileged_state"][:, :2], critic)
+        np.testing.assert_array_equal(state.obs["state"][:, 5:], history[:, 5:])
+
+
+def test_settled_window_excludes_initial_stance_and_both_stop_transients():
+    scale = load_training_config(
+        CONFIG.with_name("ppo_walking_pitch10_stop.yaml")
+    ).environment.normalization_scale
+    steps = jp.arange(round(1000 * scale))
+    target = jp.asarray([0.06 * scale, 0.0])
+    groups = jax.vmap(lambda i: command_and_groups(i, target, True, scale)[1])(steps)
+    b, c, d, window = (round(t * scale) for t in (450, 600, 850, 25))
+    settled = groups[:, GROUPS.index("settled")]
+    np.testing.assert_array_equal(
+        settled, ((steps >= b + window) & (steps < c)) | (steps >= d + window)
+    )
+    assert not jp.any(settled & groups[:, GROUPS.index("stop")])
+
+
+def test_restart_speed_uses_one_complete_second_after_the_second_start():
+    scale = load_training_config(
+        CONFIG.with_name("ppo_walking_pitch10_phase.yaml")
+    ).environment.normalization_scale
+    steps = jp.arange(round(1000 * scale))
+    forward = jp.asarray([0.06 * scale, 0.0])
+    restart = GROUPS.index("restart_1s")
+    for target, transitions in ((forward, True), (forward, False), (jp.zeros(2), True)):
+        masks = jax.vmap(lambda i: command_and_groups(i, target, transitions, scale)[1])(steps)
+        expected = np.arange(498, 548) if transitions and target[0] else []
+        np.testing.assert_array_equal(np.flatnonzero(masks[:, restart]), expected)
+
+    counts = np.zeros((3, len(GROUPS)), dtype=int)
+    sums = np.zeros((3, len(GROUPS), len(MEASUREMENTS)))
+    counts[:, restart] = [50, 49, 0]
+    sums[:, restart, MEASUREMENTS.index("reference_velocity_x_m_s")] = [-0.5, 4.9, 0]
+    groups, episodes = summarize(sums, counts)
+    assert groups["restart_1s"]["episode_count"] == 1
+    assert groups["restart_1s"]["sample_count"] == 50
+    assert groups["restart_1s"]["reference_velocity_x_m_s"]["mean"] == pytest.approx(-0.01)
+    assert episodes["restart_1s"]["reference_velocity_x_m_s"] == [-0.01, None, None]
+
+
+def test_walk_stop_selection_rejects_marching_at_rest_and_preserves_xy_ranking():
+    scale = 0.8306033601851704
+    conditions = []
+    for name, target, transition in WALK_STOP_CONDITIONS:
+        special = name == "forward_006"
+        group = {
+            "reference_velocity_x_m_s": {"mean": 0.05},
+            "reference_xy_error_m_s": {"mean": 0.009},
+            "torso_pitch_rad": {"mean": 0.16},
+            "heading_error_abs_rad": {"mean": 0.06},
+            "double_support_fraction": {"mean": 0.9},
+        }
+        conditions.append(
+            dict(
+                name=name,
+                episodes=128,
+                fall_count=0,
+                nonfinite_count=0,
+                transitions=transition,
+                command_xy_m_s=(np.asarray(target) * scale).tolist(),
+                groups={k: copy.deepcopy(group) for k in GROUPS},
+                per_episode={
+                    "walking": {
+                        "xy_error_m_s": [0.03],
+                        "heading_error_abs_rad": [0.06],
+                        "reference_xy_error_m_s": [
+                            None if name == "standing" else 0.09 if special else 0.03
+                        ],
+                    }
+                },
+            )
+        )
+    report = dict(
+        conditions=conditions, normalization_scale=scale, froude_velocity_m_s=1.4
+    )
+    summary = selection_summary(report, "paper_walk_stop")
+    assert summary["eligible"] and summary["selection_failures"] == []
+    assert summary["selection_error_m_s"] == pytest.approx(0.03)
+    assert summary["episodes"] == 17 * 128
+    restart_case = next(c for c in conditions if c["name"] == "forward_006_transitions")
+    restart_case["groups"]["restart_1s"]["reference_velocity_x_m_s"]["mean"] = -0.01
+    restart_case["groups"]["restart_1s"]["episode_count"] = 127
+    diagnostic = selection_summary(report, "paper_walk_stop")
+    assert diagnostic["forward_006_restart_1s_velocity_m_s"] == -0.01
+    assert diagnostic["forward_006_restart_1s_episodes"] == 127
+    assert diagnostic["eligible"] and diagnostic["selection_error_m_s"] == summary["selection_error_m_s"]
+    del restart_case["groups"]["restart_1s"]
+    assert selection_summary(report, "paper_walk_stop")["eligible"]
+    for name, group, key, value in [
+        ("standing", "standing", "double_support_fraction", 0.05),
+        ("left_transitions", "settled", "double_support_fraction", 0.5),
+        ("forward_006_transitions", "settled", "reference_xy_error_m_s", 0.03),
+        ("forward_006", "walking", "reference_velocity_x_m_s", 0.0),
+        ("forward_006", "walking", "torso_pitch_rad", -0.1),
+        ("forward_006", "walking", "heading_error_abs_rad", 0.14),
+        ("forward_transitions", "settled", "reference_xy_error_m_s", None),
+    ]:
+        changed = copy.deepcopy(report)
+        case = next(c for c in changed["conditions"] if c["name"] == name)
+        case["groups"][group][key]["mean"] = value
+        rejected = selection_summary(changed, "paper_walk_stop")
+        assert not rejected["eligible"] and rejected["selection_failures"]
+    assert not selection_summary(
+        dict(report, conditions=conditions[:-2]), "paper_walk_stop"
+    )["eligible"]
