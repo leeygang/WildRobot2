@@ -86,8 +86,9 @@ class WalkPolicy:
             * c.control_period_s
             / self.gait_cycle_s
         )
+        resting = c.zero_phase_at_rest and np.linalg.norm(command) < 1e-6
         values = [
-            [np.sin(phase), np.cos(phase)],
+            [0.0, 0.0] if resting else [np.sin(phase), np.cos(phase)],
             command * np.asarray([1 / s, 1 / s, s]),
             observation.joint_position_rad - c.observation_home_rad,
             observation.joint_velocity_rad_s * np.float32(0.05 * s),

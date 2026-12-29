@@ -238,6 +238,12 @@ def heading_quaternion(heading):
     return jp.asarray([jp.cos(heading / 2), 0.0, 0.0, jp.sin(heading / 2)])
 
 
+def actor_phase_at_command(phase_pair, command):
+    """A zero vector denotes rest. The phase clock keeps running through stops."""
+    resting = jp.linalg.norm(command, axis=-1, keepdims=True) < 1e-6
+    return jp.where(resting, jp.zeros_like(phase_pair), phase_pair)
+
+
 def paper_torso_reference(heading, command, time_s, pitch, standing):
     """Rotate the requested posture about world Z, following the command heading."""
     yaw = heading_quaternion(heading)
@@ -854,6 +860,8 @@ class WR2WalkingEnv(PipelineEnv):
             last_action,
         ]
         actor = jp.concatenate([*prefix, angular * scale, euler])
+        if self.config.zero_phase_at_rest:
+            actor = actor.at[:2].set(actor_phase_at_command(actor[:2], command))
         if self.add_observation_noise:
             noise = self.config.observation_noise
             start = 5

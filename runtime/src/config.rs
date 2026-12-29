@@ -12,11 +12,12 @@ pub type Action = [f32; 12];
 pub type Units = [u16; 19];
 pub const ROLES: [&str; 3] = ["left_leg", "right_leg", "upper_body"];
 pub const PERIOD: f64 = 0.02;
+const ZERO_PHASE_LAYOUT: &str = "wr2_paper_euler_v2";
 pub const LEGS: [usize; 12] = [4, 5, 6, 7, 8, 9, 13, 14, 15, 16, 17, 18];
 
 #[derive(Deserialize, Clone)]
 pub struct Contract {
-    layout_id: String,
+    pub layout_id: String,
     pub actuator_names: [String; 21],
     active_indices: [usize; 12],
     pub observation_home_rad: Joints,
@@ -45,6 +46,10 @@ pub fn digest(bytes: &[u8]) -> String {
 }
 
 impl Contract {
+    pub fn zero_phase_at_rest(&self) -> bool {
+        self.layout_id == ZERO_PHASE_LAYOUT
+    }
+
     pub fn load(root: &Path) -> Result<(Self, Vec<u8>)> {
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("manifest.json"))?)?;
@@ -70,7 +75,7 @@ impl Contract {
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'));
         ensure!(
-            self.layout_id == "wr2_paper_euler_v1"
+            (self.layout_id == "wr2_paper_euler_v1" || self.zero_phase_at_rest())
                 && self.active_indices == LEGS
                 && order.eq(self.actuator_names.iter().map(String::as_str)),
             "wrong WR2 layout or actuator order"

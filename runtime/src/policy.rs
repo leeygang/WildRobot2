@@ -5,6 +5,28 @@ use ort::{session::Session, tensor::TensorElementType, value::TensorRef};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
+fn actor_phase(c: &Contract, cmd: [f32; 3], phase: f64) -> [f32; 2] {
+    if c.zero_phase_at_rest() && cmd.iter().map(|x| x * x).sum::<f32>().sqrt() < 1e-6 {
+        [0., 0.]
+    } else {
+        [phase.sin() as f32, phase.cos() as f32]
+    }
+}
+
+#[test]
+fn phase_masks_only_stationary_v2_frames() {
+    let mut contract = crate::config::fixture();
+    assert_eq!(actor_phase(&contract, [0.; 3], 0.), [0., 1.]);
+    contract.layout_id = "wr2_paper_euler_v2".into();
+    assert_eq!(actor_phase(&contract, [0.; 3], 1.), [0., 0.]);
+    for cmd in [[0.04, 0., 0.], [0., -0.01, 0.], [0., 0., -0.25]] {
+        assert_eq!(
+            actor_phase(&contract, cmd, 1.),
+            [1f64.sin() as f32, 1f64.cos() as f32]
+        );
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 pub struct Observation {
     pub joint_position_rad: Joints,
@@ -168,13 +190,14 @@ impl Walk {
         // Paper reset and first post-physics observation both have zero phase.
         let phase = std::f64::consts::TAU * self.index.saturating_sub(1) as f64 * PERIOD
             / (c.gait_cycle_s * self.tempo as f64);
+        let [sin, cos] = actor_phase(c, cmd, phase);
         let s = c.normalization_scale;
         let n = 65 + 2 * c.heading_observation as usize;
         self.frames.rotate_right(n);
         let f = &mut self.frames[..n];
         f[..5].copy_from_slice(&[
-            phase.sin() as f32,
-            phase.cos() as f32,
+            sin,
+            cos,
             (cmd[0] as f64 / s) as f32,
             (cmd[1] as f64 / s) as f32,
             (cmd[2] as f64 * s) as f32,

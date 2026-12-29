@@ -11,6 +11,7 @@ import numpy as np
 
 from wr2.policies.bundle import (
     LAYOUT,
+    ZERO_PHASE_LAYOUT,
     OnnxPolicy,
     PolicyBundle,
     PolicyContract,
@@ -19,7 +20,7 @@ from wr2.policies.bundle import (
 from wr2.sim.robot import RobotDescription
 
 
-def contract_from_run(run):
+def contract_from_run(run, *, zero_phase_at_rest=False):
     robot = RobotDescription.load(include_local_calibration=False)
     cfg, physics = run["training_config"]["environment"], run["physics"]
     if (
@@ -55,7 +56,7 @@ def contract_from_run(run):
         for axis, unit in (("forward", "m_s"), ("lateral", "m_s"), ("yaw", "rad_s"))
     ]
     contract = PolicyContract(
-        LAYOUT,
+        ZERO_PHASE_LAYOUT if zero_phase_at_rest or cfg.get("zero_phase_at_rest", False) else LAYOUT,
         robot.actuator_names,
         tuple(
             int(i) for i in robot.active_actuator_indices(tuple(cfg["active_groups"]))
@@ -181,7 +182,7 @@ def write_onnx(path, params, config, contract):
     onnx.save(model, str(path))
 
 
-def export_policy(run_dir, checkpoint_path, output):
+def export_policy(run_dir, checkpoint_path, output, *, zero_phase_at_rest=False):
     import jax
     import jax.numpy as jp
     from brax.io import model
@@ -202,6 +203,8 @@ def export_policy(run_dir, checkpoint_path, output):
         raise FileExistsError(output)
     run = json.loads((run_dir / "run_config.json").read_text())
     config = load_training_config(run_dir / "training_config.yaml")
+    # Earlier runs predate the opt-in phase convention.
+    run["training_config"]["environment"].setdefault("zero_phase_at_rest", False)
     if (
         json.loads(json.dumps(training_config_to_dict(config)))
         != run["training_config"]
@@ -209,7 +212,7 @@ def export_policy(run_dir, checkpoint_path, output):
         raise ValueError(
             "Training YAML differs from the recorded effective configuration"
         )
-    contract = contract_from_run(run)
+    contract = contract_from_run(run, zero_phase_at_rest=zero_phase_at_rest)
     params = (
         checkpoint.load(str(checkpoint_path))
         if checkpoint_path.is_dir()
@@ -254,6 +257,8 @@ def export_policy(run_dir, checkpoint_path, output):
         )
         manifest = {
             "schema_version": 1,
+            "zero_phase_at_rest": contract.zero_phase_at_rest,
+            "phase_override": contract.zero_phase_at_rest != config.environment.zero_phase_at_rest,
             "source_checkpoint": str(checkpoint_path.relative_to(run_dir)),
             "checkpoint_sha256": {
                 str(p.relative_to(run_dir)): file_sha256(p)
@@ -297,9 +302,15 @@ def main():
         help="Explicit checkpoint from this run; selection remains a separate decision",
     )
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--zero-phase-at-rest", action="store_true",
+        help="Export a separate v2 bundle for testing a legacy actor with a neutral phase at rest",
+    )
     args = parser.parse_args()
     print(
-        json.dumps(export_policy(args.run_dir, args.checkpoint, args.output), indent=2)
+        json.dumps(export_policy(
+            args.run_dir, args.checkpoint, args.output, zero_phase_at_rest=args.zero_phase_at_rest
+        ), indent=2)
     )
 
 

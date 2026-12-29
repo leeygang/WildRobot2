@@ -43,7 +43,7 @@ fn jsonl(path: &Path, c: Contract, model: &[u8]) -> Result<()> {
     let mut lines = BufReader::new(File::open(path)?).lines();
     let header: Value = serde_json::from_str(&lines.next().context("empty recording")??)?;
     ensure!(
-        header["event"] == "start" && header["contract"] == "wr2_paper_euler_v1",
+        header["event"] == "start" && header["contract"] == c.layout_id,
         "invalid recording"
     );
     let delay = header["action_delay_steps"]

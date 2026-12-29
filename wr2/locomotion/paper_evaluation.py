@@ -13,7 +13,7 @@ import numpy as np
 from brax.envs.wrappers.training import DomainRandomizationVmapWrapper
 
 from wr2.locomotion.walking_env import (
-    _inverse_rotate_vector, heading_quaternion, torso_euler, torso_heading,
+    _inverse_rotate_vector, actor_phase_at_command, heading_quaternion, torso_euler, torso_heading,
 )
 
 
@@ -98,15 +98,16 @@ def command_and_groups(step, target, transitions, scale=1.0):
     return command, jp.asarray([True, ~walking, walking, start, stop, settled])
 
 
-def set_command(state, command, scale):
+def set_command(state, command, scale, *, zero_phase_at_rest=False):
     """Keep native noisy history and replace the current frame's command."""
     observed = command * jp.asarray([1 / scale, 1 / scale, scale])
-    return state.replace(
-        info={**state.info, "command": command},
-        obs={
-            name: value.at[..., 2:5].set(observed) for name, value in state.obs.items()
-        },
-    )
+    obs = {name: value.at[..., 2:5].set(observed) for name, value in state.obs.items()}
+    if zero_phase_at_rest:
+        # The actor may have been at rest when this frame was built. Restore
+        # the current phase from the critic on the very first restart tick.
+        pair = actor_phase_at_command(obs["privileged_state"][..., :2], command)
+        obs["state"] = obs["state"].at[..., :2].set(pair)
+    return state.replace(info={**state.info, "command": command}, obs=obs)
 
 
 def summarize(sums, counts):
@@ -184,6 +185,7 @@ class PaperEvaluator:
     ):
         env = copy.copy(env)
         self.conditions = WALK_STOP_CONDITIONS if selection_metric == "paper_walk_stop" else CONDITIONS
+        self.zero_phase_at_rest = env.config.zero_phase_at_rest
         self.scale = env.config.normalization_scale
         self.schedule_scale = 1.0 if engineering_horizon else self.scale
         self.episode_length = round(1000 * self.schedule_scale)
@@ -252,7 +254,7 @@ class PaperEvaluator:
                 index, target, transitions, self.schedule_scale
             )
             commands = jp.broadcast_to(command, (self.num_envs, 3))
-            state = set_command(state, commands, self.scale)
+            state = set_command(state, commands, self.scale, zero_phase_at_rest=self.zero_phase_at_rest)
             action, _ = policy(state.obs, self.key)
             next_state = self.env.step(state, action)
             p, m = next_state.pipeline_state, next_state.metrics
@@ -358,6 +360,7 @@ class PaperEvaluator:
             )
         return {
             "schema_version": 5,
+            "zero_phase_at_rest": self.zero_phase_at_rest,
             "settled_rule": "zero command after each walking segment, excluding the initial stance and the stop window",
             "seed": self.seed,
             "normalization_scale": self.scale,

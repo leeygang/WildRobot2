@@ -21,6 +21,7 @@ from wr2.locomotion.paper_evaluation import (
     WALK_STOP_CONDITIONS,
     command_and_groups,
     selection_summary,
+    set_command,
     summarize,
 )
 from wr2.locomotion.paper_rewards import paper_reward_terms, range_reward
@@ -1074,6 +1075,34 @@ def test_walk_stop_continuation_preserves_parent_mapping_and_timing():
     assert candidate.environment.walking_torso_pitch_rad == pytest.approx(
         np.deg2rad(10)
     )
+
+
+def test_phase_continuation_changes_only_actor_phase_at_rest():
+    parent = load_training_config(CONFIG.with_name("ppo_walking_pitch10_stop.yaml"))
+    candidate = load_training_config(CONFIG.with_name("ppo_walking_pitch10_phase.yaml"))
+    assert not parent.environment.zero_phase_at_rest
+    assert candidate.environment == replace(parent.environment, zero_phase_at_rest=True)
+    assert candidate.ppo == parent.ppo
+    assert candidate.network == parent.network
+    assert candidate.checkpoints == parent.checkpoints
+
+
+def test_batched_phase_at_stop_and_immediate_turn_restart():
+    from brax.envs.base import State
+
+    critic = jp.asarray([[0., 1.], [1., 0.]])
+    history = jp.arange(16).reshape(2, 8).astype(jp.float32)
+    obs = {"state": history, "privileged_state": history.at[:, :2].set(critic)}
+    state = State(None, obs, jp.zeros(2), jp.zeros(2), {}, {})
+    commands = jp.asarray([[0., 0., 0.], [0., 0., -0.2]])
+    legacy = set_command(state, commands, 0.8)
+    np.testing.assert_array_equal(legacy.obs["state"][:, :2], history[:, :2])
+    for command in (commands, commands[::-1]):
+        state = set_command(state, command, 0.8, zero_phase_at_rest=True)
+        expected = jp.where(command[:, 2:] == 0., 0., critic)
+        np.testing.assert_array_equal(state.obs["state"][:, :2], expected)
+        np.testing.assert_array_equal(state.obs["privileged_state"][:, :2], critic)
+        np.testing.assert_array_equal(state.obs["state"][:, 5:], history[:, 5:])
 
 
 def test_settled_window_excludes_initial_stance_and_both_stop_transients():

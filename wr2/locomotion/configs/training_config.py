@@ -172,6 +172,7 @@ class WalkingEnvConfig:
     model_home_hip_pitch_action_center: bool = False
     critic_landing_state: bool = False
     walking_torso_pitch_rad: float = 0.0
+    zero_phase_at_rest: bool = False
 
 
 @dataclass(frozen=True)
@@ -393,7 +394,7 @@ def load_training_config(
         "episode_length", "solver_iterations", "action_delay_steps", "command_resample_steps"
     }
     boolean_fields = {"randomize_gait_phase_on_reset", "heading_observation", "reference_frame_xy_tracking",
-                      "model_home_hip_pitch_action_center", "critic_landing_state"}
+                      "model_home_hip_pitch_action_center", "critic_landing_state", "zero_phase_at_rest"}
     vector_fields = {"pose_weights"}
     float_fields = (
         env_fields
@@ -444,6 +445,7 @@ def load_training_config(
             env_raw["model_home_hip_pitch_action_center"], "environment.model_home_hip_pitch_action_center"
         ),
         critic_landing_state=_bool(env_raw["critic_landing_state"], "environment.critic_landing_state"),
+        zero_phase_at_rest=_bool(env_raw["zero_phase_at_rest"], "environment.zero_phase_at_rest"),
         episode_length=_positive_int(
             env_raw["episode_length"], "environment.episode_length"
         ),
@@ -484,6 +486,8 @@ def load_training_config(
         raise ValueError("reference-frame XY tracking requires the paper recipe and heading observations")
     if environment.model_home_hip_pitch_action_center and recipe != "tb_paper":
         raise ValueError("model-home hip action centers require the paper recipe")
+    if environment.zero_phase_at_rest and recipe != "tb_paper":
+        raise ValueError("zero_phase_at_rest requires the paper recipe")
     if environment.walking_torso_pitch_rad and (
         recipe != "tb_paper" or abs(environment.walking_torso_pitch_rad) >= math.pi / 2
     ):

@@ -121,7 +121,7 @@ impl Agent<'_> {
             .context("trial length overflow")?;
         self.log.event(
             json!({"event":"start","read_only":read_only,"stand_only":stand,
-            "contract":"wr2_paper_euler_v1","action_delay_steps":self.policy.delay,
+            "contract":c.layout_id,"action_delay_steps":self.policy.delay,
             "tempo_divisor":self.policy.tempo,"max_steps":self.steps,
             "model_sha256":c.model_sha256,"preview":preview,"standing_target":self.home,"initial_target":start_pose,"total_ticks":total}),
         )?;

@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import tempfile
 
 import numpy as np
 import onnxruntime
@@ -95,8 +94,10 @@ def main():
             assert result.returncode == 0, result
             print(result.stdout.strip())
 
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
+    root = Path(__file__).resolve().parents[1] / "target" / "parity"
+    # Own a fixed directory for this run. Never remove a pre-existing one.
+    root.mkdir(parents=True, exist_ok=False)
+    try:
         for delay in (0, 1):
             reference = root / f"python-{delay}.jsonl"
             log = SessionLog(reference, blocking=True)
@@ -107,7 +108,10 @@ def main():
                 run_trial(
                     policy,
                     MockBackend(bundle.contract),
-                    [0.04, -0.01, 0.05],
+                    lambda _: (
+                        (0.04, -0.01, 0.05), (0., 0., 0.), (0., 0., -0.25),
+                        (0., 0., 0.), (0.04, 0., 0.)
+                    )[policy.step_index // 15],
                     max_steps=75,
                     logger=log,
                     realtime=False,
@@ -116,6 +120,11 @@ def main():
                 log.close()
             run("replay", "--session", reference)
             lines = reference.read_text().splitlines()
+            header = json.loads(lines[0])
+            header["contract"] = "wrong_layout"
+            mismatched = root / f"wrong-layout-{delay}.jsonl"
+            mismatched.write_text("\n".join([json.dumps(header), *lines[1:]]))
+            run("replay", "--session", mismatched, failure="invalid recording")
             tick = json.loads(lines[-3])
             tick["action"][3] += 0.01
             lines[-3] = json.dumps(tick)
@@ -155,6 +164,8 @@ def main():
         shutil.copytree(args.bundle, bad)
         (bad / "policy.onnx").write_bytes(b"bad")
         run("run", "--dry-run", root=bad, failure="checksum")
+    finally:
+        shutil.rmtree(root)
     print("Cross-language parity and rejection checks passed")
 
 

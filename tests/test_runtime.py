@@ -25,7 +25,7 @@ from wr2.actuation.htd45h import (
     build_packet,
 )
 from wr2.actuation.servo_worker import DeliveryProgress, ServoCalibration, ServoWorker
-from wr2.policies.bundle import LAYOUT, PolicyBundle, PolicyContract, file_sha256
+from wr2.policies.bundle import LAYOUT, ZERO_PHASE_LAYOUT, PolicyBundle, PolicyContract, file_sha256
 from wr2.policies.run_policy import MockBackend, SessionLog, run_trial
 from wr2.policies.walk import WalkPolicy
 from wr2.sensing.bno085 import ImuReading, SpiSensor, packet_prefix
@@ -88,10 +88,12 @@ def test_runtime_imports_do_not_load_training_or_gpio():
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
-def test_paper_history_and_targets_match_native_transitions(contract):
+@pytest.mark.parametrize("zero_phase", [False, True])
+def test_paper_history_and_targets_match_native_transitions(contract, zero_phase):
     import jax
     import jax.numpy as jp
     from wr2.locomotion.configs import load_training_config
+    from wr2.locomotion.paper_evaluation import set_command
     from wr2.locomotion.walking_env import WR2WalkingEnv
     from wr2.reference.paper_walk import PaperWalkReference
 
@@ -101,6 +103,7 @@ def test_paper_history_and_targets_match_native_transitions(contract):
     )
     nominal = replace(
         cfg.environment,
+        zero_phase_at_rest=zero_phase,
         command_resample_steps=10000,
         randomization=replace(cfg.environment.randomization, enabled=False),
     )
@@ -112,6 +115,7 @@ def test_paper_history_and_targets_match_native_transitions(contract):
         env = WR2WalkingEnv(nominal, add_observation_noise=False)
     contract = replace(
         contract,
+        layout_id=ZERO_PHASE_LAYOUT if zero_phase else LAYOUT,
         observation_home_rad=tuple(np.asarray(env._home_ctrl)),
         action_center_rad=tuple(np.asarray(env._action_center)),
         command_lower=tuple(
@@ -132,10 +136,21 @@ def test_paper_history_and_targets_match_native_transitions(contract):
         ),
     )
     policy = WalkPolicy(contract, Actor(), action_delay_steps=1)
-    command = np.asarray([0.05, 0, 0.1], dtype=np.float32)
+    command = np.asarray([0., 0., 0.] if zero_phase else [0.05, 0, 0.1], dtype=np.float32)
     state = jax.jit(env.reset)(jax.random.PRNGKey(3), jp.asarray(command))
     step = jax.jit(env.step)
     for i in range(7):
+        if zero_phase:
+            if i in (2, 4, 6):
+                command = np.asarray(
+                    {2: [0.05, 0, 0], 4: [0, 0, 0], 6: [0, 0, -0.2]}[i],
+                    dtype=np.float32,
+                )
+                state = set_command(
+                    state, jp.asarray(command), nominal.normalization_scale, zero_phase_at_rest=True
+                )
+            assert float(jp.linalg.norm(state.obs["privileged_state"][:2])) == pytest.approx(1)
+            assert float(jp.linalg.norm(state.obs["state"][:2])) == pytest.approx(float(command.any()))
         pipeline = state.pipeline_state
         quat, angular, _, _ = env._kinematic_observation(pipeline)
         observation = RobotObservation(
@@ -152,6 +167,25 @@ def test_paper_history_and_targets_match_native_transitions(contract):
         state = step(state, jp.asarray(values["action"]))
         assert not bool(state.done)
         np.testing.assert_allclose(target, state.info["last_applied_target"], atol=3e-7)
+
+
+@pytest.mark.parametrize("tempo", [1, 2])
+def test_phase_layout_changes_only_zero_command_frames(contract, tempo):
+    v2 = replace(contract, layout_id=ZERO_PHASE_LAYOUT)
+    v2.validate()
+    obs = MockBackend(contract).read()
+    old, new = [WalkPolicy(c, Actor(), action_delay_steps=0, tempo_divisor=tempo)
+                for c in (contract, v2)]
+    commands = [[0.05, 0, 0]] * 5 + [[0, 0, 0]] * 7 + [[0, 0, -0.3]] * 4
+    commands += [[0, 0.00001, 0], [0, 0, 0], [0.04, 0, 0]]
+    for i, command in enumerate(commands):
+        a, b = [policy.step(obs, command)[1]["actor_input"].reshape(15, contract.frame_size)
+                for policy in (old, new)]
+        np.testing.assert_array_equal(a[:, 2:], b[:, 2:])
+        for j in range(min(15, i // tempo + 1)):
+            expected = a[j, :2] if any(commands[i - j * tempo]) else [0, 0]
+            np.testing.assert_array_equal(b[j, :2], expected)
+    assert new.step_index == old.step_index
 
 
 def test_supported_tempo_keeps_live_feedback_and_slows_history(contract):
