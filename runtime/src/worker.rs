@@ -24,6 +24,7 @@ pub struct Feedback {
     pub max_read_s: f64,
     pub writes: u64,
     pub health: [Option<u16>; 3],
+    pub voltage_limits_mv: Option<[u16; 2]>,
     pub health_s: [f64; 3],
     pub health_misses: [u32; 3],
 }
@@ -199,7 +200,8 @@ impl Workers {
         if startup != Startup::ReadOnly {
             for (b, bus) in ports.iter_mut().enumerate() {
                 for motor in &h.buses[b] {
-                    bus.preflight(motor)?;
+                    let limits = bus.preflight(motor)?;
+                    workers.shared.lock().readings[motor.index].voltage_limits_mv = Some(limits);
                 }
             }
         }

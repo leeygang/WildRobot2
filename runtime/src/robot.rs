@@ -2,7 +2,7 @@
 pub mod delivery;
 pub mod supported;
 use crate::{
-    config::{Contract, Hardware, Joints, PERIOD, ROLES, Units},
+    config::{Contract, Hardware, Joints, Motor, PERIOD, ROLES, Units},
     imu::{Imu, Sample, multiply},
     policy::{Observation, euler},
     worker::{Delivery, Feedback, Startup, Workers},
@@ -221,6 +221,19 @@ pub fn check_snapshot(
     armed: bool,
     read_only: bool,
 ) -> Result<()> {
+    check_feedback(snapshot, h, c, armed, read_only, |_, m, _, mv| {
+        anyhow::bail!("voltage out of range on ID {}: {mv} mV", m.id)
+    })
+}
+
+fn check_feedback(
+    snapshot: &Snapshot,
+    h: Option<&Hardware>,
+    c: &Contract,
+    armed: bool,
+    read_only: bool,
+    mut outside_nominal: impl FnMut(&str, &Motor, &Feedback, u16) -> Result<()>,
+) -> Result<()> {
     let obs = &snapshot.observation;
     obs.validate()?;
     let Some(d) = snapshot.hardware else {
@@ -262,11 +275,9 @@ pub fn check_snapshot(
                 "overtemperature ID {}",
                 m.id
             );
-            ensure!(
-                (c.voltage_range_v[0]..=c.voltage_range_v[1]).contains(&(mv as f32 / 1000.)),
-                "voltage out of range on ID {}: {mv} mV",
-                m.id
-            );
+            if !(c.voltage_range_v[0]..=c.voltage_range_v[1]).contains(&(mv as f32 / 1000.)) {
+                outside_nominal(ROLES[b], m, &f, mv)?;
+            }
             ensure!(
                 torque == u16::from(armed),
                 "unexpected torque on ID {}",

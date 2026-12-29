@@ -62,6 +62,13 @@ impl Log {
             .spawn(move || {
                 let mut stage = "";
                 for record in rx {
+                    if let Record::Event(e) = &record && e["event"] == "voltage_warning" {
+                        eprintln!("\x1b[33mWARNING {} ID {} at {:.3} V. {}\x1b[0m",
+                            e["joint"].as_str().unwrap_or("servo"),e["id"],
+                            e["millivolts"].as_f64().unwrap_or_default()/1000.,
+                            if e["outside_eeprom"] == true {"EEPROM protection limit exceeded. Releasing torque."}
+                            else {"Outside nominal voltage range. Continuing."});
+                    }
                     if let Record::Event(e) = &record && e["event"] == "delivery_warning" {
                         eprintln!("\x1b[33mWARNING {} sequence {} reached {:.2} ms (40 ms delivery target). {}\x1b[0m",
                             e["bus"].as_str().unwrap_or("bus"), e["sequence"], e["age_ms"].as_f64().unwrap_or_default(),

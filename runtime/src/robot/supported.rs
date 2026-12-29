@@ -25,6 +25,44 @@ pub const PREP: usize = 600;
 pub const WALK: usize = 240;
 pub const TOTAL: usize = PREP + WALK + 25 + 100;
 
+/// The same voltage reply can appear in many ticks and delivery polls.
+#[derive(Default)]
+pub struct WalkVoltage {
+    last: [Option<f64>; 19],
+}
+
+impl WalkVoltage {
+    pub fn check(
+        &mut self,
+        feedback: &Snapshot,
+        h: &Hardware,
+        c: &Contract,
+        mut emit: impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
+        super::check_feedback(feedback, Some(h), c, true, false, |bus, m, f, mv| {
+            let [low, high] = f
+                .voltage_limits_mv
+                .context("missing EEPROM voltage limits")?;
+            let protected = !(low..=high).contains(&mv);
+            let stamp = f.health_s[1];
+            if self.last[m.index] != Some(stamp) {
+                emit(json!({"event":"voltage_warning","bus":bus,"id":m.id,
+                    "joint":c.actuator_names[m.index],"millivolts":mv,
+                    "sample_s":stamp,"time_s":feedback.observation_time_s,
+                    "nominal_v":c.voltage_range_v,"eeprom_mv":[low,high],
+                    "outside_eeprom":protected}))?;
+                self.last[m.index] = Some(stamp);
+            }
+            ensure!(
+                !protected,
+                "EEPROM voltage limit on ID {}: {mv} mV outside {low}–{high} mV",
+                m.id
+            );
+            Ok(())
+        })
+    }
+}
+
 // Wait outside the next tick's read/inference budget. Keep checking live
 // feedback while the owners finish, and never queue another pose behind it.
 pub fn wait_for_delivery(
@@ -33,12 +71,13 @@ pub fn wait_for_delivery(
     submitted: f64,
     h: &Hardware,
     c: &Contract,
+    voltage: &mut WalkVoltage,
     mut emit: impl FnMut(Value) -> Result<()>,
 ) -> Result<()> {
     let mut warned = [false; 3];
     loop {
         let feedback = snapshot()?;
-        check_snapshot(&feedback, Some(h), c, true, false)?;
+        voltage.check(&feedback, h, c, &mut emit)?;
         let boards = feedback.hardware.context("missing bus feedback")?.delivery;
         // Publication is atomic. A finished peer has the exact submission time
         // even if the delayed board has yet to return a completion record.
@@ -191,6 +230,75 @@ mod tests {
     use crate::worker::Delivery;
 
     #[test]
+    fn knee_dip_warns_once_per_reading_during_walk_and_delivery_wait() -> Result<()> {
+        let (c, mut h, mut s) = setup();
+        let knee = &mut h.buses[1][3];
+        knee.id = 23;
+        let i = knee.index;
+        let hw = s.hardware.as_mut().unwrap();
+        hw.servos[i].voltage_limits_mv = Some([4500, 14000]);
+        hw.servos[i].health[1] = Some(8736);
+        hw.delivery = [Some(Delivery {
+            sequence: 605,
+            submit_s: 9.98,
+            start_s: 9.981,
+            finish_s: 9.99,
+            writes: 6,
+        }); 3];
+        let mut monitor = WalkVoltage::default();
+        let mut events = Vec::new();
+        wait_for_delivery(
+            || Ok(s),
+            605,
+            9.98,
+            &h,
+            &c,
+            &mut monitor,
+            |v| {
+                events.push(v);
+                Ok(())
+            },
+        )?;
+        monitor.check(&s, &h, &c, |_| panic!("duplicate warning"))?;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["id"], 23);
+        assert_eq!(events[0]["millivolts"], 8736);
+        assert_eq!(events[0]["outside_eeprom"], false);
+        assert!(check_snapshot(&s, Some(&h), &c, true, false).is_err());
+        let f = &mut s.hardware.as_mut().unwrap().servos[i];
+        f.health_s[1] = 9.9;
+        f.health[1] = Some(12700);
+        monitor.check(&s, &h, &c, |v| {
+            events.push(v);
+            Ok(())
+        })?;
+        assert_eq!(events.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn nominal_warning_cannot_mask_hardware_protection() {
+        let (c, h, mut s) = setup();
+        for mv in [4499, 14001] {
+            let f = &mut s.hardware.as_mut().unwrap().servos[13];
+            f.voltage_limits_mv = Some([4500, 14000]);
+            f.health[1] = Some(mv);
+            let err = WalkVoltage::default()
+                .check(&s, &h, &c, |v| {
+                    assert_eq!(v["outside_eeprom"], true);
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(err.to_string().contains("EEPROM"));
+        }
+        s.hardware.as_mut().unwrap().servos[13].health = [Some(30), Some(8736), Some(0)];
+        let err = WalkVoltage::default()
+            .check(&s, &h, &c, |_| Ok(()))
+            .unwrap_err();
+        assert!(err.to_string().contains("unexpected torque"));
+    }
+
+    #[test]
     fn walk_warns_once_and_resumes_after_right_leg_completes() -> Result<()> {
         let (c, h, mut snapshot) = setup();
         let batch = Delivery {
@@ -227,6 +335,7 @@ mod tests {
             10.0002,
             &h,
             &c,
+            &mut WalkVoltage::default(),
             |e| {
                 events.push(e);
                 Ok(())
@@ -244,9 +353,17 @@ mod tests {
     fn waiting_keeps_the_watchdog_and_live_feedback_checks() {
         let (c, h, mut snapshot) = setup();
         let wait = |s| {
-            wait_for_delivery(|| Ok(s), 0, 9.9, &h, &c, |_| Ok(()))
-                .unwrap_err()
-                .to_string()
+            wait_for_delivery(
+                || Ok(s),
+                0,
+                9.9,
+                &h,
+                &c,
+                &mut WalkVoltage::default(),
+                |_| Ok(()),
+            )
+            .unwrap_err()
+            .to_string()
         };
         assert!(wait(snapshot).contains("watchdog"));
         snapshot.hardware.as_mut().unwrap().servos[13].health[2] = Some(0);

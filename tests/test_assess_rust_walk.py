@@ -1,5 +1,6 @@
 """Offline tests for the Mac's Rust walking report."""
 
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -7,6 +8,56 @@ import pytest
 
 from wr2.actuation.servo_worker import ServoCalibration
 from wr2.tools import assess_rust_walk as walk
+
+
+def test_stopped_walk_reports_progress_and_fault_voltage():
+    events = [
+        {"event": "start"},
+        {"event": "fault", "reason": "voltage out of range on ID 23: 8736 mV"},
+        {"event": "disabled"},
+    ]
+    ticks = [{"state": stage} for stage in walk.STAGES[:606]]
+    details = walk.progress(events, ticks)
+    assert details == dict(
+        complete=False,
+        planned_ticks=965,
+        walk_ticks=6,
+        planned_walk_ticks=240,
+        return_ticks=0,
+        hold_ticks=0,
+    )
+    assert walk.minimum_voltage(events, [[43, 10.721, 1]]) == pytest.approx(8.736)
+
+
+def test_voltage_warning_preserves_completed_sequence_and_minimum():
+    events = [
+        {"event": "start"},
+        {"event": "voltage_warning", "millivolts": 8736},
+        {"event": "complete"},
+        {"event": "disabled"},
+    ]
+    ticks = [{"state": stage} for stage in walk.STAGES]
+    assert walk.progress(events, ticks)["complete"]
+    assert walk.minimum_voltage(events, [[32, 11.9, 1]]) == pytest.approx(8.736)
+    events.pop(2)
+    assert not walk.progress(events, ticks)["complete"]
+
+
+def test_failed_review_saves_automatically_without_notes(tmp_path, monkeypatch):
+    result = dict(
+        passed=False,
+        execution_passed=False,
+        release_verified=True,
+        errors=["interrupted"],
+    )
+    monkeypatch.setattr(sys, "argv", ["assess_rust_walk", str(tmp_path), "--review"])
+    monkeypatch.setattr(walk, "assess", lambda path: result)
+    monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("unexpected prompt"))
+    assert walk.main() == 1
+    assert walk.load(tmp_path / "summary.json") == result
+    review = walk.load(tmp_path / "walk_review.json")
+    assert review["verdict"] == "failed"
+    assert "operator_notes" not in review
 
 
 def test_pitch_sign_and_alignment_through_return():

@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 from pathlib import Path
+import re
 
 import numpy as np
 
@@ -253,6 +254,37 @@ def deliveries(ticks, boards, build, c):
     return result, samples
 
 
+def progress(events, ticks):
+    lifecycle = [
+        e["event"]
+        for e in events
+        if e["event"] not in ("tick", "delivery_warning", "voltage_warning")
+    ]
+    stages = [t["state"] for t in ticks]
+    return dict(
+        complete=stages == STAGES and lifecycle == ["start", "complete", "disabled"],
+        planned_ticks=len(STAGES),
+        walk_ticks=stages.count("walk"),
+        planned_walk_ticks=STAGES.count("walk"),
+        return_ticks=stages.count("return_stand"),
+        hold_ticks=stages.count("hold_stand"),
+    )
+
+
+def minimum_voltage(events, health):
+    # A check during delivery can see a new reading before the next tick is saved.
+    values = [row[1] for row in health]
+    for e in events:
+        if e["event"] == "voltage_warning":
+            values.append(e["millivolts"] / 1000)
+        elif e["event"] == "fault":
+            # Older Rust traces recorded the triggering voltage only in the fault.
+            match = re.search(r"voltage out of range on ID \d+: (\d+) mV", e["reason"])
+            if match:
+                values.append(int(match[1]) / 1000)
+    return min(values)
+
+
 def assess(root):
     traces = root / "traces"
     bundle = PolicyBundle.load(root / "bundle")
@@ -287,6 +319,8 @@ def assess(root):
         release_verified=released,
         errors=errors,
         delivery_warnings=delivery_warnings(events, capture["bus"]["boards"]),
+        voltage_warnings=[e for e in events if e["event"] == "voltage_warning"],
+        progress=progress(events, ticks),
         ticks=len(ticks),
         actor_manifest=MANIFEST,
         sim_reference="Nominal MJX, normal tempo, 20 ms command delay and 20 ms encoder lag",
@@ -315,7 +349,7 @@ def assess(root):
         ]
         report.update(
             last_stage=ticks[-1]["state"],
-            minimum_voltage_v=min(f[1] for f in health),
+            minimum_voltage_v=minimum_voltage(events, health),
             max_temperature_c=max(f[0] for f in health),
             tick_period_ms=timing_ms(np.diff([t["time_s"] for t in ticks])),
             max_imu_age_ms=max(r["imu_age_ms"] for r in rows),
@@ -328,10 +362,10 @@ def assess(root):
             a["quaternion_s"] > max(off) for a in samples
         )
         report["imu_gap_ms"] = timing_ms(np.diff([a["quaternion_s"] for a in samples]))
-    if len(ticks) != len(STAGES) or [
-        e["event"] for e in events if e["event"] not in ("tick", "delivery_warning")
-    ] != ["start", "complete", "disabled"]:
-        errors.append("Incomplete walking sequence")
+    if not report["progress"]["complete"] and not errors:
+        errors.append(
+            f"Incomplete walking sequence or shutdown ({len(ticks)}/{len(STAGES)} ticks)"
+        )
     if errors:
         return report
     header = events[0]
@@ -406,13 +440,6 @@ def main():
     print(json.dumps(result, indent=2, allow_nan=False))
     if args.review:
         review = qualify_walk.physical_review(result, 0 if result["passed"] else 1)
-        if result.get("release_verified"):
-            try:
-                review["operator_notes"] = input(
-                    "After power off, record measured travel (cm), slope, harness contact or fall timing. Enter to skip: "
-                )
-            except (EOFError, KeyboardInterrupt):
-                pass
         save(args.root / "walk_review.json", review)
         print(f"Supported walk {review['verdict'].upper()}. Results in {args.root}")
         return int(review["verdict"] != "passed")

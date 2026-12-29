@@ -150,13 +150,25 @@ trial earlier. The fixture and general runtime retain their own limits.
 If a bus loses communication or torque release is unverified, support
 WR2 and cut motor power. Inspect the bus before another powered trial.
 
+### Voltage during supported motion
+
+The supported Rust walk follows the [Python voltage monitor](../../wr2/sim/real_world.py)
+during powered motion, including zeroing, standing and return. A reading
+outside 9.6–12.6 V produces a yellow warning. The same cached sample
+produces only one warning, even during a delivery wait. The Pi reads the
+protection limits from each servo at startup. A reading outside those
+EEPROM limits still triggers release. Preflight, fixture delivery and
+the general runner retain their voltage checks.
+
+Check the supply and wiring if a warning recurs. A servo can lose torque
+under load even when the voltage is inside its protection limits.
+
 ### 4. Review the evidence
 
-After verified release, support WR2 and turn motor power off. Record whether
-the feet alternated, the robot moved forward and the finish was stable
-before torque release. Include measured travel in cm, floor slope, any
-harness load and whether instability began before release. A successful
-replay alone cannot establish a successful physical walk.
+After verified release, support WR2 and turn motor power off. Logs and the
+automated summary save without input. Only a successful automated check
+asks whether the feet alternated, the robot moved forward and the finish
+was stable without harness support. A failed trial ends without prompts.
 
 Each `results/runtime/rust_walk/walk_*` directory retains the following.
 
@@ -168,6 +180,11 @@ Each `results/runtime/rust_walk/walk_*` directory retains the following.
   as `delivery_ms` when a completion exists. A null duration indicates
   an unresolved warning. Use these durations alongside position tracking
   and torso motion to evaluate the provisional 40 ms threshold.
+* `summary.json` includes `voltage_warnings` with servo ID, joint, voltage
+  in mV, limits and timestamp. `minimum_voltage_v` includes observations
+  during delivery waits. `progress` distinguishes the 240 walking ticks
+  from the 965 total ticks, including the return and final hold. An early
+  stop leaves `complete` false and preserves the initiating fault.
 * `traces/capture.json` contains the native-rate IMU stream, calibrated
   torso acceleration, gyro and quaternion, each board's batch and per-joint
   host write completion times, and torque-off verification times. A null

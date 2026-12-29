@@ -157,6 +157,7 @@ impl Agent<'_> {
             robot.arm(hold)?;
         }
         let mut stability = supported::Stationary::default();
+        let mut voltage = supported::WalkVoltage::default();
         for index in 0..total {
             ensure!(!self.stop.load(Ordering::Acquire), "session interrupted");
             let start = self.now();
@@ -170,13 +171,22 @@ impl Agent<'_> {
             }
             previous_start = Some(start);
             let feedback = robot.snapshot()?;
-            check_snapshot(
-                &feedback,
-                self.hardware,
-                &self.policy.c,
-                !read_only,
-                read_only,
-            )?;
+            if supported && self.realtime {
+                voltage.check(
+                    &feedback,
+                    self.hardware.context("missing hardware")?,
+                    &self.policy.c,
+                    |e| self.log.event(e),
+                )?;
+            } else {
+                check_snapshot(
+                    &feedback,
+                    self.hardware,
+                    &self.policy.c,
+                    !read_only,
+                    read_only,
+                )?;
+            }
             let after_read = self.now();
             if supported && self.realtime {
                 stability.check(index, &feedback, self.hardware.context("missing hardware")?)?;
@@ -273,6 +283,7 @@ impl Agent<'_> {
                         submitted,
                         h,
                         &self.policy.c,
+                        &mut voltage,
                         |event| self.log.event(event),
                     )?;
                 }
