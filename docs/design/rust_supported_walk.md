@@ -1,0 +1,136 @@
+# WR2 · Attended Rust walk and simulation comparison
+
+**Positive pitch is forward.** The +8.86° result is the mean upper-torso
+pitch over the randomized fixed-forward condition. The shoulder reference
+is lower in front. The torso-mounted ICM measures orientation. It cannot
+measure the center of mass, foot contact, or distance traveled.
+
+This is a supported experiment with the v0.43.0 actor at +186,683,392
+steps. Repeated simulated pushes caused 1,321 falls in 2,176 trials.
+Use overhead fall arrest, a reachable physical power cutoff, and an
+operator at the robot. Do not run unsupported. If WR2 moves unexpectedly,
+loads the harness, loses communication, or release is uncertain, support the
+robot and cut power immediately. SSH and software timers cannot guarantee
+a safe stop. Do not automatically retry a powered trial.
+
+## Run from Mac Terminal
+
+Run each command separately from the repository root. Use the checkout
+and local results from the reviewed run. The launcher pins
+`results/validation/wr2_pitch10_phase_200m_review/best_bundle` by manifest
+and uses `pitch_best_normal_1.npz` beside it. The Mac needs its WR2
+`.venv` with NumPy, PyYAML and ONNX Runtime and key-based SSH to
+`leeygang@wrdev.local`. The Pi needs the same build prerequisites as
+[the Rust deployment](../../scripts/deploy_wrdev.sh).
+
+### 1. Deploy with motor power off
+
+```bash
+bash scripts/qualify_rust_walk.sh --deploy
+```
+
+This builds in an isolated Pi directory. It runs Rust tests, an offline
+preview, replay and Python/Rust parity checks without opening servo or
+IMU devices. The expected supported replay matches 240 policy steps
+across 965 ticks. Use `--prepare` to build only the transfer archive
+on the Mac. The candidate cache is `build/wrdev-walk`.
+
+### 2. Check command delivery on the fixture
+
+With servo power off check the right elbow (ID 42) for clearance, binding
+and heat. Secure the torso rigidly with both feet unloaded and support the
+arms. Keep the cutoff accessible. Stop other controllers. Then power all
+buses with torque off.
+
+```bash
+bash scripts/qualify_rust_walk.sh --delivery
+```
+
+Type `CHECKED` for preflight. Review the listed targets before typing
+`ARM` for the [small 19-servo stroke](runtime.md#attended-rust-delivery-test-for-all-19-servos).
+Wait for all 19 torque-off confirmations. Cut motor power before changing
+the fixture. Review the independent Mac verification in
+`results/runtime/rust_walk/delivery_*/traces/summary.json`. A failed
+or missing delivery blocks the walk. Changing the calibration, binary
+or actor requires new matching evidence.
+
+### 3. One harness-supported walk
+
+Fit the overhead harness with motor power off. It must catch the full body
+through zeroing, knee flexion, a fall and release. Keep the limbs and feet
+clear of obstructions, allow foot contact during the standing hold and
+walking, and keep the harness slack during measured walking. Use level,
+non-slip ground and a clear path. Measure the floor slope front to back.
+Place a ruler along the path and record a side video that includes the feet
+and harness. If possible include a visible time marker at walk onset.
+Power the servos with torque off only after setup.
+
+```bash
+bash scripts/qualify_rust_walk.sh --walk
+```
+
+The Mac rechecks the most recent candidate delivery. Type `CHECKED` for
+the fresh 30-second preflight with inference running and torque off.
+Press Enter to cancel, or type `WALK` to authorize **one** fixed trial.
+
+| Stage | Duration | Action |
+|---|---:|---|
+| Zero | 5 s + 1 s | Hold measured positions on arming, ramp to calibrated zero and verify settling |
+| Stand | 3 s + 3 s | Ramp to the saved 655/364 stance and verify position and gyro stability |
+| Walk | 4.8 s | 240 ONNX steps at 50 Hz, 4.98 cm/s requested, 0.60 s phase period |
+| Return | 0.5 s | Smoothly return from the last policy targets to the saved stance |
+| Hold | 2 s | Measure final stability, then release all 19 servos |
+| After release | 1 s | Record IMU only after verified release on a normal completion |
+
+The Pi runs the full loop locally. The actor controls the twelve leg
+joints. The waist and arms, including ID 42, hold home while walking.
+Neck and head are outside this servo bus. There is no extra software tick
+of action delay. Actual measured write and feedback times are recorded.
+The return is scripted. This trial cannot validate a learned stop.
+The dedicated trial checks the saved pose, IMU calibration, servo limits,
+fresh feedback, voltage, temperature, torque, tilt and deadlines.
+The general `timing.qualified` setting remains unchanged.
+
+### 4. Review the evidence
+
+After verified release, support WR2 and turn motor power off. Record whether
+the feet alternated, the robot moved forward and the finish was stable
+before torque release. Include measured travel in cm, floor slope, any
+harness load and whether instability began before release. A successful
+replay alone cannot establish a successful physical walk.
+
+Each `results/runtime/rust_walk/walk_*` directory retains the following.
+
+* `traces/walk.jsonl` contains stage and tick times, observations, actor
+  history, actions, requested and limited targets, mapped encoder targets,
+  measured positions and velocities, health, sample ages, misses and timing.
+* `traces/capture.json` contains the native-rate IMU stream, calibrated
+  torso acceleration, gyro and quaternion, each board's batch and per-joint
+  host write completion times, and torque-off verification times. A null
+  write time means no write for that servo in that batch. A write completion
+  is host evidence only. The encoders show physical response.
+* `timeline.csv` compares signed pitch by control tick with the reviewed
+  normal-tempo simulation at 20 ms command delay and 20 ms encoder lag.
+  It also retains wall time. `summary.json` separates the initial pitch
+  difference from the additional difference after motion starts.
+  The matched nominal simulation averaged +8.92° over walk ticks 20–239.
+  The +8.86° randomized result has a different averaging window.
+* `encoders.csv` compares each distinct reply with the most recent
+  completed host write preceding that reply. `imu.csv` retains the
+  transition through release. Torque-off confirmation times bound what
+  the host observed and do not give the exact mechanical release time.
+* `walk_review.json` records physical observations separately. The local
+  bundle, preflight, calibration, pose, checksums, replay and terminal
+  logs support reanalysis. On a failure, keep the entire run, including
+  partial files. Never interpret missing release evidence as torque off.
+
+Recompute the automated summary without opening devices or prompting
+for a new operator verdict with
+`.venv/bin/python -m wr2.tools.assess_rust_walk results/runtime/rust_walk/<walk_directory>`.
+
+The [ToddlerBot paper](https://arxiv.org/abs/2502.00893) and
+[walk policy](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/policies/walk.py)
+inform the fixed-period, local control design. WR2 scales the 0.06 m/s
+reference by 0.830603. Its three HTD buses need asynchronous timestamped
+writes and replies. The [Rust trial](../../runtime/src/robot/supported.rs)
+uses the [existing WR2 walking schedule](../../wr2/tools/qualify_walk.py).

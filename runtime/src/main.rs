@@ -34,6 +34,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Task {
+    /// One fixed normal-tempo, harness-supported trial of the reviewed actor.
+    SupportedWalk {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        hardware_config: PathBuf,
+        #[arg(long)]
+        log: PathBuf,
+        #[arg(long, conflicts_with_all=["armed","delivery"])]
+        dry_run: bool,
+        #[arg(long, requires = "delivery")]
+        armed: bool,
+        /// Same-build attended fixture evidence directory.
+        #[arg(long, requires = "armed")]
+        delivery: Option<PathBuf>,
+    },
     /// Attended 19-servo fixture test. Performs its own 1,500-tick preflight.
     Delivery {
         #[arg(long)]
@@ -113,6 +129,7 @@ fn main() -> Result<()> {
     let task = Cli::parse().task;
     let bundle = match &task {
         Task::Run { bundle, .. }
+        | Task::SupportedWalk { bundle, .. }
         | Task::Qualify { bundle, .. }
         | Task::Replay { bundle, .. }
         | Task::Delivery { bundle, .. } => bundle,
@@ -125,6 +142,28 @@ fn main() -> Result<()> {
         ctrlc::set_handler(move || signal.store(true, Ordering::Release))?;
     }
     let (config, live, mode, command, steps, tempo, delay, log) = match task {
+        Task::SupportedWalk {
+            bundle,
+            hardware_config,
+            log,
+            dry_run,
+            armed,
+            delivery,
+        } => {
+            ensure!(
+                dry_run || (armed && io::stdin().is_terminal()),
+                "choose --dry-run or use an attended terminal with --armed and --delivery"
+            );
+            return robot::supported::run(
+                contract,
+                &model,
+                &bundle,
+                &hardware_config,
+                &log,
+                delivery.as_deref(),
+                stop,
+            );
+        }
         Task::Delivery {
             hardware_config,
             report,

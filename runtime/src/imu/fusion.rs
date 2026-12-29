@@ -92,6 +92,7 @@ impl Estimator {
         Ok(Some(Sample {
             quaternion: normalize(q)?,
             gyro: gyro.map(f32::to_radians),
+            accel_m_s2: Some(accel.map(|x| x * 9.80665)),
             quaternion_s: now,
             gyro_s: now,
             count: self.count,

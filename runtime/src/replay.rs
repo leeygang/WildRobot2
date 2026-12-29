@@ -3,7 +3,7 @@ use crate::{
     agent::{prepare, returning},
     config::{Contract, Hardware, Joints, ROLES, Units},
     policy::{Observation, Output, Walk},
-    robot::WalkGuard,
+    robot::{WalkGuard, supported},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -55,7 +55,13 @@ fn jsonl(path: &Path, c: Contract, model: &[u8]) -> Result<()> {
         delay,
         header["tempo_divisor"].as_u64().unwrap_or(1) as usize,
     )?;
+    let bounded = header["supported_walk"] == true;
     let config = path.with_file_name("motors.yml");
+    let hw = if bounded {
+        Some(Hardware::load(&config, &w.c)?)
+    } else {
+        None
+    };
     let home = if let Some(home) = header.get("standing_target") {
         serde_json::from_value(home.clone())?
     } else if config.try_exists()? {
@@ -83,6 +89,15 @@ fn jsonl(path: &Path, c: Contract, model: &[u8]) -> Result<()> {
                     !complete && tick["index"] == index,
                     "out-of-order tick {index}"
                 );
+                if bounded {
+                    let (stage, command) = supported::expected(index, &w.c);
+                    ensure!(tick["state"] == stage, "wrong stage at tick {index}");
+                    compare(&tick, "command", &command)?;
+                    ensure!(
+                        tick.get("actor_input").is_some() == (stage == "walk"),
+                        "unexpected actor use at {index}"
+                    );
+                }
                 if tick.get("actor_input").is_some() {
                     if count == 0
                         && let Some(initial) = previous
@@ -93,6 +108,15 @@ fn jsonl(path: &Path, c: Contract, model: &[u8]) -> Result<()> {
                     count += 1;
                 } else {
                     let target = match tick["state"].as_str() {
+                        _ if bounded && index < supported::PREP => {
+                            supported::prepare(
+                                &w.c,
+                                start.context("missing starting pose")?,
+                                home,
+                                index,
+                            )
+                            .1
+                        }
                         Some("prepare" | "stand") if count == 0 => {
                             if tick["state"] == "stand" {
                                 standing += 1;
@@ -114,6 +138,17 @@ fn jsonl(path: &Path, c: Contract, model: &[u8]) -> Result<()> {
                         .with_context(|| format!("tick {index}"))?;
                     previous = Some(target);
                 }
+                if let Some(h) = &hw {
+                    let target = if count > 0 && returns == 0 {
+                        w.previous
+                    } else {
+                        previous.context("missing target")?
+                    };
+                    ensure!(
+                        tick["target_units"] == serde_json::json!(h.units(target)?),
+                        "integer target mismatch at tick {index}"
+                    );
+                }
                 index += 1;
             }
             Some("complete") => complete = true,
@@ -123,6 +158,12 @@ fn jsonl(path: &Path, c: Contract, model: &[u8]) -> Result<()> {
         }
     }
     ensure!(index > 0 && complete, "incomplete recording");
+    if bounded {
+        ensure!(
+            index == supported::TOTAL && returns == 25 && count == supported::WALK,
+            "incomplete supported walk"
+        );
+    }
     if let Some(expected) = header.get("total_ticks") {
         ensure!(*expected == index, "truncated recording");
     }

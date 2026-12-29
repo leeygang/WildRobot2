@@ -1,0 +1,118 @@
+"""Offline tests for the Mac's Rust walking report."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from wr2.actuation.servo_worker import ServoCalibration
+from wr2.tools import assess_rust_walk as walk
+
+
+def test_pitch_sign_and_alignment_through_return():
+    ticks = []
+    for i, pitch in enumerate((8.86, -3, 4, 8)):
+        a = np.deg2rad(pitch / 2)
+        index = [599, 600, 620, 840][i]
+        ticks.append(
+            dict(
+                index=index,
+                state=walk.STAGES[index],
+                time_s=index * 0.02,
+                torso_quat_wxyz=[np.cos(a), 0, np.sin(a), 0],
+                gyro_rad_s=[0, 0, 0],
+                inference_s=0.002,
+                hardware=dict(imu_age_s=[0.001, 0.001]),
+            )
+        )
+    sim = np.arange(365).reshape(-1, 1)
+    rows = walk.timeline(ticks, sim)
+    assert [r["sim_pitch_deg"] for r in rows] == [None, 0, 20, 240]
+    assert rows[1]["from_walk_s"] == 0
+    angles = walk.orientation(rows)
+    assert angles["standing"]["mean_pitch_deg"] == pytest.approx(8.86)
+    assert angles["first_400ms"]["min_pitch_deg"] == pytest.approx(-3)
+    assert angles["walking"]["mean_real_minus_sim_deg"] == pytest.approx(-16)
+
+
+def trace():
+    motors = [ServoCalibration(n, i, -1, 500) for i, n in enumerate(walk.ROLES)]
+    build = SimpleNamespace(boards={m.name: [m] for m in motors})
+    c = SimpleNamespace(
+        actuator_names=walk.ROLES, command_resolution_rad=np.deg2rad(0.24)
+    )
+    boards = [[], [], []]
+    ticks = []
+    for i, stamp in enumerate((0.998, 1.001, 1.001, 1.025, 1.025)):
+        start = 1 + i * 0.02
+        target = 510 if i >= 1 else 500
+        buses = {}
+        for b, m in enumerate(motors):
+            changed = i in (0, 1)
+            writes = [None] * 19
+            if changed:
+                writes[b] = start + 0.004
+            boards[b].append(
+                (
+                    dict(
+                        sequence=i,
+                        writes=int(changed),
+                        submit_s=start + 0.001,
+                        start_s=start + 0.002,
+                        finish_s=start + 0.005,
+                    ),
+                    writes,
+                )
+            )
+            buses[m.name] = dict(position_time_s=[stamp], position_units=[500])
+        ticks.append(
+            dict(
+                index=i,
+                sequence=i,
+                state="walk",
+                time_s=start,
+                target_units=[target] * 19,
+                hardware=dict(buses=buses),
+            )
+        )
+    return ticks, boards, build, c
+
+
+def test_align_to_completed_writes_and_deduplicate_replies():
+    result, samples = walk.deliveries(*trace())
+    # Samples from before the first write have no causal target. Drop duplicates.
+    assert len(samples) == 3
+    assert samples[0]["measured_units"] == 500
+    assert samples[0]["error_deg"] == pytest.approx(2.4)
+    assert result["left_leg"]["walk_batches_with_writes"] == 2
+    assert result["left_leg"]["tick_to_last_write_ms"]["max"] == pytest.approx(5.0)
+
+
+@pytest.mark.parametrize("fault", ["missing", "late", "sequence", "extra", "clock"])
+def test_missing_late_or_mismatched_batches_fail(fault):
+    ticks, boards, build, c = trace()
+    d, w = boards[0][1]
+    if fault == "missing":
+        boards[0].pop()
+    elif fault == "late":
+        d["finish_s"] += 0.041
+    elif fault == "sequence":
+        d["sequence"] = 11
+    elif fault == "clock":
+        ticks[3]["hardware"]["buses"]["left_leg"]["position_time_s"] = [0.999]
+    else:
+        w[1] = w[0]
+    with pytest.raises(ValueError):
+        walk.deliveries(ticks, boards, build, c)
+
+
+def test_imu_release_uses_last_confirmation():
+    frames = [
+        dict(quaternion=[1, 0, 0, 0], quaternion_s=t, gyro=[0, 0, 0], sample_count=i)
+        for i, t in enumerate([1.0, 1.2])
+    ]
+    rows = list(walk.imu_timeline(frames, [1.0, 1.1]))
+    assert [r["from_last_off_confirmation_s"] for r in rows] == pytest.approx(
+        [-0.1, 0.1]
+    )
+    assert next(walk.imu_timeline(frames, None))["from_last_off_confirmation_s"] is None

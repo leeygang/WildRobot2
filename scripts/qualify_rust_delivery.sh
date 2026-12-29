@@ -6,6 +6,15 @@ cd "$(dirname "$0")/.."
 [[ -t 0 && -t 1 ]] || { echo 'Use an attended Mac terminal.' >&2; exit 1; }
 host=leeygang@wrdev.local
 log=build/wrdev/deploy.log
+bundle=results/runtime/wr2_cad20261220_restored40m
+base=results/runtime/rust_delivery
+if [[ ${1:-} == --walk-bundle ]]; then
+    log=build/wrdev-walk/deploy.log
+    bundle=results/validation/wr2_pitch10_phase_200m_review/best_bundle
+    base=results/runtime/rust_walk
+elif [[ $# != 0 ]]; then
+    echo "Usage: $0 [--walk-bundle]" >&2; exit 2
+fi
 build=$(sed -n 's/^WR2 BUILD AND TESTS PASSED in //p' "$log" | tail -1)
 revision=$(awk '/^Building [0-9a-f]+ on / {print $2}' "$log" | tail -1)
 binary_sha=$(awk '$2 ~ /\/runtime\/target\/release\/wr2$/ {print $1}' "$log" | tail -1)
@@ -14,10 +23,10 @@ binary_sha=$(awk '$2 ~ /\/runtime\/target\/release\/wr2$/ {print $1}' "$log" | t
     { echo 'Missing successful Rust deployment. Run scripts/deploy_wrdev.sh.' >&2; exit 1; }
 git diff --quiet "$revision" -- runtime/src runtime/Cargo.toml runtime/Cargo.lock runtime/build.rs runtime/vendor wr2/descriptions/wr2/{wr2.xml,wr2_mjx.xml,actuator_order.txt} ||
     { echo 'Rust code or model changed. Run scripts/deploy_wrdev.sh before qualification.' >&2; exit 1; }
-bundle_sha=$(shasum -a 256 results/runtime/wr2_cad20261220_restored40m/manifest.json | cut -d' ' -f1)
+bundle_sha=$(shasum -a 256 "$bundle/manifest.json" | cut -d' ' -f1)
 run=delivery_$(date -u +%Y%m%d_%H%M%S)
-out=results/runtime/rust_delivery/$run
-mkdir -p results/runtime/rust_delivery
+out=$base/$run
+mkdir -p "$base"
 mkdir "$out"
 echo "Local results: $out"
 echo 'Check right elbow ID 42 with servo power OFF. Do not proceed if it binds, heats or lacks clearance.'
@@ -68,7 +77,7 @@ if grep -q '^Pi results: ' "$out/run.log"; then
     fi
     scp -Cr "${opts[@]}" "$host:$build/$run" "$out/traces"
     if [[ -s $out/traces/delivery.json ]]; then
-        .venv/bin/python -m wr2.tools.assess_rust_delivery "$out/traces" | tee "$out/verification.txt"
+        .venv/bin/python -m wr2.tools.assess_rust_delivery "$out/traces" "$bundle" | tee "$out/verification.txt"
     else
         echo 'No complete report. Review run.log before further testing.' >&2
         exit 1

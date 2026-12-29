@@ -1,0 +1,398 @@
+"""Offline Mac review of one attended WR2 normal-tempo Rust walk."""
+
+import argparse
+import csv
+import json
+from pathlib import Path
+
+import numpy as np
+
+from wr2.policies.bundle import OnnxPolicy, PolicyBundle, file_sha256
+from wr2.policies.walk import torso_euler
+from wr2.sim.real_world import HardwareBuild
+from wr2.tools import qualify_walk
+from wr2.tools.assess_rust_delivery import ROLES, check_samples, require
+from wr2.tools.compare_runtime import timing_ms
+
+MANIFEST = "4143e5c257d71d5eb2cead121e084be8be8232c415547a6efc4870ff378637d8"
+REFERENCE = "5e76b89e2f076ac753a0a582f779354b3e2962751c2d1ffd26e5939fcb894b97"
+PREP = ["zero"] * 250 + ["zero_hold"] * 50 + ["prepare"] * 150 + ["stand"] * 150
+STAGES = PREP + [stage for stage, _ in qualify_walk.schedule()]
+
+
+def load(path):
+    return json.loads(path.read_text())
+
+
+def save(path, data):
+    path.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
+
+
+def write_csv(path, rows):
+    if rows:
+        with path.open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=rows[0])
+            writer.writeheader()
+            writer.writerows(rows)
+
+
+def timeline(ticks, sim):
+    """Align by commanded step. Keep wall time and the measured initial offset."""
+    rows = []
+    start = next((t["time_s"] for t in ticks if t["state"] == "walk"), None)
+    for t in ticks:
+        roll, pitch, yaw = np.degrees(torso_euler(t["torso_quat_wxyz"])).astype(float)
+        i = t["index"] - len(PREP)
+        ref = float(sim[i, 0]) if 0 <= i < len(sim) else None
+        rows.append(
+            dict(
+                tick=t["index"],
+                stage=t["state"],
+                time_s=t["time_s"],
+                from_walk_s=None if start is None else t["time_s"] - start,
+                pitch_deg=pitch,
+                roll_deg=roll,
+                yaw_deg=yaw,
+                sim_pitch_deg=ref,
+                pitch_gap_deg=None if ref is None else pitch - ref,
+                pitch_rate_deg_s=np.degrees(t["gyro_rad_s"][1]),
+                inference_ms=t["inference_s"] * 1000,
+                imu_age_ms=1000 * max(t["hardware"]["imu_age_s"]),
+            )
+        )
+    return rows
+
+
+def orientation(rows):
+    result = {}
+    for label, start, end in (
+        ("standing", len(PREP) - 50, len(PREP)),
+        ("first_400ms", len(PREP), len(PREP) + 20),
+        ("walking", len(PREP) + 20, len(PREP) + 240),
+        ("return", len(PREP) + 240, len(PREP) + 265),
+        ("final_hold", len(STAGES) - 25, len(STAGES)),
+    ):
+        part = [r for r in rows if start <= r["tick"] < end]
+        if not part:
+            continue
+        angles = np.array([r["pitch_deg"] for r in part])
+        result[label] = dict(
+            ticks=len(part),
+            mean_pitch_deg=float(angles.mean()),
+            min_pitch_deg=float(angles.min()),
+            max_pitch_deg=float(angles.max()),
+            mean_roll_deg=float(np.mean([r["roll_deg"] for r in part])),
+        )
+        if part[0]["sim_pitch_deg"] is not None:
+            result[label]["mean_real_minus_sim_deg"] = float(
+                np.mean([r["pitch_gap_deg"] for r in part])
+            )
+    return result
+
+
+def verify_commands(ticks, bundle, build):
+    """Re-evaluate recorded ONNX inputs on the Mac and check the electrical targets."""
+    c = bundle.contract
+    actor = OnnxPolicy(bundle)
+    expected = qualify_walk.command(c)
+    peak = 0.0
+    for t in ticks:
+        walking = t["state"] == "walk"
+        require(walking == ("actor_input" in t), "Unexpected policy activity")
+        require(
+            np.allclose(t["command"], expected if walking else 0, atol=1e-7, rtol=0),
+            "Unexpected walking command",
+        )
+        if walking:
+            action = actor.predict(np.asarray(t["actor_input"], np.float32))
+            error = float(np.max(np.abs(action - t["action"])))
+            require(error <= 2e-5, f"ONNX mismatch at tick {t['index']}")
+            peak = max(peak, error)
+        for motors in build.boards.values():
+            for m in motors:
+                j = c.actuator_names.index(m.name)
+                target = m.safe_units(
+                    t["target_rad"][j],
+                    c.command_resolution_rad,
+                    c.lower_rad[j],
+                    c.upper_rad[j],
+                )
+                require(
+                    target == t["target_units"][j],
+                    f"Wrong electrical target for {m.name}",
+                )
+    return peak
+
+
+def imu_timeline(samples, off):
+    for s in samples:
+        roll, pitch, _ = np.degrees(torso_euler(s["quaternion"]))
+        t = s["quaternion_s"]
+        yield dict(
+            time_s=t,
+            sample=s["sample_count"],
+            pitch_deg=pitch,
+            roll_deg=roll,
+            pitch_rate_deg_s=np.degrees(s["gyro"][1]),
+            from_last_off_confirmation_s=t - max(off) if off else None,
+        )
+
+
+def deliveries(ticks, boards, build, c):
+    """Account for changed writes only. A completed write is not a position reply."""
+    require(len(boards) == 3, "Missing board trace")
+    result, samples = {}, []
+    for role, batches in zip(ROLES, boards, strict=True):
+        require(len(batches) == len(ticks), f"Incomplete batch log for {role}")
+        motors = build.boards[role]
+        indices = [c.actuator_names.index(m.name) for m in motors]
+        delays = []
+        for i, (d, writes) in enumerate(batches):
+            require(
+                d["sequence"] == ticks[i]["sequence"] == i
+                and ticks[i]["time_s"] <= d["submit_s"] <= d["start_s"] <= d["finish_s"]
+                and d["finish_s"] - d["submit_s"] < 0.04,
+                f"{role} invalid delivery at tick {i}",
+            )
+            written = [j for j, stamp in enumerate(writes) if stamp is not None]
+            require(
+                len(writes) == 19
+                and len(written) == d["writes"]
+                and all(
+                    j in indices and d["start_s"] <= writes[j] <= d["finish_s"]
+                    for j in written
+                ),
+                f"{role} invalid write timestamps at tick {i}",
+            )
+            if i:
+                changed = {
+                    j
+                    for j in indices
+                    if ticks[i]["target_units"][j] != ticks[i - 1]["target_units"][j]
+                }
+                require(
+                    changed == set(written), f"{role} missing or extra move at tick {i}"
+                )
+            if ticks[i]["state"] == "walk" and written:
+                delays.append(d["finish_s"] - ticks[i]["time_s"])
+        result[role] = dict(
+            walk_batches_with_writes=len(delays),
+            tick_to_last_write_ms=timing_ms(delays),
+        )
+        for j, (m, index) in enumerate(zip(motors, indices, strict=True)):
+            actions = [
+                (writes[index], ticks[i]["target_units"][index])
+                for i, (_, writes) in enumerate(batches)
+                if writes[index] is not None
+            ]
+            stamps = [t for t, _ in actions]
+            last = -1
+            errors = []
+            for t in ticks:
+                bus = t["hardware"]["buses"][role]
+                measured = bus["position_time_s"][j]
+                require(measured >= last, f"Reversed encoder clock for {m.name}")
+                if measured == last:
+                    continue
+                last = measured
+                k = np.searchsorted(stamps, measured, side="right") - 1
+                if k < 0:
+                    continue
+                written, target = actions[k]
+                units = bus["position_units"][j]
+                error = (
+                    (units - target)
+                    * m.direction
+                    * np.degrees(c.command_resolution_rad)
+                )
+                samples.append(
+                    dict(
+                        joint=m.name,
+                        id=m.servo_id,
+                        observed_tick=t["index"],
+                        stage=t["state"],
+                        write_s=written,
+                        reply_s=measured,
+                        target_units=target,
+                        measured_units=units,
+                        error_deg=error,
+                    )
+                )
+                if t["state"] == "walk":
+                    errors.append(abs(error))
+            if errors:
+                result[role][m.name] = dict(
+                    distinct_replies=len(errors),
+                    p95_abs_tracking_deg=float(np.percentile(errors, 95)),
+                    max_abs_tracking_deg=float(max(errors)),
+                )
+    return result, samples
+
+
+def assess(root):
+    traces = root / "traces"
+    bundle = PolicyBundle.load(root / "bundle")
+    c = bundle.contract
+    build = HardwareBuild.load(traces / "motors.yml", c)
+    require(
+        file_sha256(root / "bundle/manifest.json")
+        == MANIFEST
+        == file_sha256(traces / "bundle-manifest.json"),
+        "Wrong +186.68M actor",
+    )
+    require(file_sha256(root / "sim.npz") == REFERENCE, "Wrong simulation reference")
+    sim = np.load(root / "sim.npz")["trace"]
+    events = [
+        json.loads(line) for line in (traces / "walk.jsonl").read_text().splitlines()
+    ]
+    ticks = [e for e in events if e["event"] == "tick"]
+    capture = load(traces / "capture.json")
+    errors = [e["reason"] for e in events if e["event"] in ("fault", "shutdown_fault")]
+    if capture["error"] and capture["error"] not in errors:
+        errors.append(capture["error"])
+    off = capture["bus"]["verified_off_s"]
+    released = (
+        capture["release_verified"]
+        and capture["verified_off"] == [True] * 19
+        and len(off) == 19
+        and all(t is not None for t in off)
+    )
+    report = dict(
+        passed=False,
+        execution_passed=False,
+        release_verified=released,
+        errors=errors,
+        ticks=len(ticks),
+        actor_manifest=MANIFEST,
+        sim_reference="Nominal MJX, normal tempo, 20 ms command delay and 20 ms encoder lag",
+    )
+    if not released:
+        errors.append("Torque release unverified or trial cancelled before arming")
+    rows = timeline(ticks, sim)
+    write_csv(root / "timeline.csv", rows)
+    report["orientation"] = orientation(rows)
+    if "standing" in report["orientation"]:
+        standing = report["orientation"]["standing"]
+        static_gap = standing["mean_pitch_deg"] - float(sim[0, 0])
+        standing["real_minus_sim_start_deg"] = static_gap
+        for stage in ("first_400ms", "walking"):
+            if stage in report["orientation"]:
+                part = report["orientation"][stage]
+                part["change_from_stand_gap_deg"] = (
+                    part["mean_real_minus_sim_deg"] - static_gap
+                )
+    if ticks:
+        health = [
+            f
+            for t in ticks
+            for b in t["hardware"]["buses"].values()
+            for f in b["health"]
+        ]
+        report.update(
+            last_stage=ticks[-1]["state"],
+            minimum_voltage_v=min(f[1] for f in health),
+            max_temperature_c=max(f[0] for f in health),
+            tick_period_ms=timing_ms(np.diff([t["time_s"] for t in ticks])),
+            max_imu_age_ms=max(r["imu_age_ms"] for r in rows),
+        )
+    samples = capture["imu"]
+    write_csv(root / "imu.csv", list(imu_timeline(samples, off if released else None)))
+    if released and samples:
+        report["off_confirmation_window_s"] = [min(off), max(off)]
+        report["post_release_samples"] = sum(
+            a["quaternion_s"] > max(off) for a in samples
+        )
+        report["imu_gap_ms"] = timing_ms(np.diff([a["quaternion_s"] for a in samples]))
+    if len(ticks) != len(STAGES) or [
+        e["event"] for e in events if e["event"] != "tick"
+    ] != ["start", "complete", "disabled"]:
+        errors.append("Incomplete walking sequence")
+    if errors:
+        return report
+    header = events[0]
+    require(
+        header["physical"]
+        and header["supported_walk"]
+        and header["tempo_divisor"] == 1
+        and header["action_delay_steps"] == 0
+        and header["contract"] == c.layout_id
+        and capture["actor_manifest"] == MANIFEST,
+        "Wrong trial or offline preview",
+    )
+    require(
+        (traces / "replay.txt").read_text().strip()
+        == f"Replay matched 240 policy steps across {len(STAGES)} ticks",
+        "Missing Rust replay",
+    )
+    require(
+        [t["state"] for t in ticks] == STAGES
+        and all(t["index"] == i for i, t in enumerate(ticks)),
+        "Unexpected phase order",
+    )
+    groups = {
+        role: [c.actuator_names.index(m.name) for m in build.boards[role]]
+        for role in ROLES
+    }
+    preflight = load(traces / "preflight.json")
+    require(len(preflight) == 1500, "Read-only preflight incomplete")
+    report["preflight"] = check_samples(preflight, c, build, groups, False)
+    report["max_action_replay_error"] = verify_commands(ticks, bundle, build)
+    report["delivery"], encoders = deliveries(ticks, capture["bus"]["boards"], build, c)
+    write_csv(root / "encoders.csv", encoders)
+    require(
+        samples
+        and samples[0]["quaternion_s"] <= ticks[0]["observation_time_s"] + 0.05
+        and samples[-1]["quaternion_s"] >= max(off) + 0.9
+        and np.all(np.diff([s["sample_count"] for s in samples]) == 1)
+        and report["imu_gap_ms"]["max"] <= 50
+        and min(off) >= ticks[-1]["time_s"],
+        "Incomplete IMU trace",
+    )
+    report["execution_passed"] = True
+    for t in ticks:
+        t["buses"] = t["hardware"]["buses"]
+        _, x, y, _ = t["torso_quat_wxyz"]
+        t["tilt_rad"] = float(np.arccos(np.clip(1 - 2 * (x * x + y * y), -1, 1)))
+    report["ticks"] = ticks
+    report["joints"] = {
+        name: {"home": v}
+        for name, v in zip(
+            c.actuator_names[:19], ticks[-1]["target_units"], strict=True
+        )
+    }
+    report["stability"] = qualify_walk.assess_stability(
+        report, build, gyro_limit_rad_s=qualify_walk.WALK_EXIT_RATE_RAD_S
+    )
+    report["ticks"] = len(ticks)
+    report["passed"] = report["stability"]["passed"]
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--review", action="store_true")
+    args = parser.parse_args()
+    try:
+        result = assess(args.root)
+    except (OSError, KeyError, TypeError, ValueError, IndexError) as exc:
+        result = dict(passed=False, execution_passed=False, errors=[str(exc)])
+    save(args.root / "summary.json", result)
+    print(json.dumps(result, indent=2, allow_nan=False))
+    if args.review:
+        review = qualify_walk.physical_review(result, 0 if result["passed"] else 1)
+        if result.get("release_verified"):
+            try:
+                review["operator_notes"] = input(
+                    "After power off, record measured travel (cm), slope, harness contact or fall timing. Enter to skip: "
+                )
+            except (EOFError, KeyboardInterrupt):
+                pass
+        save(args.root / "walk_review.json", review)
+        print(f"Supported walk {review['verdict'].upper()}. Results in {args.root}")
+        return int(review["verdict"] != "passed")
+    return int(not result["passed"])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

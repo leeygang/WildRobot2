@@ -75,6 +75,9 @@ struct Slot {
     pending: Option<Batch>,
     started: Option<f64>,
     completed: Option<Delivery>,
+    // One batch can complete between successive snapshots. Preserve every
+    // completion, including the final one, for the bounded walking test.
+    trace: Vec<(Delivery, [Option<f64>; 19])>,
     armed_at: Option<f64>,
     last_submit: Option<f64>,
 }
@@ -100,6 +103,7 @@ impl Slot {
 struct Hub {
     readings: [Feedback; 19],
     released: [bool; 19],
+    off_s: [Option<f64>; 19],
     slots: [Slot; 3],
     fault: Option<String>,
     sequence: u64,
@@ -261,6 +265,20 @@ impl Workers {
         self.shared.lock().released
     }
 
+    pub fn record(&self, ticks: usize) {
+        for slot in &mut self.shared.lock().slots {
+            slot.trace = Vec::with_capacity(ticks);
+        }
+    }
+
+    pub fn trace(&self) -> serde_json::Value {
+        let h = self.shared.lock();
+        serde_json::json!({
+            "verified_off_s":h.off_s,
+            "boards":std::array::from_fn::<_,3,_>(|b| &h.slots[b].trace)
+        })
+    }
+
     fn post(&self, units: Units, expires: f64, retry: Option<[bool; 19]>) -> Result<u64> {
         let s = &self.shared;
         loop {
@@ -349,7 +367,9 @@ fn release(bus: &mut impl Bus, motors: &[Motor], s: &Shared) -> Result<()> {
         for (i, m) in motors.iter().enumerate() {
             if pending[i] && matches!(bus.read_field(m.id, 32), Ok(Some(0))) {
                 pending[i] = false;
-                s.lock().released[m.index] = true;
+                let mut h = s.lock();
+                h.released[m.index] = true;
+                h.off_s[m.index] = Some(s.now());
             }
         }
         if !pending[..motors.len()].contains(&true) {
@@ -442,6 +462,7 @@ fn owner(
             if let Some(batch) = batch {
                 let start = s.now();
                 let mut writes = 0;
+                let mut written = [None; 19];
                 for m in motors {
                     if s.stopped() {
                         return Ok(());
@@ -473,6 +494,7 @@ fn owner(
                     if batch.arm || resend || sent[m.index] != Some(units) {
                         touched = true;
                         bus.move_to(m.id, units)?;
+                        written[m.index] = Some(s.now());
                         s.lock().readings[m.index].writes += 1;
                         sent[m.index] = Some(units);
                         writes += 1;
@@ -499,13 +521,17 @@ fn owner(
                     slot.armed_at = Some(now);
                 } else {
                     slot.started = None;
-                    slot.completed = Some(Delivery {
+                    let d = Delivery {
                         sequence: batch.sequence,
                         submit_s: batch.submitted,
                         start_s: start,
                         finish_s: now,
                         writes,
-                    });
+                    };
+                    slot.completed = Some(d);
+                    if slot.trace.len() < slot.trace.capacity() {
+                        slot.trace.push((d, written));
+                    }
                 }
                 if slot.pending.is_some() {
                     continue;

@@ -489,6 +489,10 @@ this small supported motion only. It leaves `timing.qualified` unchanged.
 
 #### Attended Rust delivery test for all 19 servos
 
+For the +186.68M walking experiment use the [matching Rust deployment,
+delivery and walk commands](rust_supported_walk.md). The original fixture
+commands below use the older actor and a separate build cache.
+
 Use the [Rust deployment script](../../scripts/deploy_wrdev.sh) first. It builds
 and tests the pinned release in a new Pi directory without accessing hardware.
 The Mac launcher checks the deployment log, source revision, binary and bundle.

@@ -25,7 +25,7 @@ pub(super) fn run(
     spi: SpiConfig,
     origin: Instant,
     stop: &AtomicBool,
-    latest: &Mutex<Option<Sample>>,
+    latest: &Mutex<super::Stream>,
 ) -> Result<()> {
     let mount = config.mount()?;
     let (device, mode, speed) = match spi {
@@ -68,7 +68,7 @@ pub(super) fn run(
                 if let Some(raw) = icm.sample()? {
                     last = Instant::now();
                     let sample = estimator.update(raw, origin.elapsed().as_secs_f64())?;
-                    *latest.lock().unwrap() = sample;
+                    latest.lock().unwrap().publish(sample);
                 }
                 ensure!(
                     last.elapsed() <= Duration::from_millis(50),
@@ -115,7 +115,7 @@ pub(super) fn run(
                         break;
                     }
                     sensor.receive()?;
-                    *latest.lock().unwrap() = sensor.sample(mount)?;
+                    latest.lock().unwrap().publish(sensor.sample(mount)?);
                 }
                 sleep(Duration::from_micros(500));
             }
@@ -364,6 +364,7 @@ impl Bno {
         Ok(Some(Sample {
             quaternion: multiply(normalize(q)?, [w, -x, -y, -z])?,
             gyro: rotate(mount, g),
+            accel_m_s2: None,
             quaternion_s,
             gyro_s,
             count: self.count,

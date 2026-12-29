@@ -190,6 +190,7 @@ struct Fixture<'a, 'b> {
     policy: &'a mut Walk,
     report: &'a mut Report,
     stop: &'a AtomicBool,
+    command: [f32; 3],
 }
 
 impl Fixture<'_, '_> {
@@ -229,7 +230,7 @@ impl Fixture<'_, '_> {
             hw.imu.max_sample_gap_s <= 0.05,
             "IMU acquisition gap exceeded 50 ms"
         );
-        self.policy.step(&s.observation, [0.; 3])?;
+        self.policy.step(&s.observation, self.command)?;
         Ok(Reading {
             tick_s,
             observation_s: s.observation_time_s,
@@ -423,6 +424,29 @@ impl Fixture<'_, '_> {
     }
 }
 
+pub(super) fn walk_preflight(
+    robot: &mut Real,
+    policy: &mut Walk,
+    stop: &AtomicBool,
+    command: [f32; 3],
+    path: &Path,
+) -> Result<()> {
+    let file = File::create_new(path)?;
+    let mut report = Report::default();
+    let check = Fixture {
+        robot,
+        policy,
+        report: &mut report,
+        stop,
+        command,
+    }
+    .preflight();
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer(&mut writer, &report.preflight)?;
+    writer.flush()?;
+    check
+}
+
 pub fn run(h: &Hardware, mut policy: Walk, stop: Arc<AtomicBool>, path: &Path) -> Result<()> {
     ensure!(
         matches!(h.spi, SpiConfig::Icm { .. }) && h.imu.calibrated(h.spi),
@@ -441,6 +465,7 @@ pub fn run(h: &Hardware, mut policy: Walk, stop: Arc<AtomicBool>, path: &Path) -
         policy: &mut policy,
         report: &mut report,
         stop: &stop,
+        command: [0.; 3],
     }
     .exercise();
     // All serial owners unload first, regardless of the initiating fault.

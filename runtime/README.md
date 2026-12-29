@@ -91,9 +91,13 @@ by the existing Python read-only analyzer.
 
 ## Powered operation
 
-Keep the [existing attended Python qualification procedure](../docs/design/runtime.md#read-only-qualification-and-supported-trials)
-for delivery evidence, suspended standing, supported walking and physical
-review. The Rust `qualify` commands provide previews and read-only diagnostics.
+For the reviewed +186.68M actor, use the [attended Rust walk](../docs/design/rust_supported_walk.md)
+from the Mac. It has a dedicated fixed trajectory, matching delivery
+evidence, a fresh 1,500-tick preflight and a separate confirmation. It
+leaves general arming permissions unchanged. The existing Rust `qualify`
+commands remain previews and read-only diagnostics. The
+[Python qualification procedure](../docs/design/runtime.md#read-only-qualification-and-supported-trials)
+is separate from this experiment.
 The Rust `run` command implements the separate general bounded trial from
 `wr2.policies.run_policy`. It requires an explicit mode. Neither an earlier
 Python pass nor these offline tests establish Rust timing or physical safety.

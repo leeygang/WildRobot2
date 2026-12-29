@@ -210,6 +210,7 @@ impl Config {
 pub struct Sample {
     pub quaternion: [f32; 4],
     pub gyro: [f32; 3],
+    pub accel_m_s2: Option<[f32; 3]>,
     pub quaternion_s: f64,
     pub gyro_s: f64,
     #[serde(rename = "sample_count")]
@@ -217,8 +218,26 @@ pub struct Sample {
     pub max_sample_gap_s: f64,
 }
 
+#[derive(Default)]
+struct Stream {
+    latest: Option<Sample>,
+    trace: Vec<Sample>,
+}
+
+impl Stream {
+    #[cfg(any(target_os = "linux", test))]
+    fn publish(&mut self, sample: Option<Sample>) {
+        self.latest = sample;
+        if let Some(s) = sample
+            && self.trace.len() < self.trace.capacity()
+        {
+            self.trace.push(s);
+        }
+    }
+}
+
 pub struct Imu {
-    latest: Arc<Mutex<Option<Sample>>>,
+    latest: Arc<Mutex<Stream>>,
     task: Option<JoinHandle<Result<()>>>,
     stop: Arc<AtomicBool>,
 }
@@ -236,19 +255,22 @@ impl Imu {
         origin: Instant,
         stop: Arc<AtomicBool>,
     ) -> Result<Self> {
-        let latest = Arc::new(Mutex::new(None));
+        let latest = Arc::new(Mutex::new(Stream::default()));
         let samples = latest.clone();
-        let signal = stop.clone();
+        // A bus shutdown must not truncate the post-release measurement.
+        // A failed acquisition thread still stops every bus immediately.
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let signal = shutdown.clone();
         let task = std::thread::Builder::new()
             .name("wr2-imu".into())
             .spawn(move || {
                 let result = linux::run(config, spi, origin, &signal, &samples);
-                signal.store(true, Ordering::Release);
+                stop.store(true, Ordering::Release);
                 result
             })?;
         Ok(Self {
             latest,
-            stop,
+            stop: shutdown,
             task: Some(task),
         })
     }
@@ -256,7 +278,14 @@ impl Imu {
         self.latest
             .lock()
             .unwrap()
+            .latest
             .context("waiting for initialized IMU")
+    }
+    pub fn record(&self) {
+        self.latest.lock().unwrap().trace = Vec::with_capacity(8192);
+    }
+    pub fn take_trace(&self) -> Vec<Sample> {
+        std::mem::take(&mut self.latest.lock().unwrap().trace)
     }
     pub fn close(&mut self) -> Result<()> {
         self.stop.store(true, Ordering::Release);

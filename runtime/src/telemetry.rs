@@ -60,8 +60,13 @@ impl Log {
         let writer = thread::Builder::new()
             .name("wr2-log".into())
             .spawn(move || {
+                let mut stage = "";
                 for record in rx {
                     if let (Record::Tick(tick), Some(boards)) = (&record, &boards) {
+                        if tick.state != stage {
+                            stage = tick.state;
+                            eprintln!("[{stage}] tick {} at {:.3} s", tick.index, tick.time_s);
+                        }
                         let mut row = serde_json::to_value(tick)?;
                         row["hardware"] = hardware_record(tick, boards)?;
                         serde_json::to_writer(&mut file, &row)?;

@@ -1,5 +1,6 @@
 //! Hardware observation, command validation and the ideal-following mock.
 pub mod delivery;
+pub mod supported;
 use crate::{
     config::{Contract, Hardware, Joints, PERIOD, ROLES, Units},
     imu::{Imu, Sample, multiply},
@@ -101,6 +102,7 @@ pub struct Real<'a> {
     imu: Imu,
     buses: Workers,
     read_only: bool,
+    walk_ready: bool,
 }
 
 impl<'a> Real<'a> {
@@ -137,6 +139,7 @@ impl<'a> Real<'a> {
             imu,
             buses,
             read_only,
+            walk_ready: false,
         })
     }
 }
@@ -175,7 +178,9 @@ impl RobotBackend for Real<'_> {
     }
     fn arm(&mut self, hold: ValidatedCommand) -> Result<()> {
         ensure!(
-            !self.read_only && self.h.timing.qualified && self.h.imu.calibrated(self.h.spi),
+            !self.read_only
+                && (self.h.timing.qualified || self.walk_ready)
+                && self.h.imu.calibrated(self.h.spi),
             "read-only or unqualified hardware"
         );
         ensure!(
@@ -194,6 +199,9 @@ impl RobotBackend for Real<'_> {
     fn close(&mut self, drain: bool) -> Result<()> {
         let final_delivery = if drain { self.buses.drain() } else { Ok(()) };
         let release = self.buses.close();
+        if self.walk_ready && release.is_ok() && self.buses.verified_off().iter().all(|x| *x) {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
         let imu = self.imu.close();
         release?;
         imu?;
@@ -417,6 +425,7 @@ mod safety_tests {
             imu: Sample {
                 quaternion: [1., 0., 0., 0.],
                 gyro: [0.; 3],
+                accel_m_s2: None,
                 quaternion_s: 9.99,
                 gyro_s: 9.99,
                 count: 1,

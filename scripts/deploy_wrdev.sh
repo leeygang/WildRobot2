@@ -6,6 +6,13 @@ umask 077
 cd "$(dirname "$0")/.."
 root=$PWD
 cache=$root/build/wrdev
+actor=results/runtime/wr2_cad20261220_restored40m
+if [[ ${1:-} == --walk ]]; then
+    shift
+    cache=$root/build/wrdev-walk
+    actor=results/validation/wr2_pitch10_phase_200m_review/best_bundle
+    echo "4143e5c257d71d5eb2cead121e084be8be8232c415547a6efc4870ff378637d8  $actor/manifest.json" | shasum -a 256 -c -
+fi
 archive=$cache/wr2-arm64.tar.gz
 mkdir -p "$cache"
 sources=(runtime wr2/__init__.py wr2/{actuation,policies,sensing,sim}
@@ -21,8 +28,12 @@ prepare() {
     git archive "$rev" "${sources[@]}" | tar -xf - -C "$stage"
     printf '%s\n' "$rev" > "$stage/REVISION"
     mkdir -p "$stage"/{bundle,session,.cargo,dist}
-    cp results/runtime/wr2_cad20261220_restored40m/{manifest.json,policy.onnx,contract.json,training_config.yaml,run_config.json} "$stage/bundle/"
-    cp results/runtime/qualification/20261228_012644_256490/{motors.yml,standing_pose.json,ticks.jsonl,walk.json} "$stage/session/"
+    cp "$actor"/{manifest.json,policy.onnx,contract.json,training_config.yaml,run_config.json} "$stage/bundle/"
+    if [[ $cache == "$root/build/wrdev-walk" ]]; then
+        cp wr2/descriptions/wr2/{motors.yml,standing_pose.json} "$stage/session/"
+    else
+        cp results/runtime/qualification/20261228_012644_256490/{motors.yml,standing_pose.json,ticks.jsonl,walk.json} "$stage/session/"
+    fi
 
     if [[ -x build/rust/toolchain/bin/cargo ]]; then
         export PATH="$root/build/rust/toolchain/bin:$PATH" CARGO_HOME="$root/build/rust/cargo"
@@ -46,6 +57,9 @@ prepare() {
     done
 
     # Extract the native library and notices from the same wheel pinned in uv.lock.
+    if [[ ! -f $cache/ort.whl && -f $root/build/wrdev/ort.whl ]]; then
+        cp "$root/build/wrdev/ort.whl" "$cache/ort.whl"
+    fi
     if [[ ! -f $cache/ort.whl ]]; then
         curl -fsSL --retry 2 "$(awk -F'"' '/onnxruntime-1.23.2-cp310-cp310-.*aarch64.*whl/ {print $2; exit}' uv.lock)" -o "$cache/ort.whl"
     fi
@@ -75,8 +89,13 @@ export ORT_DYLIB_PATH="$PWD/onnxruntime/capi/libonnxruntime.so.1.23.2"
 sha256sum "$binary" "$ORT_DYLIB_PATH"
 "$binary" run --bundle bundle --dry-run --max-steps 500 --command 0.04 0 0 --log mock.jsonl
 "$binary" replay --bundle bundle --session mock.jsonl
-"$binary" replay --bundle bundle --session session/ticks.jsonl
-"$binary" replay --bundle bundle --session session/walk.json
+if [[ -e session/walk.json ]]; then
+    "$binary" replay --bundle bundle --session session/ticks.jsonl
+    "$binary" replay --bundle bundle --session session/walk.json
+else
+    "$binary" supported-walk --dry-run --bundle bundle --hardware-config session/motors.yml --log session/walk.jsonl
+    "$binary" replay --bundle bundle --session session/walk.jsonl
+fi
 export PYTHONPATH="$PWD" PYTHONDONTWRITEBYTECODE=1
 repo="$HOME/projects/WildRobot2"
 for py in "$repo"/results/runtime/qualification/source/*/.venv/bin/python "$repo/.venv/bin/python" "$(command -v python3)"; do
@@ -101,10 +120,11 @@ PI
 case ${1:-} in
     --prepare) prepare; exit ;;
     '') ;;
-    *) echo "Usage: $0 [--prepare]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--walk] [--prepare]" >&2; exit 2 ;;
 esac
 
 if [[ ! -f $archive || ! -f $cache/wr2-arm64.sha256 || ! -f $cache/REVISION ]] ||
+    { [[ $cache == "$root/build/wrdev-walk" ]] && [[ $(cat "$cache/REVISION") != "$(git rev-parse HEAD)" ]]; } ||
     ! git diff --quiet "$(cat "$cache/REVISION")" HEAD -- "${sources[@]}"; then
     prepare
 fi

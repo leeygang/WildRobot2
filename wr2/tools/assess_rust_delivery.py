@@ -260,9 +260,9 @@ def assess(data, c, build):
     )
 
 
-def main(root):
+def main(root, bundle=DEFAULT_BUNDLE):
     data = json.loads((root / "delivery.json").read_text())
-    contract = PolicyBundle.load(DEFAULT_BUNDLE).contract
+    contract = PolicyBundle.load(bundle).contract
     build = HardwareBuild.load(root / "motors.yml", contract)
     if not data["passed"]:
         print(
@@ -278,4 +278,4 @@ def main(root):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    main(*map(Path, sys.argv[1:]))
