@@ -16,22 +16,28 @@ You can supply the absolute path to a standalone library or use the installed
 Python wheel to locate it.
 
 ```sh
-cargo wr2-build
-cargo wr2-test
+cargo build --locked --manifest-path runtime/Cargo.toml --target host-tuple
+.venv/bin/python runtime/tests/run.py
 export ORT_DYLIB_PATH="$(.venv/bin/python -c 'from pathlib import Path; import onnxruntime as ort; print(next((Path(ort.__file__).parent / "capi").glob("libonnxruntime.*")).resolve())')"
 BUNDLE=results/runtime/wr2_cad20261220_restored40m
 WR2=runtime/target/$(rustc -vV | sed -n 's/^host: //p')/debug/wr2
 "$WR2" run --bundle "$BUNDLE" --dry-run --max-steps 500 --command 0.04 0 0
 "$WR2" qualify walk --bundle "$BUNDLE" --dry-run --tempo half
 "$WR2" qualify stand --bundle "$BUNDLE" --dry-run
-.venv/bin/python runtime/tests/parity.py --bundle "$BUNDLE" --binary "$WR2"
+PYTHONPATH="$PWD" .venv/bin/python runtime/tests/parity.py --bundle "$BUNDLE" --binary "$WR2"
 ```
 
-The Cargo aliases use the dev profile and an explicit target. In a checkout
-without the aliases, run `cargo build --locked --manifest-path runtime/Cargo.toml --target host-tuple`
-and substitute `test` for `build` to run the tests. With an ARM64 Linux Rust
-standard library and an ARM64 C toolchain, `cargo wr2-check` checks the Linux
-drivers locally. This leaves final linking and device timing to separate checks.
+The test launcher uses Cargo's build record to run the current test executable
+at **`runtime/target/wr2-tests`**. Pass a test filter as an argument to the
+launcher. If Cargo is absent from PATH, the launcher also checks the local
+`build/rust/toolchain/bin` installation. The parity check uses
+`runtime/target/parity/` for its data and leaves any existing directory alone.
+Executable approvals based on file contents can still change after a rebuild.
+
+With an ARM64 Linux Rust standard library and an ARM64 C toolchain, run
+`cargo check --locked --manifest-path runtime/Cargo.toml --target aarch64-unknown-linux-gnu`
+to check the Linux drivers locally. This leaves final linking and device timing
+to separate checks.
 
 The binary does not require a Python interpreter to run. The parity test uses
 the Python runtime as an independent reference. Pass `--hardware-config PATH`
