@@ -15,8 +15,37 @@ a safe stop. Do not automatically retry a powered trial.
 
 ## Run from Mac Terminal
 
-Run each command separately from the repository root. Use the checkout
-and local results from the reviewed run. The launcher pins
+Start at the repository root with motor power **off**. Use one command
+for the full attended workflow.
+
+```bash
+bash scripts/qualify_rust_walk.sh --run
+```
+
+1. The Mac checks the deployment log and verifies the Pi's revision,
+   binary, bundle manifest and standing pose over SSH. It reuses a
+   matching installation, including one installed with `--deploy-linux`.
+   Otherwise it deploys and builds on the Pi.
+2. If delivery is required, inspect the buses with power off and suspend
+   WR2 with both feet clear. Follow the setup instructions below. Type
+   `CHECKED` for the read-only preflight and `ARM` for the fixture stroke.
+   The Mac verifies the report and all 19 torque releases.
+3. Support the robot and **switch motor power off before changing the fixture**.
+   Review the result and fit the overhead harness as described below.
+   Once ready, type `CHECKED` for the fresh walk preflight and `WALK` to
+   authorize one walk. The Mac collects the traces and asks for observations.
+
+The launcher reuses the latest matching delivery only if its report and
+the Pi's calibration still match and all later walks passed, including
+release and operator review. Failed, incomplete or unverified trials require
+fresh delivery. If you changed wiring or replaced a servo without changing
+the calibration file, run `--delivery` first. A cancellation or failure
+ends the command. No powered trial is retried automatically.
+
+## Individual commands and setup
+
+The individual commands remain available for troubleshooting.
+Use the checkout and local results from the reviewed run. The launcher pins
 `results/validation/wr2_pitch10_phase_200m_review/best_bundle` by manifest
 and uses `pitch_best_normal_1.npz` beside it. The Mac needs its WR2
 `.venv` with NumPy, PyYAML and ONNX Runtime and key-based SSH to
