@@ -15,8 +15,9 @@ a safe stop. Do not automatically retry a powered trial.
 
 ## Run from Mac Terminal
 
-Start at the repository root with motor power **off**. Use one command
-for the full attended workflow.
+Start at the repository root with motor power **off**. Support WR2's
+full weight, including both arms, and stop other controllers. Keep the
+Pi and USB adapters connected. Use one command for the attended workflow.
 
 ```bash
 bash scripts/qualify_rust_walk.sh --run
@@ -27,13 +28,25 @@ bash scripts/qualify_rust_walk.sh --run
    matching installation, including one installed with `--deploy-linux`.
    Otherwise it deploys and builds on the Pi.
 2. If delivery is required, inspect the buses with power off and suspend
-   WR2 with both feet clear. Follow the setup instructions below. Type
-   `CHECKED` for the read-only preflight and `ARM` for the fixture stroke.
-   The Mac verifies the report and all 19 torque releases.
-3. Support the robot and **switch motor power off before changing the fixture**.
-   Review the result and fit the overhead harness as described below.
-   Once ready, type `CHECKED` for the fresh walk preflight and `WALK` to
-   authorize one walk. The Mac collects the traces and asks for observations.
+   WR2 with both feet clear. Power the servos when supported. Preflight
+   starts automatically. Review the targets and type `ARM` for the stroke.
+3. Support the robot and **switch motor power off as soon as all 19
+   releases are confirmed**. The Mac checks the report. Fit the overhead
+   harness before powering the servos again. Walk preflight starts
+   automatically. Type `WALK` only when ready for one walk. The Mac
+   collects the traces and asks for observations.
+
+**Startup can release a loaded joint before the motion prompt.** For
+attended delivery and walking, the Pi polls the first configured servo
+on each bus for up to 120 seconds while waiting for power. If power is
+already on, initialization proceeds immediately. After checking IDs,
+mode and limits, the Pi warns in yellow for each servo reporting torque
+ON, sends torque OFF only to those IDs and verifies release with up to
+three retries. The warnings and confirmations appear in `run.log`.
+Missing torque feedback or unverified release blocks arming. The
+1,500-tick read-only check starts once torque is off. Press Ctrl-C to
+cancel during startup or Enter at the motion prompt. Standalone read-only
+diagnostics leave torque unchanged.
 
 The launcher reuses the latest matching delivery only if its report and
 the Pi's calibration still match and all later walks passed, including
@@ -75,7 +88,7 @@ buses with torque off.
 bash scripts/qualify_rust_walk.sh --delivery
 ```
 
-Type `CHECKED` for preflight. Review the listed targets before typing
+Preflight starts automatically. Review the listed targets before typing
 `ARM` for the [small 19-servo stroke](runtime.md#attended-rust-delivery-test-for-all-19-servos).
 Wait for all 19 torque-off confirmations. Cut motor power before changing
 the fixture. Review the independent Mac verification in
@@ -98,8 +111,8 @@ Power the servos with torque off only after setup.
 bash scripts/qualify_rust_walk.sh --walk
 ```
 
-The Mac rechecks the most recent candidate delivery. Type `CHECKED` for
-the fresh 30-second preflight with inference running and torque off.
+The Mac rechecks the most recent candidate delivery and starts the
+30-second preflight with inference running and torque off.
 Press Enter to cancel, or type `WALK` to authorize **one** fixed trial.
 
 | Stage | Duration | Action |

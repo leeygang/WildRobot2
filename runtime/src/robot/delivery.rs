@@ -459,7 +459,20 @@ pub fn run(h: &Hardware, mut policy: Walk, stop: Arc<AtomicBool>, path: &Path) -
         settled: Vec::with_capacity(3),
         ..Default::default()
     };
-    let mut robot = Real::connect(h, &policy.c, Instant::now(), stop.clone(), false)?;
+    let mut robot = match Real::connect(
+        h,
+        &policy.c,
+        Instant::now(),
+        stop.clone(),
+        super::Startup::Attended,
+    ) {
+        Ok(robot) => robot,
+        Err(error) => {
+            report.error = Some(format!("Startup stopped before arming. {error:#}"));
+            serde_json::to_writer(file, &report)?;
+            return Err(error);
+        }
+    };
     let result = Fixture {
         robot: &mut robot,
         policy: &mut policy,

@@ -341,7 +341,13 @@ pub fn run(
     };
     let result = if let Some(dir) = proof {
         evidence(dir, config)?;
-        let mut real = Real::connect(&h, &agent.policy.c, origin, stop.clone(), false)?;
+        let mut real = Real::connect(
+            &h,
+            &agent.policy.c,
+            origin,
+            stop.clone(),
+            super::Startup::Attended,
+        )?;
         let mut attempted = false;
         let result = (|| -> Result<()> {
             delivery::walk_preflight(

@@ -128,6 +128,7 @@ if [[ $1 == --run ]]; then
         echo "[2/3] Rechecking $proof. If wiring or servos changed, cancel and run --delivery."
     else
         echo '[2/3] With power OFF inspect the buses, especially the right leg. Secure WR2 on the suspended fixture.'
+        echo 'After all 19 servos confirm torque OFF, switch motor power off immediately. Walk preflight starts automatically when powered.'
         prior=$(latest_delivery || true)
         bash scripts/qualify_rust_delivery.sh --walk-bundle
         proof=$(latest_delivery || true)
@@ -148,9 +149,8 @@ echo 'Delivery verified. Review the results before confirming the harness-suppor
 if [[ $1 == --run ]]; then echo '[3/3] Switch motor power OFF for the walking setup.'; fi
 echo 'With power OFF fit overhead fall arrest. Clear the full zero-to-stance path, arms and walkway.'
 echo 'Check ID 42, put a ruler along the path and start a side video. Keep a physical cutoff in reach.'
-echo 'Stop other controllers. Power the buses with torque OFF. The next step checks feedback only.'
-read -r -p 'Type CHECKED to start the preflight or Enter to cancel: ' ready
-[[ $ready == CHECKED ]] || exit 1
+echo 'Stop other controllers. Fully support WR2 before powering the buses. Startup may release residual torque.'
+echo 'Preflight starts automatically. Only WALK authorizes movement. Press Ctrl-C to cancel.'
 run=walk_$(date -u +%Y%m%d_%H%M%S)
 out=$base/$run
 mkdir "$out"

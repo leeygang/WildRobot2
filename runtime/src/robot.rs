@@ -5,7 +5,7 @@ use crate::{
     config::{Contract, Hardware, Joints, PERIOD, ROLES, Units},
     imu::{Imu, Sample, multiply},
     policy::{Observation, euler},
-    worker::{Delivery, Feedback, Workers},
+    worker::{Delivery, Feedback, Startup, Workers},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -117,7 +117,12 @@ impl<'a> Real<'a> {
             read_only || h.timing.qualified && h.imu.calibrated(h.spi),
             "hardware timing or IMU unqualified"
         );
-        Self::connect(h, c, origin, stop, read_only)
+        let startup = if read_only {
+            Startup::ReadOnly
+        } else {
+            Startup::RequireOff
+        };
+        Self::connect(h, c, origin, stop, startup)
     }
 
     // The delivery fixture must establish the timing evidence before general
@@ -127,10 +132,10 @@ impl<'a> Real<'a> {
         c: &Contract,
         origin: Instant,
         stop: Arc<AtomicBool>,
-        read_only: bool,
+        startup: Startup,
     ) -> Result<Self> {
         let imu = Imu::open(h.imu.clone(), h.spi, origin, stop.clone())?;
-        let buses = Workers::open(h, origin, stop, read_only)?;
+        let buses = Workers::open(h, origin, stop, startup)?;
         Ok(Self {
             h,
             origin,
@@ -138,7 +143,7 @@ impl<'a> Real<'a> {
             zero_yaw: None,
             imu,
             buses,
-            read_only,
+            read_only: startup == Startup::ReadOnly,
             walk_ready: false,
         })
     }

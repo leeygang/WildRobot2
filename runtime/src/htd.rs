@@ -77,6 +77,37 @@ mod device {
             Ok(())
         }
 
+        // Servo power can still be off when an attended launcher reaches the Pi.
+        // Only poll identity here. Never retry a motion or a failed validation.
+        pub fn wait_for_power(
+            &mut self,
+            id: u8,
+            stop: &std::sync::atomic::AtomicBool,
+        ) -> Result<()> {
+            let start = Instant::now();
+            let mut waiting = false;
+            loop {
+                ensure!(
+                    !stop.load(std::sync::atomic::Ordering::Acquire),
+                    "startup interrupted"
+                );
+                if let Some(actual) = self.query(id, 14)? {
+                    ensure!(actual == u32::from(id), "servo ID mismatch on {id}");
+                    return Ok(());
+                }
+                if !waiting {
+                    println!(
+                        "Waiting for servo power on ID {id}. Support WR2 before powering up. Ctrl-C cancels."
+                    );
+                    waiting = true;
+                }
+                ensure!(
+                    start.elapsed() < Duration::from_secs(120),
+                    "no reply from ID {id} after 120 s. Check power and bus wiring"
+                );
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
         pub fn preflight(&mut self, m: &Motor) -> Result<()> {
             let id = m.id;
             let mut query = |cmd| {
@@ -101,7 +132,6 @@ mod device {
                 low > 0 && low <= 9600 && high >= 12600,
                 "EEPROM voltage limits incompatible with ID {id}"
             );
-            ensure!(query(32)? == 0, "expected torque off on ID {id}");
             Ok(())
         }
         fn query(&mut self, id: u8, cmd: u8) -> Result<Option<u32>> {

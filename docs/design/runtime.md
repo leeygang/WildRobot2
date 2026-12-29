@@ -506,8 +506,10 @@ small stroke, including the previously short-travelling right elbow, ID 42.
    power cutoff within reach. Stop all other hardware programs.
 2. From Mac Terminal run `bash scripts/qualify_rust_delivery.sh`. Once the
    mechanical checks are complete, power the boards and servos with torque off.
-   Type `CHECKED` to start the read-only part. The Pi verifies the installed
-   IDs, EEPROM limits, position mode, calibration and torque state. It checks
+   Startup begins automatically. The Pi verifies the installed IDs,
+   EEPROM limits, position mode, calibration and torque state. Keep WR2
+   fully supported. If a servo reports torque ON, the Pi warns, releases
+   that servo and verifies torque OFF before the read-only part. It checks
    1,500 fresh 50 Hz ticks with inference running before offering movement.
 3. Inspect the displayed initial positions, holds and outward targets.
    Initial correction is at most 1.2°, followed by up to 2.4° of travel.

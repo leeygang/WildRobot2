@@ -157,9 +157,16 @@ pub struct Workers {
     threads: Vec<JoinHandle<Result<()>>>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Startup {
+    ReadOnly,
+    RequireOff,
+    Attended,
+}
+
 impl Workers {
     #[cfg(not(target_os = "linux"))]
-    pub fn open(_: &Hardware, _: Instant, _: Arc<AtomicBool>, _: bool) -> Result<Self> {
+    pub fn open(_: &Hardware, _: Instant, _: Arc<AtomicBool>, _: Startup) -> Result<Self> {
         anyhow::bail!("physical serial ports require Linux")
     }
     #[cfg(target_os = "linux")]
@@ -167,7 +174,7 @@ impl Workers {
         h: &Hardware,
         origin: Instant,
         stop: Arc<AtomicBool>,
-        read_only: bool,
+        startup: Startup,
     ) -> Result<Self> {
         let shared = Shared {
             hub: Default::default(),
@@ -179,18 +186,31 @@ impl Workers {
             shared,
             threads: vec![],
         };
+        let mut ports = Vec::new();
         for (b, role) in ROLES.iter().enumerate() {
             let mut bus =
                 crate::htd::Htd::open(&h.ports[b]).with_context(|| format!("opening {role}"))?;
-            if !read_only {
+            if startup == Startup::Attended {
+                bus.wait_for_power(h.buses[b][0].id, &workers.shared.stop)?;
+            }
+            ports.push(bus);
+        }
+        // Validate the installed devices before issuing any startup releases.
+        if startup != Startup::ReadOnly {
+            for (b, bus) in ports.iter_mut().enumerate() {
                 for motor in &h.buses[b] {
                     bus.preflight(motor)?;
                 }
             }
+        }
+        for (b, mut bus) in ports.into_iter().enumerate() {
+            let role = ROLES[b];
+            ensure!(!workers.shared.stopped(), "startup interrupted");
+            initial_torque(&mut bus, &h.buses[b], startup, role)?;
             let s = workers.shared.clone();
             let motors = h.buses[b].clone();
             let health = h.timing.health_poll_interval_s;
-            let priority = 0.7 * h.timing.max_position_age_s[*role];
+            let priority = 0.7 * h.timing.max_position_age_s[role];
             workers.threads.push(
                 thread::Builder::new()
                     .name(role.to_string())
@@ -364,7 +384,58 @@ impl Drop for Workers {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn initial_torque(
+    bus: &mut impl Bus,
+    motors: &[Motor],
+    startup: Startup,
+    role: &str,
+) -> Result<()> {
+    if startup == Startup::ReadOnly {
+        return Ok(());
+    }
+    let mut loaded = Vec::new();
+    for m in motors {
+        match bus.read_field(m.id, 32)? {
+            Some(0) => (),
+            Some(1) if startup == Startup::Attended => {
+                eprintln!(
+                    "\x1b[33mWARNING {role} ID {} reports torque ON at startup. Releasing residual torque. Keep WR2 supported.\x1b[0m",
+                    m.id
+                );
+                loaded.push(*m);
+            }
+            Some(1) => anyhow::bail!("expected torque off on ID {}", m.id),
+            _ => anyhow::bail!("missing or invalid torque status on ID {}", m.id),
+        }
+    }
+    if !loaded.is_empty() {
+        // Startup readbacks must never count as evidence of release after motion.
+        torque_off(bus, &loaded, |_| {}).with_context(|| {
+            format!(
+                "{role} startup torque reset failed before arming. Support WR2 and cut servo power"
+            )
+        })?;
+        for m in loaded {
+            println!("[init] {role} ID {} confirmed torque OFF.", m.id);
+        }
+    }
+    Ok(())
+}
+
 fn release(bus: &mut impl Bus, motors: &[Motor], s: &Shared) -> Result<()> {
+    torque_off(bus, motors, |m| {
+        let mut h = s.lock();
+        h.released[m.index] = true;
+        h.off_s[m.index] = Some(s.now());
+    })
+}
+
+fn torque_off(
+    bus: &mut impl Bus,
+    motors: &[Motor],
+    mut confirmed: impl FnMut(&Motor),
+) -> Result<()> {
     let mut pending = [true; 7];
     for attempt in 0..4 {
         if attempt > 0 {
@@ -379,9 +450,7 @@ fn release(bus: &mut impl Bus, motors: &[Motor], s: &Shared) -> Result<()> {
         for (i, m) in motors.iter().enumerate() {
             if pending[i] && matches!(bus.read_field(m.id, 32), Ok(Some(0))) {
                 pending[i] = false;
-                let mut h = s.lock();
-                h.released[m.index] = true;
-                h.off_s[m.index] = Some(s.now());
+                confirmed(m);
             }
         }
         if !pending[..motors.len()].contains(&true) {
@@ -659,6 +728,7 @@ mod tests {
         enabled: bool,
         fail_arm: bool,
         silent: bool,
+        stuck_on: bool,
     }
     impl Bus for TestBus {
         fn read_field(&mut self, id: u8, cmd: u8) -> Result<Option<u16>> {
@@ -667,7 +737,7 @@ mod tests {
                 if self.silent && id == 10 {
                     return Ok(None);
                 }
-                return Ok(Some(self.enabled.into()));
+                return Ok(Some((self.enabled || self.stuck_on).into()));
             }
             Ok(Some(if cmd == POSITION { 500 } else { 0 }))
         }
@@ -692,6 +762,7 @@ mod tests {
             enabled: false,
             fail_arm: false,
             silent: false,
+            stuck_on: false,
         }
     }
     fn motors() -> [Motor; 2] {
@@ -711,6 +782,51 @@ mod tests {
             origin: Instant::now(),
             timeout: 0.1,
         }
+    }
+
+    #[test]
+    fn initial_torque_on_warns_and_clears_before_attended_preflight() -> Result<()> {
+        let mut bus = bus();
+        let mut motor = motors()[0];
+        motor.id = 20;
+        bus.enabled = true;
+        initial_torque(&mut bus, &[motor], Startup::Attended, "right_leg")?;
+        assert!(!bus.enabled);
+        assert_eq!(*bus.events.lock().unwrap(), [(20, 32), (20, 0), (20, 32)]);
+        bus.events.lock().unwrap().clear();
+        initial_torque(&mut bus, &[motor], Startup::Attended, "right_leg")?;
+        assert_eq!(*bus.events.lock().unwrap(), [(20, 32)]);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_never_clears_torque_in_general_or_read_only_runs() -> Result<()> {
+        let mut bus = bus();
+        bus.enabled = true;
+        initial_torque(&mut bus, &motors(), Startup::ReadOnly, "left_leg")?;
+        assert!(bus.events.lock().unwrap().is_empty());
+        assert!(initial_torque(&mut bus, &motors(), Startup::RequireOff, "left_leg").is_err());
+        assert!(bus.enabled);
+        assert_eq!(*bus.events.lock().unwrap(), [(10, 32)]);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_startup_torque_does_not_authorize_a_write() {
+        let mut bus = bus();
+        bus.silent = true;
+        assert!(initial_torque(&mut bus, &motors(), Startup::Attended, "left_leg").is_err());
+        assert_eq!(*bus.events.lock().unwrap(), [(10, 32)]);
+    }
+
+    #[test]
+    fn unverified_initial_release_blocks_arming_after_three_retries() {
+        let mut bus = bus();
+        bus.stuck_on = true;
+        assert!(initial_torque(&mut bus, &motors(), Startup::Attended, "left_leg").is_err());
+        let events = bus.events.lock().unwrap();
+        assert_eq!(events.iter().filter(|&&e| e == (10, 0)).count(), 4);
+        assert!(events.iter().all(|&(_, cmd)| cmd == 32 || cmd == 0));
     }
 
     #[test]

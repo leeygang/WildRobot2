@@ -31,9 +31,8 @@ mkdir "$out"
 echo "Local results: $out"
 echo 'Check right elbow ID 42 with servo power OFF. Do not proceed if it binds, heats or lacks clearance.'
 echo 'Rigidly support the torso with both feet clear. Support both arms through release. Keep the cutoff in reach.'
-echo 'Stop other controllers. Power all buses with torque OFF only after mechanical checks.'
-read -r -p 'Type CHECKED when ready for read-only preflight, or Enter to cancel: ' ready
-[[ $ready == CHECKED ]] || { echo 'Cancelled. No connection made.'; exit 1; }
+echo 'Stop other controllers. Fully support WR2 before powering the buses. Startup may release residual torque.'
+echo 'Preflight starts automatically. Only ARM authorizes movement. Press Ctrl-C to cancel.'
 
 opts=(-o StrictHostKeyChecking=yes -o ForwardAgent=no -o ClearAllForwardings=yes
       -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=6)

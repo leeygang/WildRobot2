@@ -143,7 +143,7 @@ scp() { :; }
     )
     write(tmp_path / "scripts/qualify_rust_walk.sh", source)
 
-    def invoke(fail="", answer="CHECKED", mode="--run"):
+    def invoke(fail="", mode="--run"):
         master, slave = pty.openpty()
         try:
             with subprocess.Popen(
@@ -157,7 +157,6 @@ scp() { :; }
                 os.close(slave)
                 slave = None
                 output = ""
-                sent = False
                 while True:
                     if not select.select([master], [], [], 8)[0]:
                         proc.kill()
@@ -171,9 +170,9 @@ scp() { :; }
                     if not chunk:
                         break
                     output += chunk.decode()
-                    if "Enter to cancel: " in output and not sent:
-                        os.write(master, (answer + "\n").encode())
-                        sent = True
+                    if "Type CHECKED" in output:
+                        proc.kill()
+                        pytest.fail("Launcher blocked automatic preflight")
         finally:
             os.close(master)
             if slave is not None:
@@ -258,12 +257,19 @@ def test_standalone_walk_does_not_auto_deploy_or_move_fixture(run):
 
 
 @pytest.mark.parametrize(
-    "fail", ["deploy", "delivery", "no_report", "verify", "ssh", "walk", "cancel"]
+    "fail", ["deploy", "delivery", "no_report", "verify", "ssh", "walk"]
 )
 def test_no_fallthrough_or_retry(tmp_path, run, fail):
     if fail in ("deploy", "delivery", "no_report"):
         (tmp_path / "build/wrdev-walk/deploy.log").unlink()
-    code, stages, output = run(fail, answer="" if fail == "cancel" else "CHECKED")
+    code, stages, output = run(fail)
     assert code != 0, output
     assert stages.count("walk") == int(fail == "walk"), output
     assert stages.count("delivery") == int(fail in ("delivery", "no_report")), output
+
+
+def test_no_local_confirmation_before_preflight():
+    for script in ("qualify_rust_delivery.sh", "qualify_rust_walk.sh"):
+        source = (ROOT / "scripts" / script).read_text()
+        assert "CHECKED" not in source
+        assert "-t 0 && -t 1" in source
