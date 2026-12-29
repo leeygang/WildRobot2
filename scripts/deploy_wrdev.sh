@@ -117,17 +117,36 @@ PI
     echo "Ready: $archive"
 }
 
+installer=build-on-pi.sh
+deploy_log=$cache/deploy.log
 case ${1:-} in
     --prepare) prepare; exit ;;
-    '') ;;
-    *) echo "Usage: $0 [--walk] [--prepare]" >&2; exit 2 ;;
+    --from-linux)
+        [[ $cache == "$root/build/wrdev-walk" ]] || exit 2
+        cache=$root/build/rust-linux
+        archive=$cache/wr2-arm64.tar.gz
+        installer=install-on-pi.sh
+        python3 - "$cache/status.json" "$(git rev-parse HEAD)" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+status = json.loads(path.read_text()) if path.exists() else {}
+if status.get("state") != "passed" or status.get("revision") != sys.argv[2]:
+    sys.exit("Run python3 scripts/rust_linux.py for the current revision first.")
+PY
+        [[ $(cat "$cache/REVISION") == "$(git rev-parse HEAD)" ]]
+        git diff --quiet HEAD -- "${sources[@]}" wr2/descriptions/wr2/{motors.yml,standing_pose.json}
+        ;;
+    '')
+        if [[ ! -f $archive || ! -f $cache/wr2-arm64.sha256 || ! -f $cache/REVISION ]] ||
+            { [[ $cache == "$root/build/wrdev-walk" ]] && [[ $(cat "$cache/REVISION") != "$(git rev-parse HEAD)" ]]; } ||
+            ! git diff --quiet "$(cat "$cache/REVISION")" HEAD -- "${sources[@]}"; then
+            prepare
+        fi
+        ;;
+    *) echo "Usage: $0 [--walk] [--prepare | --from-linux]" >&2; exit 2 ;;
 esac
 
-if [[ ! -f $archive || ! -f $cache/wr2-arm64.sha256 || ! -f $cache/REVISION ]] ||
-    { [[ $cache == "$root/build/wrdev-walk" ]] && [[ $(cat "$cache/REVISION") != "$(git rev-parse HEAD)" ]]; } ||
-    ! git diff --quiet "$(cat "$cache/REVISION")" HEAD -- "${sources[@]}"; then
-    prepare
-fi
 echo "Deploying runtime revision $(cat "$cache/REVISION")"
 (cd "$cache" && shasum -a 256 -c wr2-arm64.sha256)
 hash=$(awk '{print $1}' "$cache/wr2-arm64.sha256")
@@ -143,5 +162,5 @@ ssh -T -o StrictHostKeyChecking=yes -o ForwardAgent=no -o ClearAllForwardings=ye
     cat > package.tar.gz
     echo '$hash  package.tar.gz' | sha256sum -c -
     tar -xzf package.tar.gz
-    bash -o pipefail -c 'bash build-on-pi.sh 2>&1 | tee build.log'" \
-    < "$archive" 2>&1 | tee "$cache/deploy.log"
+    bash -o pipefail -c 'bash $installer 2>&1 | tee build.log'" \
+    < "$archive" 2>&1 | tee "$deploy_log"

@@ -5,6 +5,58 @@ the existing WR2 bundle, robot description, `motors.yml` and optional adjacent
 `standing_pose.json`. Training and export remain in Python. This is an
 experimental hardware backend. A successful replay does not qualify the robot.
 
+## Build on the Linux PC from the Mac
+
+For the +186.68M walking candidate, run this from a clean, committed checkout.
+The Mac uses Python, Git and SSH. Only the Linux PC compiles Rust and executes
+the test binaries. The Pi receives a prebuilt ARM64 package in a separate step.
+
+```bash
+python3 scripts/rust_linux.py --max-fixes 3
+```
+
+The launcher connects to `leeygang@$LINUX_PUBLIC_IP` on
+`${LINUX_PUBLIC_PORT:-22}` with key authentication and strict host verification.
+To check your terminal's access, use
+`ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -p "${LINUX_PUBLIC_PORT:-22}" "leeygang@$LINUX_PUBLIC_IP" uname -sm`.
+The target should report Linux x86_64. The Mac needs the reviewed bundle
+under `results/validation/wr2_pitch10_phase_200m_review/best_bundle` and
+an authenticated Codex CLI for automatic repairs.
+
+The Linux PC needs Bash, uv, Rust 1.91 or newer, a native C compiler,
+`flock`, `readelf`, and the AArch64 GNU C toolchain including libc headers.
+For a Debian or Ubuntu host with Rust and uv already installed, the one-time
+cross-build prerequisites are
+`sudo apt install build-essential gcc-aarch64-linux-gnu libc6-dev-arm64-cross`
+and `rustup target add aarch64-unknown-linux-gnu`. The first run needs
+access to the locked Cargo and Python dependencies.
+
+The [worker](../scripts/build_rust_linux.sh) extracts the source, model,
+calibration and policy in a private job directory. It runs native release
+tests, a 965-tick dry run, replay, Python/ONNX parity and the
+[ARM64 cross-build](https://doc.rust-lang.org/rustc/platform-support/aarch64-unknown-linux-gnu.html).
+The Linux checkout is untouched. Only dependency and build caches persist
+under `~/.cache/wr2-rust`.
+
+* Use `--prepare` for local input packaging only. Omit `--max-fixes` for a
+  single build without Codex repairs.
+* On a code failure the launcher asks [Codex exec](https://developers.openai.com/codex/noninteractive/)
+  for a read-only patch proposal. It accepts changes to existing Rust sources
+  under `runtime/src` only, uses a separate Git index and reruns all checks.
+  A successful repair is applied and committed locally if the checkout is
+  unchanged. Nothing is pushed. Review the commit before deployment.
+* Check `build/rust-linux/status.json`, `linux-0.log` and subsequent numbered
+  logs for progress. SSH and prerequisite failures stop without invoking Codex.
+  Failed candidates stay outside the working checkout.
+
+After a pass, the Mac verifies the returned ELF and SHA-256 and packages it
+with the pinned ARM64 ONNX Runtime. With motor power off, use
+`bash scripts/qualify_rust_walk.sh --deploy-linux` to install it on the Pi.
+That command checks the revision and package hashes and never compiles
+or arms the robot. The ARM64 executable still needs validation on real
+hardware. Follow the separate [attended delivery and walking checks](../docs/design/rust_supported_walk.md#2-check-command-delivery-on-the-fixture).
+The existing `--deploy` command still builds on the Pi.
+
 ## Build and test on a development machine
 
 Run the examples from the repository root. Build with Rust 1.91 or newer and

@@ -6,9 +6,10 @@ cd "$(dirname "$0")/.."
 case ${1:-} in
     --prepare) exec bash scripts/deploy_wrdev.sh --walk --prepare ;;
     --deploy) exec bash scripts/deploy_wrdev.sh --walk ;;
+    --deploy-linux) exec bash scripts/deploy_wrdev.sh --walk --from-linux ;;
     --delivery) exec bash scripts/qualify_rust_delivery.sh --walk-bundle ;;
     --walk) ;;
-    *) echo "Usage: $0 --prepare | --deploy | --delivery | --walk" >&2; exit 2 ;;
+    *) echo "Usage: $0 --prepare | --deploy | --deploy-linux | --delivery | --walk" >&2; exit 2 ;;
 esac
 [[ -t 0 && -t 1 ]] || { echo 'Use an attended Mac terminal.' >&2; exit 1; }
 host=leeygang@wrdev.local
