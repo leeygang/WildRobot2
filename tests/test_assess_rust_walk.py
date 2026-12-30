@@ -43,6 +43,12 @@ def test_voltage_warning_preserves_completed_sequence_and_minimum():
     assert not walk.progress(events, ticks)["complete"]
 
 
+def test_unavailable_voltage_is_not_zero_or_a_failure():
+    missing = [{"event": "voltage_warning", "millivolts": None}]
+    assert walk.minimum_voltage(missing, [[31, None, 1]]) is None
+    assert walk.minimum_voltage(missing, [[31, None, 1], [32, 11.4, 1]]) == 11.4
+
+
 def test_failed_review_saves_automatically_without_notes(tmp_path, monkeypatch):
     result = dict(
         passed=False,

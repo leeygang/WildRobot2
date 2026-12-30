@@ -152,13 +152,17 @@ WR2 and cut motor power. Inspect the bus before another powered trial.
 
 ### Voltage during supported motion
 
-The supported Rust walk follows the [Python voltage monitor](../../wr2/sim/real_world.py)
-during powered motion, including zeroing, standing and return. A reading
-outside 9.6–12.6 V produces a yellow warning. The same cached sample
-produces only one warning, even during a delivery wait. The Pi reads the
-protection limits from each servo at startup. A reading outside those
-EEPROM limits still triggers release. Preflight, fixture delivery and
-the general runner retain their voltage checks.
+For attended Rust preflight, fixture delivery and walking, voltage is
+diagnostic only. A low, high, unavailable or stale voltage reading cannot
+by itself end the trial or fail the Mac assessment. The Pi reads each
+servo's EEPROM voltage limits when available and never modifies them.
+Preflight and delivery summaries report voltage ranges, counts of
+distinct out-of-range samples and joints with missing or stale voltage.
+
+During the powered walking trial, each sample outside 9.6–12.6 V or the
+servo's reported EEPROM range produces a yellow warning once. The general
+`wr2 run` command keeps its existing qualification checks. Actual torque
+loss, overtemperature and communication faults still stop motion.
 
 Check the supply and wiring if a warning recurs. A servo can lose torque
 under load even when the voltage is inside its protection limits.

@@ -2,7 +2,7 @@
 pub mod delivery;
 pub mod supported;
 use crate::{
-    config::{Contract, Hardware, Joints, Motor, PERIOD, ROLES, Units},
+    config::{Contract, Hardware, Joints, PERIOD, ROLES, Units},
     imu::{Imu, Sample, multiply},
     policy::{Observation, euler},
     worker::{Delivery, Feedback, Startup, Workers},
@@ -16,6 +16,8 @@ use std::{
 
 #[derive(Clone, Copy, Serialize)]
 pub struct Diagnostics {
+    #[serde(skip)]
+    startup: Startup,
     pub servos: [Feedback; 19],
     pub imu: Sample,
     pub delivery: [Option<Delivery>; 3],
@@ -101,7 +103,7 @@ pub struct Real<'a> {
     zero_yaw: Option<f32>,
     imu: Imu,
     buses: Workers,
-    read_only: bool,
+    startup: Startup,
     walk_ready: bool,
 }
 
@@ -143,7 +145,7 @@ impl<'a> Real<'a> {
             zero_yaw: None,
             imu,
             buses,
-            read_only: startup == Startup::ReadOnly,
+            startup,
             walk_ready: false,
         })
     }
@@ -168,13 +170,18 @@ impl RobotBackend for Real<'_> {
                 observation.joint_position_rad[m.index] = m.radians(value);
                 observation.joint_velocity_rad_s[m.index] = (m.scale * v.velocity_units_s) as f32;
             } else {
-                ensure!(self.read_only, "waiting for position from ID {}", m.id);
+                ensure!(
+                    self.startup == Startup::ReadOnly,
+                    "waiting for position from ID {}",
+                    m.id
+                );
             }
         }
         Ok(Snapshot {
             observation_time_s: now,
             observation,
             hardware: Some(Diagnostics {
+                startup: self.startup,
                 servos,
                 delivery,
                 imu,
@@ -183,7 +190,7 @@ impl RobotBackend for Real<'_> {
     }
     fn arm(&mut self, hold: ValidatedCommand) -> Result<()> {
         ensure!(
-            !self.read_only
+            self.startup != Startup::ReadOnly
                 && (self.h.timing.qualified || self.walk_ready)
                 && self.h.imu.calibrated(self.h.spi),
             "read-only or unqualified hardware"
@@ -195,7 +202,7 @@ impl RobotBackend for Real<'_> {
         self.buses.arm(hold.units.context("missing hold")?)
     }
     fn submit(&mut self, cmd: ValidatedCommand) -> Result<Option<u64>> {
-        ensure!(!self.read_only, "read-only session");
+        ensure!(self.startup != Startup::ReadOnly, "read-only session");
         Ok(Some(self.buses.submit(
             cmd.units.context("missing calibrated target")?,
             cmd.expires,
@@ -220,19 +227,6 @@ pub fn check_snapshot(
     c: &Contract,
     armed: bool,
     read_only: bool,
-) -> Result<()> {
-    check_feedback(snapshot, h, c, armed, read_only, |_, m, _, mv| {
-        anyhow::bail!("voltage out of range on ID {}: {mv} mV", m.id)
-    })
-}
-
-fn check_feedback(
-    snapshot: &Snapshot,
-    h: Option<&Hardware>,
-    c: &Contract,
-    armed: bool,
-    read_only: bool,
-    mut outside_nominal: impl FnMut(&str, &Motor, &Feedback, u16) -> Result<()>,
 ) -> Result<()> {
     let obs = &snapshot.observation;
     obs.validate()?;
@@ -261,13 +255,13 @@ fn check_feedback(
                 m.id
             );
             ensure!(
-                f.health_s
+                [f.health_s[0], f.health_s[2]]
                     .iter()
                     .all(|&stamp| fresh(stamp, t.max_health_age_s)),
                 "stale health on ID {}",
                 m.id
             );
-            let [Some(temp), Some(mv), Some(torque)] = f.health else {
+            let [Some(temp), voltage, Some(torque)] = f.health else {
                 anyhow::bail!("missing health on ID {}", m.id)
             };
             ensure!(
@@ -275,8 +269,19 @@ fn check_feedback(
                 "overtemperature ID {}",
                 m.id
             );
-            if !(c.voltage_range_v[0]..=c.voltage_range_v[1]).contains(&(mv as f32 / 1000.)) {
-                outside_nominal(ROLES[b], m, &f, mv)?;
+            // The separate general runner retains its original qualification contract.
+            if d.startup == Startup::RequireOff {
+                ensure!(
+                    fresh(f.health_s[1], t.max_health_age_s),
+                    "stale voltage on ID {}",
+                    m.id
+                );
+                let mv = voltage.context("missing voltage")?;
+                ensure!(
+                    (c.voltage_range_v[0]..=c.voltage_range_v[1]).contains(&(mv as f32 / 1000.)),
+                    "voltage out of range on ID {}: {mv} mV",
+                    m.id
+                );
             }
             ensure!(
                 torque == u16::from(armed),
@@ -438,6 +443,7 @@ mod safety_tests {
         let mut snapshot = Mock::new([0.; 21]).current;
         snapshot.observation_time_s = 10.;
         snapshot.hardware = Some(Diagnostics {
+            startup: Startup::RequireOff,
             imu: Sample {
                 quaternion: [1., 0., 0., 0.],
                 gyro: [0.; 3],

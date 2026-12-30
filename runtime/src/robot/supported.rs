@@ -39,27 +39,38 @@ impl WalkVoltage {
         c: &Contract,
         mut emit: impl FnMut(Value) -> Result<()>,
     ) -> Result<()> {
-        super::check_feedback(feedback, Some(h), c, true, false, |bus, m, f, mv| {
-            let [low, high] = f
-                .voltage_limits_mv
-                .context("missing EEPROM voltage limits")?;
-            let protected = !(low..=high).contains(&mv);
-            let stamp = f.health_s[1];
-            if self.last[m.index] != Some(stamp) {
-                emit(json!({"event":"voltage_warning","bus":bus,"id":m.id,
-                    "joint":c.actuator_names[m.index],"millivolts":mv,
-                    "sample_s":stamp,"time_s":feedback.observation_time_s,
-                    "nominal_v":c.voltage_range_v,"eeprom_mv":[low,high],
-                    "outside_eeprom":protected}))?;
-                self.last[m.index] = Some(stamp);
+        check_snapshot(feedback, Some(h), c, true, false)?;
+        let Some(data) = &feedback.hardware else {
+            return Ok(());
+        };
+        for (bus, motors) in ROLES.iter().zip(&h.buses) {
+            for m in motors {
+                let f = &data.servos[m.index];
+                let stamp = f.health_s[1];
+                if self.last[m.index] == Some(stamp) {
+                    continue;
+                }
+                let mv = f.health[1];
+                let stale =
+                    mv.is_none() || feedback.observation_time_s - stamp > h.timing.max_health_age_s;
+                let nominal = mv.is_some_and(|v| {
+                    (c.voltage_range_v[0]..=c.voltage_range_v[1]).contains(&(v as f32 / 1000.))
+                });
+                let outside = f
+                    .voltage_limits_mv
+                    .zip(mv)
+                    .map(|([low, high], v)| !(low..=high).contains(&v));
+                if stale || !nominal || outside == Some(true) {
+                    emit(json!({"event":"voltage_warning","bus":bus,"id":m.id,
+                        "joint":c.actuator_names[m.index],"millivolts":mv,
+                        "sample_s":mv.map(|_|stamp),"time_s":feedback.observation_time_s,
+                        "nominal_v":c.voltage_range_v,"eeprom_mv":f.voltage_limits_mv,
+                        "outside_eeprom":outside,"stale_or_missing":stale}))?;
+                    self.last[m.index] = Some(stamp);
+                }
             }
-            ensure!(
-                !protected,
-                "EEPROM voltage limit on ID {}: {mv} mV outside {low}–{high} mV",
-                m.id
-            );
-            Ok(())
-        })
+        }
+        Ok(())
     }
 }
 
@@ -236,6 +247,7 @@ mod tests {
         knee.id = 23;
         let i = knee.index;
         let hw = s.hardware.as_mut().unwrap();
+        hw.startup = crate::worker::Startup::Attended;
         hw.servos[i].voltage_limits_mv = Some([4500, 14000]);
         hw.servos[i].health[1] = Some(8736);
         hw.delivery = [Some(Delivery {
@@ -264,7 +276,7 @@ mod tests {
         assert_eq!(events[0]["id"], 23);
         assert_eq!(events[0]["millivolts"], 8736);
         assert_eq!(events[0]["outside_eeprom"], false);
-        assert!(check_snapshot(&s, Some(&h), &c, true, false).is_err());
+        check_snapshot(&s, Some(&h), &c, true, false)?;
         let f = &mut s.hardware.as_mut().unwrap().servos[i];
         f.health_s[1] = 9.9;
         f.health[1] = Some(12700);
@@ -277,19 +289,31 @@ mod tests {
     }
 
     #[test]
-    fn nominal_warning_cannot_mask_hardware_protection() {
+    fn attended_voltage_is_diagnostic_even_outside_eeprom_limits() {
         let (c, h, mut s) = setup();
-        for mv in [4499, 14001] {
+        s.hardware.as_mut().unwrap().startup = crate::worker::Startup::Attended;
+        for mv in [Some(4499), Some(14001), None] {
             let f = &mut s.hardware.as_mut().unwrap().servos[13];
             f.voltage_limits_mv = Some([4500, 14000]);
-            f.health[1] = Some(mv);
-            let err = WalkVoltage::default()
+            f.health[1] = mv;
+            f.health_s[1] = 0.;
+            let mut warnings = vec![];
+            WalkVoltage::default()
                 .check(&s, &h, &c, |v| {
-                    assert_eq!(v["outside_eeprom"], true);
+                    warnings.push(v);
                     Ok(())
                 })
-                .unwrap_err();
-            assert!(err.to_string().contains("EEPROM"));
+                .unwrap();
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0]["millivolts"], json!(mv));
+            assert_eq!(warnings[0]["outside_eeprom"], json!(mv.map(|_| true)));
+            assert_eq!(warnings[0]["stale_or_missing"], true);
+            // The unarmed preflight check applies the same diagnostic policy.
+            let mut idle = s;
+            for f in &mut idle.hardware.as_mut().unwrap().servos {
+                f.health[2] = Some(0);
+            }
+            check_snapshot(&idle, Some(&h), &c, false, false).unwrap();
         }
         s.hardware.as_mut().unwrap().servos[13].health = [Some(30), Some(8736), Some(0)];
         let err = WalkVoltage::default()

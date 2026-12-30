@@ -200,8 +200,21 @@ impl Workers {
         if startup != Startup::ReadOnly {
             for (b, bus) in ports.iter_mut().enumerate() {
                 for motor in &h.buses[b] {
-                    let limits = bus.preflight(motor)?;
-                    workers.shared.lock().readings[motor.index].voltage_limits_mv = Some(limits);
+                    let limits = bus
+                        .preflight(motor)?
+                        .filter(|[low, high]| *low > 0 && low < high);
+                    if !limits.is_some_and(|[low, high]| low <= 9600 && high >= 12600) {
+                        ensure!(
+                            startup == Startup::Attended,
+                            "EEPROM voltage limits incompatible with ID {}",
+                            motor.id
+                        );
+                        eprintln!(
+                            "\x1b[33mWARNING ID {} EEPROM voltage limits in mV: {limits:?}. Diagnostic only.\x1b[0m",
+                            motor.id
+                        );
+                    }
+                    workers.shared.lock().readings[motor.index].voltage_limits_mv = limits;
                 }
             }
         }

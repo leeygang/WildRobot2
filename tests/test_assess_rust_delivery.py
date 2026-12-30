@@ -122,6 +122,30 @@ def test_scorer_excludes_holds_and_retry_from_latency(monkeypatch, retry):
     assert result["leg_interval_ms"]["p50"] == pytest.approx(20)
 
 
+@pytest.mark.parametrize("mv", [8736, 4400, 14100, None])
+def test_voltage_only_changes_diagnostics(monkeypatch, mv):
+    data, c, h = fixture(monkeypatch)
+    for window in ("preflight", "ticks"):
+        for r in data[window]:
+            servo = r["servos"][12]
+            servo["voltage_limits_mv"] = [4500, 14000]
+            servo["health"][1] = mv
+            servo["health_s"][1] = -10.0
+    result = delivery.assess(data, c, h)
+    assert result["passed"]
+    for window in ("preflight", "powered"):
+        assert result[window]["voltage"]["stale_or_missing_joints"] == ["joint12"]
+        assert result[window]["voltage"]["outside_nominal_samples"] == int(
+            mv is not None
+        )
+        assert result[window]["voltage"]["outside_eeprom_samples"] == int(
+            mv in (4400, 14100)
+        )
+    data["ticks"][2]["servos"][12]["health"][2] = 0
+    with pytest.raises(ValueError, match="Unsafe servo feedback"):
+        delivery.assess(data, c, h)
+
+
 @pytest.mark.parametrize(
     "bad",
     [

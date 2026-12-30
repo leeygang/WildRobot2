@@ -55,6 +55,11 @@ def check_samples(rows, c, build, groups, armed):
     limits = np.zeros(19)
     for role, indices in groups.items():
         limits[indices] = times["max_position_age_s"][role]
+    # The board workers return cached samples until their next health poll.
+    voltages = []
+    seen = set()
+    unavailable = set()
+    outside_nominal = outside_eeprom = 0
     for row in rows:
         require(len(row["servos"]) == 19, "Missing servo")
         for i, f in enumerate(row["servos"]):
@@ -66,20 +71,41 @@ def check_samples(rows, c, build, groups, armed):
             require(
                 len(f["health_s"]) == 3
                 and all(
-                    0 <= now - s <= times["max_health_age_s"] for s in f["health_s"]
+                    0 <= now - f["health_s"][k] <= times["max_health_age_s"]
+                    for k in (0, 2)
                 ),
                 "Health freshness",
             )
             temp, mv, torque = f["health"]
             require(
-                temp < c.temperature_shutdown_c
-                and c.voltage_range_v[0] <= mv / 1000 <= c.voltage_range_v[1]
-                and torque == int(armed),
+                temp < c.temperature_shutdown_c and torque == int(armed),
                 "Unsafe servo feedback",
             )
+            stamp = f["health_s"][1]
+            if (
+                mv is None
+                or stamp is None
+                or not 0 <= now - stamp <= times["max_health_age_s"]
+            ):
+                unavailable.add(c.actuator_names[i])
+            if mv is not None and (i, stamp) not in seen:
+                seen.add((i, stamp))
+                voltages.append(mv / 1000)
+                if not c.voltage_range_v[0] <= mv / 1000 <= c.voltage_range_v[1]:
+                    outside_nominal += 1
+                bounds = f.get("voltage_limits_mv")
+                if bounds and not bounds[0] <= mv <= bounds[1]:
+                    outside_eeprom += 1
             if not armed:
                 require(f["writes"] == 0, "Motor write before arming")
     return dict(
+        voltage=dict(
+            minimum_v=min(voltages, default=None),
+            maximum_v=max(voltages, default=None),
+            outside_nominal_samples=outside_nominal,
+            outside_eeprom_samples=outside_eeprom,
+            stale_or_missing_joints=sorted(unavailable),
+        ),
         ticks=len(rows),
         imu_hz=float(hz),
         max_imu_age_ms=1000 * max(ages),

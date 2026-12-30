@@ -108,7 +108,7 @@ mod device {
                 std::thread::sleep(Duration::from_millis(250));
             }
         }
-        pub fn preflight(&mut self, m: &Motor) -> Result<[u16; 2]> {
+        pub fn preflight(&mut self, m: &Motor) -> Result<Option<[u16; 2]>> {
             let id = m.id;
             let mut query = |cmd| {
                 self.query(id, cmd)?
@@ -126,13 +126,8 @@ mod device {
                 (lo..=hi).contains(&(query(POSITION)? as u16)),
                 "position outside installed travel on {id}"
             );
-            let v = query(23)?;
-            let (low, high) = (v as u16, (v >> 16) as u16);
-            ensure!(
-                low > 0 && low <= 9600 && high >= 12600,
-                "EEPROM voltage limits incompatible with ID {id}"
-            );
-            Ok([low, high])
+            // Register 23 is read only. Never change the servo's protection settings.
+            Ok(self.query(id, 23)?.map(|v| [v as u16, (v >> 16) as u16]))
         }
         fn query(&mut self, id: u8, cmd: u8) -> Result<Option<u32>> {
             self.0.clear(ClearBuffer::Input)?;

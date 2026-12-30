@@ -273,16 +273,16 @@ def progress(events, ticks):
 
 def minimum_voltage(events, health):
     # A check during delivery can see a new reading before the next tick is saved.
-    values = [row[1] for row in health]
+    values = [row[1] for row in health if row[1] is not None]
     for e in events:
-        if e["event"] == "voltage_warning":
+        if e["event"] == "voltage_warning" and e["millivolts"] is not None:
             values.append(e["millivolts"] / 1000)
         elif e["event"] == "fault":
             # Older Rust traces recorded the triggering voltage only in the fault.
             match = re.search(r"voltage out of range on ID \d+: (\d+) mV", e["reason"])
             if match:
                 values.append(int(match[1]) / 1000)
-    return min(values)
+    return min(values, default=None)
 
 
 def assess(root):
