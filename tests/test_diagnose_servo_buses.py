@@ -126,6 +126,29 @@ def records(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
+def test_host_only_records_unmapped_adapter_and_raw_serial(pi, monkeypatch):
+    tty, links = pi / "tty", pi / "by-id"
+    monkeypatch.setattr(scan, "TTY", tty)
+    monkeypatch.setattr(scan, "BY_ID", links)
+    links.mkdir()
+    for dev, socket, serial in [
+        ("ttyACM1", "1-1.3", b"5C82109855"),
+        ("ttyACM2", "1-1.4", b"5C82\xff\x0007608"),
+    ]:
+        interface = pi / socket / f"{socket}:1.0"
+        interface.mkdir(parents=True)
+        (interface.parent / "serial").write_bytes(serial + b"\n")
+        (tty / dev).mkdir(parents=True)
+        (tty / dev / "device").symlink_to(interface)
+    (links / "right").symlink_to("/dev/ttyACM1")
+    path, status = scan.capture(pi, host_only=True)
+    assert status == 0
+    right, left = [r for r in records(path) if r["event"] == "usb_adapter"]
+    assert right["by_id"] == ["right"] and right["serial"] == "5C82109855"
+    assert left["by_id"] == [] and left["socket"] == "1-1.4"
+    assert bytes.fromhex(left["serial_hex"]) == b"5C82\xff\x0007608"
+
+
 def test_host_only_never_opens_ports_and_sudo_only_for_journal(pi, monkeypatch):
     calls = []
 

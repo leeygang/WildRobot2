@@ -100,6 +100,8 @@ def probe(config, emit=print_record):
 REPORTS = Path("results/runtime/servo_buses")
 SCAN_NAME = re.compile(r"scan_[0-9]{8}_[0-9]{6}_[0-9]{6}\.jsonl")
 PROC = Path("/proc")
+TTY = Path("/sys/class/tty")
+BY_ID = Path("/dev/serial/by-id")
 
 
 def command(*args):
@@ -149,6 +151,27 @@ def process_state(pid):
     return dict(pid=pid, threads=threads, error=tasks["error"])
 
 
+def usb_adapters():
+    """Include CDC adapters even when a changed serial breaks a saved by-id link."""
+    for tty in sorted(TTY.glob("ttyACM[0-9]*")):
+        usb = (tty / "device").resolve().parent
+        row = dict(event="usb_adapter", device=f"/dev/{tty.name}", socket=usb.name)
+        try:
+            row["by_id"] = [
+                link.name
+                for link in sorted(BY_ID.glob("*"))
+                if link.resolve() == Path(row["device"])
+            ]
+            serial = (usb / "serial").read_bytes().removesuffix(b"\n")
+            row.update(
+                serial=serial.decode("ascii", "backslashreplace"),
+                serial_hex=serial.hex(),
+            )
+        except OSError as exc:
+            row["error"] = str(exc)
+        yield row
+
+
 def capture(root, *, host_only=False, sudo_journal=False):
     """Keep the snapshot even when a busy or stalled port prevents a scan."""
     output = root / REPORTS
@@ -176,11 +199,14 @@ def capture(root, *, host_only=False, sudo_journal=False):
         pids = [p for p in processes["output"].split() if p.isdecimal()]
         for pid in pids:
             emit(dict(event="wr2", **process_state(pid)))
+        for adapter in usb_adapters():
+            emit(adapter)
         emit(dict(event="usb_tree", **command("lsusb", "-t")))
         emit(dict(event="pi_power", **command("vcgencmd", "get_throttled")))
         journal = [
             "journalctl",
             "-k",
+            "--all",
             "--utc",
             "--no-pager",
             "-o",
@@ -205,7 +231,7 @@ def capture(root, *, host_only=False, sudo_journal=False):
             for role, board in config["boards"].items():
                 port = Path(board["port"])
                 tty = port.resolve()
-                device = Path("/sys/class/tty") / tty.name / "device"
+                device = TTY / tty.name / "device"
                 emit(
                     dict(
                         event="mapping",
@@ -271,7 +297,7 @@ def show(path):
         event = row.get("event")
         if event == "end":
             end = row["status"]
-        elif event in ("wr2", "mapping", "skip") or "status" in row:
+        elif event in ("wr2", "usb_adapter", "mapping", "skip") or "status" in row:
             print_record(row)
         elif row.get("error"):
             print(f"{event}  {row['error']}")
