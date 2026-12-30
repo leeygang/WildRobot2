@@ -4,6 +4,13 @@ Code Change:
 1. always commit to a local git commit when make the code change, if it is a fix on existing **unpushed** commit, you can use `git commit --amend` to amend the commit.
 2. ToddlerBot's code can be found in local ~/projects/toddlerbot do not need to read from internet github.
 
+## WR2 Rust development
+
+1. Use the Mac for editing, formatting, Python-only tests and Git. To avoid repeated Santa approvals, do not build or run `wr2` or its test binaries on macOS. This includes `cargo wr2-test`, `runtime/tests/run.py` and local parity or replay runs. Run Cargo checks on Linux too, since they can execute build scripts.
+2. From the repo root on the Mac, run `python3 scripts/rust_linux.py` after committing the intended changes locally. It requires a clean tracked working tree and runs builds, unit tests, dry runs, replay, Python/Rust parity and the ARM64 cross-build on the Linux PC.
+3. If SSH to the Linux PC fails, report the error and which checks remain unverified. Do not fall back to local execution. If Pi deployment is in scope and motor power is off, use `bash scripts/qualify_rust_walk.sh --deploy` to build and test on the Pi.
+4. For a verified Linux build, use `bash scripts/qualify_rust_walk.sh --deploy-linux` when deploying to the Pi with motor power off. Keep powered trials separate from automated testing and preserve all attended operator confirmations.
+
 Design:
 1. TOP principle: Align with Toddlerbot on design and implementation UNLESS strong evidence that WR2 needs special design. When design/implementation has to do with robot size, please reflect to WR's size ratio with TB, speed, and timing also needs to normalize.
 2. ALWAYS research the public paper or projects to avoid reinventing the wheel. When discuss the solution, always provide the reference. Prefer to stick with the highest confident solution.
