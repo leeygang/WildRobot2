@@ -14,6 +14,13 @@ from wr2.tools import assess_rust_walk as walk
     "reason,worker,imu,kind",
     [
         ("right_leg command watchdog expired", None, None, "command_watchdog"),
+        ("sustained encoder loss on right_leg ID 24", None, None, "communication_loss"),
+        (
+            "worker fault: left_leg: persistent write failure on ID 10",
+            None,
+            None,
+            "communication_loss",
+        ),
         ("overtemperature ID 23", None, None, "overtemperature"),
         ("unexpected torque on ID 24", None, None, "torque_loss"),
         ("unsafe servo delta for left_hip_pitch", None, None, "unsafe_movement"),
@@ -475,3 +482,72 @@ def test_asynchronous_trace_rejects_invalid_dispatch(error):
         d["held"][1] = True
     with pytest.raises(ValueError):
         walk.deliveries(ticks, boards, build, c, skipped=skipped, initial=initial)
+
+
+def rechecked_trace():
+    ticks, boards, build, c, initial = asynchronous_trace()
+    c.control_period_s = 0.02
+    build.config["timing"]["max_position_age_s"]["right_leg"] = 0.02
+    bus = ticks[1]["hardware"]["buses"]["right_leg"]
+    bus["position_time_s"][0] = 1.001
+    for i in range(2, 5):
+        ticks[i]["hardware"]["buses"]["right_leg"]["position_time_s"][0] = (
+            ticks[i]["time_s"] - 0.001
+        )
+    boards[1][1][0]["encoder_checks"] = [
+        dict(
+            index=1,
+            checked_s=1.023,
+            position_s=1.001,
+            position=501,
+            peer_s=1.017,
+            consecutive_misses=1,
+            grace=True,
+        )
+    ]
+    return ticks, boards, build, c, initial
+
+
+def test_late_joint_can_send_one_step_or_use_a_newer_reply():
+    ticks, boards, build, c, initial = rechecked_trace()
+
+    def analyze():
+        result, _ = walk.deliveries(
+            ticks, boards, build, c, skipped=[[], [], []], initial=initial
+        )
+        return result["right_leg"]
+
+    assert analyze()["single_cycle_grace_writes"] == 1
+    check = boards[1][1][0]["encoder_checks"][0]
+    check.update(position_s=1.021, grace=False, consecutive_misses=0, peer_s=0)
+    assert analyze()["refreshed_encoder_writes"] == 1
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        dict(position=490),
+        dict(consecutive_misses=2),
+        dict(peer_s=0.98),
+        dict(checked_s=1.027),
+        dict(grace=False),
+        dict(index=0),
+    ],
+)
+def test_mac_rejects_unproven_late_writes(changes):
+    ticks, boards, build, c, initial = rechecked_trace()
+    boards[1][1][0]["encoder_checks"][0].update(changes)
+    with pytest.raises(ValueError):
+        walk.deliveries(ticks, boards, build, c, skipped=[[], [], []], initial=initial)
+
+
+def test_same_cached_position_cannot_grant_a_second_write():
+    _, boards, *_ = rechecked_trace()
+    batch, writes = boards[1][1]
+    check = batch["encoder_checks"][0]
+    used = {}
+    walk.verify_encoder_check(check, batch, writes[1], 1.001, 0.02, 10, 510, 0.02, used)
+    with pytest.raises(ValueError, match="single-cycle"):
+        walk.verify_encoder_check(
+            check, batch, writes[1], 1.001, 0.02, 10, 510, 0.02, used
+        )

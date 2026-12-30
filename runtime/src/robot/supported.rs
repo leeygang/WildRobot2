@@ -31,7 +31,7 @@ pub struct WalkMonitor {
     last_voltage: [Option<f64>; 19],
     waiting_since: Option<f64>,
     warned_limit: [bool; 19],
-    held: [bool; 19],
+    late: [bool; 19],
 }
 
 impl WalkMonitor {
@@ -100,16 +100,16 @@ impl WalkMonitor {
             for m in motors {
                 let f = &data.servos[m.index];
                 let stale = now - f.position_s > h.timing.max_position_age_s[*bus];
-                if stale != self.held[m.index] {
-                    self.held[m.index] = stale;
+                if stale != self.late[m.index] {
+                    self.late[m.index] = stale;
                     let action = if stale {
-                        "holding last target"
+                        "encoder late, checking again at dispatch"
                     } else {
                         "feedback recovered"
                     };
                     emit(
-                        json!({"event":"walk_warning","kind":"encoder_hold","bus":bus,
-                        "id":m.id,"held":stale,"time_s":now,"age_ms":(now-f.position_s)*1000.,
+                        json!({"event":"walk_warning","kind":"encoder_age","bus":bus,
+                        "id":m.id,"stale":stale,"time_s":now,"age_ms":(now-f.position_s)*1000.,
                         "reason":format!("{bus} ID {} {action}.",m.id)}),
                     )?;
                 }
@@ -255,9 +255,9 @@ mod tests {
             })?);
         }
         assert_eq!(warnings.len(), 4);
-        assert!(warnings.iter().all(|w| w["kind"] == "encoder_hold"));
-        assert_eq!(warnings[0]["held"], true);
-        assert_eq!(warnings[2]["held"], false);
+        assert!(warnings.iter().all(|w| w["kind"] == "encoder_age"));
+        assert_eq!(warnings[0]["stale"], true);
+        assert_eq!(warnings[2]["stale"], false);
         Ok(())
     }
 

@@ -241,14 +241,29 @@ The Python WR2 walk already supports [isolated late encoders](../../wr2/sim/real
 
 | Temporary condition | Response during supported walking |
 |---|---|
-| Encoder has no valid reply | Keep its last value and timestamp. When a read starts at 70% of the age limit or later, allow one extra attempt and yield to pending motion. Defer a missed health poll to normal polling. |
-| One encoder on a bus exceeds 100 ms on a leg or 250 ms on the upper body | Use the last measured position and zero velocity in the observation. Hold only that joint at its last sent target. Limit each recovery step to the contract maximum of 27 units. |
+| Encoder has no valid reply | Keep its last value and timestamp. Continue sending valid targets to that servo. Pending moves take priority over starting a read. When a read starts at 70% of the age limit or later, allow an extra attempt only if the next 8 ms receive window fits. |
+| One encoder on a bus exceeds 100 ms on a leg or 250 ms on the upper body | Use the last measured position and zero velocity. Recheck the worker's cache when the write is due. Use a newer, fresh reply if available. Otherwise allow the single update described below or hold that joint. |
 | More than one stale encoder on the same bus or an IMU observation over 50 ms old | Keep sampling on the control schedule. Hold the existing targets without advancing the actor or renewing the watchdog until the common observation is usable. |
 | Interrupted, timed-out or temporarily unavailable read | Count a miss and continue polling. The IMU acquisition clock continues to run. |
 | Transient move write rejected before any bytes were accepted | Record the held joint, discard that request and use the next fresh target. Partial or ambiguous writes remain faults. |
 | Input expires during inference | Record the skipped sequence on each bus and discard the result. |
 | Cycle takes over 25 ms or tick starts are at least 100 ms apart | Warn if independent hardware deadlines are still met. |
 | Excess advisory logging | Count dropped diagnostics and reserve space for every tick and lifecycle record. |
+
+For one isolated late encoder the worker can send one changed target
+within 20 ms of the original freshness deadline. At most one consecutive
+read can have failed. Every other encoder on that bus must be fresh and
+one must have replied within the last 20 ms. The target must be within
+27 units of both the last measured position and the last sent command.
+The same cached reading cannot authorize another late write. The Mac
+checks the dispatch evidence and reports `single_cycle_grace_writes` and
+`refreshed_encoder_writes` per bus.
+
+An active transaction still owns the serial line until its transfer and
+reply window finish. A stalled transmit queue can block a read request
+itself. Sending another frame into that queue cannot restore communication.
+Health polls and retries yield to motion. A confirmed zero-byte write
+uses the next fresh target. A partial write has an uncertain outcome.
 
 A skip never refreshes a bus watchdog. Pending replacements retain the
 oldest submission deadline. An isolated encoder has one further watchdog

@@ -162,6 +162,34 @@ def delivery_warnings(events, boards):
     return sorted(late.values(), key=lambda w: w["sequence"])
 
 
+def verify_encoder_check(
+    check, batch, written, stamp, limit, step, target, period, used
+):
+    """Check the send-time evidence when the controller's encoder sample expired."""
+    i = check["index"]
+    now, latest = check["checked_s"], check["position_s"]
+    require(
+        batch["start_s"] <= now <= written
+        and stamp + limit <= now
+        and stamp <= latest <= now
+        and 0 <= check["position"] <= 1000,
+        f"Invalid encoder recheck for joint {i}",
+    )
+    if not check["grace"]:
+        require(now - latest < limit, f"Invalid refreshed encoder for joint {i}")
+        return
+    require(
+        limit <= now - latest < limit + period
+        and check["consecutive_misses"] in (0, 1)
+        and 0 < check["peer_s"] <= now
+        and now - check["peer_s"] <= period
+        and abs(target - check["position"]) <= step
+        and used.get(i) != latest,
+        f"Invalid single-cycle encoder grace for joint {i}",
+    )
+    used[i] = latest
+
+
 def deliveries(ticks, boards, build, c, *, skipped=None, initial=None, partial=False):
     """Verify each independent bus against requests, explicit skips and last sent targets."""
     require(len(boards) == 3, "Missing board trace")
@@ -187,6 +215,8 @@ def deliveries(ticks, boards, build, c, *, skipped=None, initial=None, partial=F
         last_submit = None
         actions_by_joint = {j: [] for j in indices}
         holds = limits = 0
+        used = {}
+        refreshed = grace = 0
         last_finish = 0
         for d, writes in batches:
             i = d["sequence"]
@@ -220,6 +250,12 @@ def deliveries(ticks, boards, build, c, *, skipped=None, initial=None, partial=F
             else:
                 actual, held = d["sent_units"], d["held"]
                 require(len(actual) == len(held) == 19, "Invalid dispatch record")
+                checks = {r["index"]: r for r in d.get("encoder_checks", [])}
+                require(
+                    len(checks) == len(d.get("encoder_checks", []))
+                    and checks.keys() <= written,
+                    f"{role} unexpected encoder check at tick {i}",
+                )
                 for local, j in enumerate(indices):
                     require(
                         type(held[j]) is bool and type(actual[j]) is int,
@@ -228,13 +264,26 @@ def deliveries(ticks, boards, build, c, *, skipped=None, initial=None, partial=F
                     stamp = ticks[i]["hardware"]["buses"][role]["position_time_s"][
                         local
                     ]
-                    deadline = (
-                        stamp + build.config["timing"]["max_position_age_s"][role]
-                    )
-                    require(
-                        held[j] or d["start_s"] < deadline,
-                        f"{role} stale joint advanced at tick {i}",
-                    )
+                    limit = build.config["timing"]["max_position_age_s"][role]
+                    if j in checks:
+                        verify_encoder_check(
+                            checks[j],
+                            d,
+                            writes[j],
+                            stamp,
+                            limit,
+                            step,
+                            actual[j],
+                            c.control_period_s,
+                            used,
+                        )
+                        grace += int(checks[j]["grace"])
+                        refreshed += int(not checks[j]["grace"])
+                    else:
+                        require(
+                            held[j] or d["start_s"] < stamp + limit,
+                            f"{role} stale joint advanced at tick {i}",
+                        )
                     safe = (
                         previous[j]
                         if held[j]
@@ -266,6 +315,8 @@ def deliveries(ticks, boards, build, c, *, skipped=None, initial=None, partial=F
             completed_batches=len(batches),
             skipped_sequences=omitted,
             held_joint_ticks=holds,
+            refreshed_encoder_writes=refreshed,
+            single_cycle_grace_writes=grace,
             recovery_limited_joint_ticks=limits,
             walk_batches_with_writes=len(delays),
             tick_to_last_write_ms=timing_ms(delays),
@@ -396,6 +447,11 @@ def motion_warning(stopped, capture):
     reason = stopped["reason"]
     if "command watchdog" in reason:
         kind = "command_watchdog"
+    elif (
+        reason.startswith("sustained encoder loss")
+        or "persistent write failure" in reason
+    ):
+        kind = "communication_loss"
     elif reason.startswith("overtemperature ID "):
         kind = "overtemperature"
     elif reason.startswith("unexpected torque on ID "):

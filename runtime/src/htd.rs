@@ -3,6 +3,7 @@ use anyhow::{Result, bail, ensure};
 
 pub const ID_READ: u8 = 14;
 pub const POSITION: u8 = 28;
+pub const REPLY_WINDOW: std::time::Duration = std::time::Duration::from_millis(8);
 pub const HEALTH: [u8; 3] = [26, 27, 32]; // temperature, voltage in mV, torque enabled
 
 // One read-only retry for a transient startup miss before rebuilding the buses.
@@ -69,8 +70,8 @@ pub struct TxDelay {
 
 type CheckTx = dyn Fn(TxDelay, bool) -> Result<()> + Send;
 
-// Only an error returned by Write::write itself guarantees zero bytes
-// accepted. Never apply this marker to a partial frame or a drain failure.
+// A transient error from Write::write or Ok(0) confirms no bytes were accepted.
+// Never apply this marker to a partial frame or a drain failure.
 #[derive(Debug)]
 pub struct Unsent;
 
@@ -81,6 +82,11 @@ impl std::fmt::Display for Unsent {
 }
 
 fn written_bytes(result: std::io::Result<usize>) -> Result<usize> {
+    if matches!(result, Ok(0)) {
+        return Err(
+            anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::WriteZero)).context(Unsent),
+        );
+    }
     result.map_err(|e| {
         let error = anyhow::Error::new(e);
         if crate::transient_io(&error) {
@@ -211,7 +217,7 @@ mod device {
         fn query(&mut self, id: u8, cmd: u8) -> Result<Option<u32>> {
             self.port.clear(ClearBuffer::Input)?;
             self.write(id, cmd, &[])?;
-            let deadline = Instant::now() + Duration::from_millis(8);
+            let deadline = Instant::now() + REPLY_WINDOW;
             let mut buf = [0; 128];
             let mut used = 0;
             while Instant::now() < deadline {
@@ -268,6 +274,7 @@ mod tests {
     #[test]
     fn only_transient_write_errors_are_known_unsent() {
         use std::io::{Error, ErrorKind};
+        assert!(written_bytes(Ok(0)).unwrap_err().is::<Unsent>());
         for kind in [
             ErrorKind::Interrupted,
             ErrorKind::WouldBlock,

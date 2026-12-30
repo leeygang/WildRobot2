@@ -23,7 +23,7 @@ pub struct Feedback {
     pub misses: u32,
     pub recoveries: u32,
     #[serde(skip)]
-    pub missed_position: bool,
+    pub consecutive_misses: u32,
     pub max_read_s: f64,
     pub writes: u64,
     pub health: [Option<u16>; 3],
@@ -41,11 +41,11 @@ impl Feedback {
             }
             self.position = Some(units);
             self.position_s = now;
-            self.recoveries += u32::from(self.missed_position);
-            self.missed_position = false;
+            self.recoveries += u32::from(self.consecutive_misses != 0);
+            self.consecutive_misses = 0;
         } else {
             self.misses += 1;
-            self.missed_position = true;
+            self.consecutive_misses += 1;
         }
         Ok(())
     }
@@ -75,11 +75,20 @@ pub struct WalkLimits {
     pub step: u16,
 }
 
+#[derive(Clone, Copy, Serialize)]
+struct EncoderCheck {
+    index: usize,
+    checked_s: f64,
+    position_s: f64,
+    position: u16,
+    consecutive_misses: u32,
+    peer_s: f64,
+    grace: bool,
+}
+
 impl WalkLimits {
     fn target(&self, i: usize, now: f64, requested: u16, sent: u16) -> (u16, bool) {
-        // An expired observation cannot authorize a new write. After skipping
-        // ticks, limit the step against this owner's last successful send.
-        if now >= self.fresh_until[i].min(self.expires) {
+        if now >= self.expires {
             return (sent, true);
         }
         (
@@ -87,9 +96,59 @@ impl WalkLimits {
                 sent.saturating_sub(self.step),
                 sent.saturating_add(self.step),
             ),
-            false,
+            now >= self.fresh_until[i],
         )
     }
+}
+
+// Called only when the controller's encoder sample expired before dispatch.
+// A worker may have received a newer reply during inference. Otherwise permit
+// at most one bounded write for one missed poll, without refreshing the stamp.
+fn recheck_encoder(
+    i: usize,
+    now: f64,
+    age_limit: f64,
+    target: u16,
+    step: u16,
+    motors: &[Motor],
+    readings: &[Feedback; 19],
+    used: &mut Option<f64>,
+) -> Option<EncoderCheck> {
+    let f = readings[i];
+    let position = f.position?;
+    let age = now - f.position_s;
+    if !(0.0..age_limit + PERIOD).contains(&age) {
+        return None;
+    }
+    let mut peer_s = 0_f64;
+    let grace = age >= age_limit;
+    if grace {
+        for other in motors.iter().filter(|m| m.index != i) {
+            let peer = readings[other.index];
+            if peer.position.is_none() || !(0.0..age_limit).contains(&(now - peer.position_s)) {
+                return None;
+            }
+            peer_s = peer_s.max(peer.position_s);
+        }
+        if f.consecutive_misses > 1
+            || *used == Some(f.position_s)
+            || peer_s == 0.
+            || now - peer_s > PERIOD
+            || position.abs_diff(target) > step
+        {
+            return None;
+        }
+        *used = Some(f.position_s);
+    }
+    Some(EncoderCheck {
+        index: i,
+        checked_s: now,
+        position_s: f.position_s,
+        position,
+        consecutive_misses: f.consecutive_misses,
+        peer_s,
+        grace,
+    })
 }
 
 // A skipped sequence or a held joint can make the actual bus target differ
@@ -100,6 +159,8 @@ struct WalkDelivery {
     delivery: Delivery,
     sent_units: [Option<u16>; 19],
     held: [bool; 19],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    encoder_checks: Vec<EncoderCheck>,
 }
 
 #[derive(Clone, Copy)]
@@ -125,6 +186,16 @@ struct Slot {
     last_submit: Option<f64>,
 }
 impl Slot {
+    fn time_for_optional_read(&self, now: f64) -> bool {
+        if !self.supported_walk {
+            return true;
+        }
+        self.last_submit.is_none_or(|last| {
+            let remaining = last + PERIOD - now;
+            remaining <= 0. || remaining >= crate::htd::REPLY_WINDOW.as_secs_f64()
+        })
+    }
+
     // Never replay a backlog. Replace an unstarted target, but leave an
     // in-flight batch alone and take the next control tick after it finishes.
     fn offer(&mut self, batch: Batch) -> Option<u64> {
@@ -406,11 +477,11 @@ impl Workers {
             }
             let motors = h.buses[b].clone();
             let health = h.timing.health_poll_interval_s;
-            let priority = 0.7 * h.timing.max_position_age_s[role];
+            let age_limit = h.timing.max_position_age_s[role];
             workers.threads.push(
                 thread::Builder::new()
                     .name(role.to_string())
-                    .spawn(move || owner(bus, &s, b, &motors, health, priority))?,
+                    .spawn(move || owner(bus, &s, b, &motors, health, age_limit))?,
             );
         }
         Ok(workers)
@@ -806,9 +877,22 @@ fn poll(
         if s.stopped() {
             return Ok(false);
         }
+        // A queued move takes priority over both new requests and retries.
+        // Finish a query already on the wire before sending another frame.
+        if walking {
+            let h = s.lock();
+            let slot = &h.slots[b];
+            if slot.pending.is_some() {
+                return Ok(false);
+            }
+            if *misses > 0 && !slot.time_for_optional_read(s.now()) {
+                *misses = 0;
+                return Ok(true);
+            }
+        }
         let begin = s.now();
         let value = match bus.read_field(m.id, cmd) {
-            Err(e) if walking && crate::transient_io(&e) => {
+            Err(e) if walking && (crate::transient_io(&e) || e.is::<crate::htd::Unsent>()) => {
                 if let Some(emit) = &s.lock().walk_events {
                     emit(
                         serde_json::json!({"event":"walk_warning","kind":"read_io","bus":ROLES[b],
@@ -847,12 +931,14 @@ fn owner(
     b: usize,
     motors: &[Motor],
     health_interval: f64,
-    priority: f64,
+    age_limit: f64,
 ) -> Result<()> {
+    let priority = 0.7 * age_limit;
     let mut touched = false;
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
         let mut sent: [Option<u16>; 19] = [None; 19];
         let mut unsent_since = [None; 19];
+        let mut used_grace = [None; 19];
         let (mut cursor, mut field, mut skips) = (0, 0, 0);
         let mut next_health = 0.;
         let (mut encoder_misses, mut health_misses) = (0, 0);
@@ -870,11 +956,13 @@ fn owner(
                 let mut writes = 0;
                 let mut written = [None; 19];
                 let mut held = [false; 19];
+                let mut encoder_checks = Vec::new();
                 for m in motors {
                     if s.stopped() {
                         return Ok(());
                     }
                     let mut units = batch.units[m.index];
+                    let mut encoder_check = None;
                     if batch.arm {
                         ensure!(
                             s.now() - batch.submitted < s.timeout,
@@ -886,7 +974,24 @@ fn owner(
                     }
                     if let Some(limits) = &batch.walk {
                         let last = sent[m.index].context("missing armed target")?;
-                        (units, held[m.index]) = limits.target(m.index, s.now(), units, last);
+                        let now = s.now();
+                        (units, held[m.index]) = limits.target(m.index, now, units, last);
+                        if held[m.index] {
+                            if units == last {
+                                continue;
+                            }
+                            let h = s.lock();
+                            let checked = s.now();
+                            if checked >= limits.expires {
+                                continue;
+                            }
+                            let Some(check) = recheck_encoder(m.index, checked, age_limit, units,
+                                limits.step, motors, &h.readings, &mut used_grace[m.index]) else {
+                                continue;
+                            };
+                            encoder_check = Some(check);
+                            held[m.index] = false;
+                        }
                     }
                     let resend = batch.retry.is_some_and(|retry| retry[m.index]);
                     if batch.retry.is_some() {
@@ -925,6 +1030,16 @@ fn owner(
                         s.lock().readings[m.index].writes += 1;
                         sent[m.index] = Some(units);
                         writes += 1;
+                        if let Some(check) = encoder_check {
+                            if check.grace && let Some(emit) = &s.lock().walk_events {
+                                let age_ms = (check.checked_s - check.position_s) * 1000.;
+                                emit(serde_json::json!({"event":"walk_warning","kind":"encoder_grace",
+                                    "sequence":batch.sequence,"bus":ROLES[b],"id":m.id,
+                                    "time_s":check.checked_s,"age_ms":age_ms,
+                                    "reason":format!("{} ID {} used one bounded update at {age_ms:.2} ms encoder age.",ROLES[b],m.id)}))?;
+                            }
+                            encoder_checks.push(check);
+                        }
                     }
                     if !held[m.index] {
                         unsent_since[m.index] = None;
@@ -966,7 +1081,7 @@ fn owner(
                     };
                     slot.completed = Some(d);
                     if slot.trace.len() < slot.trace.capacity() {
-                        slot.trace.push((WalkDelivery { delivery: d, sent_units: sent, held }, written));
+                        slot.trace.push((WalkDelivery { delivery: d, sent_units: sent, held, encoder_checks }, written));
                     }
                     if now - batch.submitted >= 2. * PERIOD && let Some(emit) = &h.walk_events {
                         emit(serde_json::json!({"event":"delivery_warning","bus":ROLES[b],
@@ -992,7 +1107,7 @@ fn owner(
                 let urgent = motors
                     .iter()
                     .any(|m| now - h.readings[m.index].position_s >= priority);
-                if now >= next_health && urgent && skips + 1 < motors.len() {
+                if now >= next_health && (urgent || !h.slots[b].time_for_optional_read(now)) && skips + 1 < motors.len() {
                     skips += 1;
                     false
                 } else {
@@ -1144,11 +1259,15 @@ mod tests {
         stuck_on: bool,
         fail_read: Option<std::io::ErrorKind>,
         drop_move: bool,
+        missing_position: Option<u8>,
     }
     impl Bus for TestBus {
         fn read_field(&mut self, id: u8, cmd: u8) -> Result<Option<u16>> {
             if let Some(kind) = self.fail_read.take() {
                 return Err(std::io::Error::from(kind).into());
+            }
+            if cmd == POSITION && self.missing_position == Some(id) {
+                return Ok(None);
             }
             if cmd == ID_READ {
                 self.events.lock().unwrap().push((id, cmd));
@@ -1191,6 +1310,7 @@ mod tests {
             stuck_on: false,
             fail_read: None,
             drop_move: false,
+            missing_position: None,
         }
     }
     fn motors() -> [Motor; 2] {
@@ -1218,6 +1338,55 @@ mod tests {
             expires: 10.,
             step: 27,
         }
+    }
+
+    #[test]
+    fn single_missed_reply_allows_one_limited_move_only_with_live_peers() -> Result<()> {
+        let mut readings = [Feedback::default(); 19];
+        readings[0].position(Some(500), 1.)?;
+        readings[0].position(None, 1.09)?;
+        readings[1].position(Some(490), 1.105)?;
+        let mut used = None;
+        let check = |readings: &[Feedback; 19], used: &mut Option<f64>, now, target| {
+            recheck_encoder(0, now, 0.1, target, 27, &motors(), readings, used)
+        };
+        assert!(check(&readings, &mut used, 1.11, 528).is_none());
+        assert!(check(&readings, &mut used, 1.11, 527).unwrap().grace);
+        assert!(check(&readings, &mut used, 1.112, 501).is_none());
+        assert!(check(&readings, &mut None, 1.121, 501).is_none());
+        readings[1].position_s = 1.08;
+        assert!(check(&readings, &mut None, 1.11, 501).is_none());
+        readings[1].position_s = 1.105;
+        readings[0].position(None, 1.109)?;
+        assert!(check(&readings, &mut None, 1.11, 501).is_none());
+        readings[0].position(Some(505), 1.110)?;
+        assert!(!check(&readings, &mut used, 1.111, 510).unwrap().grace);
+        Ok(())
+    }
+
+    #[test]
+    fn waiting_command_preempts_a_read_before_it_touches_the_port() -> Result<()> {
+        let mut dev = bus();
+        let s = shared();
+        {
+            let mut h = s.lock();
+            let slot = &mut h.slots[0];
+            slot.armed_at = Some(0.);
+            slot.supported_walk = true;
+            slot.offer(Batch {
+                sequence: 1,
+                submitted: 0.,
+                units: [510; 19],
+                arm: false,
+                walk: Some(walk_limits()),
+                retry: None,
+            });
+            assert!(slot.time_for_optional_read(0.001));
+            assert!(!slot.time_for_optional_read(0.016));
+        }
+        assert!(!poll(&mut dev, &s, 0, motors()[0], Some(2), &mut 0, 0.07)?);
+        assert!(dev.events.lock().unwrap().is_empty());
+        Ok(())
     }
 
     #[test]
@@ -1297,6 +1466,9 @@ mod tests {
         w.begin_supported_walk(4, Box::new(|_| Ok(())));
         for b in 0..3 {
             let mut dev = bus();
+            if b == 0 {
+                dev.missing_position = Some(10);
+            }
             dev.drop_move = b == 1;
             let state = w.shared.clone();
             let mut group = motors();
