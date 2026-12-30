@@ -9,6 +9,13 @@ mod robot;
 mod telemetry;
 mod worker;
 
+fn transient_io(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| matches!(e.kind(), Interrupted | TimedOut | WouldBlock))
+}
+
 use agent::{Agent, Mode};
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};

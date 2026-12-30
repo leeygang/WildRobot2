@@ -5,7 +5,7 @@ use crate::{
     config::{Contract, Hardware, Joints, PERIOD, ROLES, Units},
     imu::{Imu, Sample, multiply},
     policy::{Observation, euler},
-    worker::{Delivery, Feedback, Startup, Workers},
+    worker::{Delivery, Feedback, Startup, WalkLimits, Workers},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -36,6 +36,7 @@ pub struct ValidatedCommand {
     target: Joints,
     units: Option<Units>,
     expires: f64,
+    walk: Option<WalkLimits>,
 }
 
 impl ValidatedCommand {
@@ -166,17 +167,25 @@ impl RobotBackend for Real<'_> {
             torso_quat_wxyz: multiply([cos, 0., 0., sin], imu.quaternion)?,
             gyro_rad_s: imu.gyro,
         };
-        for m in self.h.buses.iter().flatten() {
-            let v = servos[m.index];
-            if let Some(value) = v.position {
-                observation.joint_position_rad[m.index] = m.radians(value);
-                observation.joint_velocity_rad_s[m.index] = (m.scale * v.velocity_units_s) as f32;
-            } else {
-                ensure!(
-                    self.startup == Startup::ReadOnly || !self.buses.startup_findings.is_empty(),
-                    "waiting for position from ID {}",
-                    m.id
-                );
+        for (role, motors) in ROLES.iter().zip(&self.h.buses) {
+            for m in motors {
+                let v = servos[m.index];
+                if let Some(value) = v.position {
+                    observation.joint_position_rad[m.index] = m.radians(value);
+                    if !self.walk_ready
+                        || now - v.position_s <= self.h.timing.max_position_age_s[*role]
+                    {
+                        observation.joint_velocity_rad_s[m.index] =
+                            (m.scale * v.velocity_units_s) as f32;
+                    }
+                } else {
+                    ensure!(
+                        self.startup == Startup::ReadOnly
+                            || !self.buses.startup_findings.is_empty(),
+                        "waiting for position from ID {}",
+                        m.id
+                    );
+                }
             }
         }
         Ok(Snapshot {
@@ -208,6 +217,7 @@ impl RobotBackend for Real<'_> {
         Ok(Some(self.buses.submit(
             cmd.units.context("missing calibrated target")?,
             cmd.expires,
+            cmd.walk,
         )?))
     }
     fn close(&mut self, drain: bool) -> Result<()> {
@@ -232,7 +242,7 @@ pub fn check_snapshot(
     armed: bool,
     read_only: bool,
 ) -> Result<()> {
-    if let Some(reason) = feedback_delay(snapshot, h, c, armed, read_only)? {
+    if let Some(reason) = feedback_delay(snapshot, h, c, armed, read_only, false)? {
         anyhow::bail!(reason);
     }
     Ok(())
@@ -246,6 +256,7 @@ fn feedback_delay(
     c: &Contract,
     armed: bool,
     read_only: bool,
+    isolate: bool,
 ) -> Result<Option<String>> {
     let obs = &snapshot.observation;
     obs.validate()?;
@@ -274,6 +285,7 @@ fn feedback_delay(
     }
     ensure!((obs.tilt()? as f64) < t.max_tilt_rad, "torso tilt exceeded");
     for (b, motors) in h.buses.iter().enumerate() {
+        let mut late = 0;
         for m in motors {
             let f = d.servos[m.index];
             ensure!(
@@ -282,7 +294,16 @@ fn feedback_delay(
                 m.id
             );
             let limit = t.max_position_age_s[ROLES[b]];
-            if delay.is_none() && !fresh(f.position_s, limit) {
+            if !fresh(f.position_s, limit) {
+                late += 1;
+                ensure!(
+                    !isolate || now < f.position_s + limit + t.command_timeout_s,
+                    "sustained encoder loss on {} ID {}",
+                    ROLES[b],
+                    m.id
+                );
+            }
+            if delay.is_none() && !fresh(f.position_s, limit) && (!isolate || late > 1) {
                 delay = Some(format!(
                     "stale encoder on ID {} ({} / {}), age {:.2} ms, limit {:.0} ms, total missed reads {}, last completed bus sequence {}",
                     m.id,
@@ -348,6 +369,7 @@ pub fn validate_command(
     supported: bool,
 ) -> Result<ValidatedCommand> {
     let mut expires = start + PERIOD + 0.005;
+    let mut walk = None;
     for i in 0..21 {
         ensure!(
             (c.lower_rad[i]..=c.upper_rad[i]).contains(&target[i])
@@ -361,18 +383,25 @@ pub fn validate_command(
             let t = &build.timing;
             let imu_expiry = d.imu.gyro_s.min(d.imu.quaternion_s) + t.max_imu_age_s.min(0.05);
             if supported {
-                // In the supported walk the cycle budget is diagnostic. A
-                // command may only be posted while its inputs are still valid.
+                // IMU and health are common to a decision. Each encoder only
+                // authorizes movement of its own joint until its deadline.
                 expires = imu_expiry.min(start + t.command_timeout_s);
+                let mut fresh_until = [0.; 19];
                 for (role, motors) in ROLES.iter().zip(&build.buses) {
                     let limit = t.max_position_age_s[*role];
                     for m in motors {
                         let f = d.servos[m.index];
+                        fresh_until[m.index] = f.position_s + limit;
                         expires = expires
-                            .min(f.position_s + limit)
+                            .min(fresh_until[m.index] + t.command_timeout_s)
                             .min(f.health_s[0].min(f.health_s[2]) + t.max_health_age_s);
                     }
                 }
+                walk = Some(WalkLimits {
+                    fresh_until,
+                    expires,
+                    step: (c.max_target_step_rad / c.command_resolution_rad).round() as u16,
+                });
             } else {
                 expires = (start + PERIOD + t.max_cycle_overrun_s).min(imu_expiry);
             }
@@ -395,6 +424,7 @@ pub fn validate_command(
         target,
         units,
         expires,
+        walk,
     })
 }
 
@@ -560,7 +590,11 @@ mod safety_tests {
         };
         assert!((expiry(&s)? - 10.04).abs() < 1e-8);
         s.hardware.as_mut().unwrap().servos[17].position_s = 9.91;
-        assert!((expiry(&s)? - 10.01).abs() < 1e-8);
+        assert!((expiry(&s)? - 10.04).abs() < 1e-8);
+        let bounds = validate_command(&c, Some(&h), &s, [0.; 21], [0.; 21], 10., true)?
+            .walk
+            .unwrap();
+        assert!((bounds.fresh_until[17] - 10.01).abs() < 1e-8);
         s.hardware.as_mut().unwrap().imu.quaternion_s = 9.955;
         assert!((expiry(&s)? - 10.005).abs() < 1e-8);
         let mut bad = [0.; 21];

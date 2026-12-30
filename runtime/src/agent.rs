@@ -170,7 +170,8 @@ impl Agent<'_> {
         }
         let mut stability = supported::Stationary::default();
         let mut monitor = supported::WalkMonitor::default();
-        for index in 0..total {
+        let mut index = 0;
+        while index < total {
             ensure!(!self.stop.load(Ordering::Acquire), "session interrupted");
             let start = self.now();
             let interval = previous_start.replace(start).map(|prior| start - prior);
@@ -182,12 +183,16 @@ impl Agent<'_> {
             }
             let feedback = if supported && self.realtime {
                 let h = self.hardware.context("missing hardware")?;
-                let fresh = monitor.read(
-                    || robot.snapshot(),
-                    h,
-                    &self.policy.c,
-                    |e| self.log.event(e),
-                )?;
+                let fresh = robot.snapshot()?;
+                if !monitor.check(&fresh, h, &self.policy.c, |event| self.log.event(event))? {
+                    // No usable attitude or no coherent leg state. Keep sampling
+                    // on schedule without advancing the actor or refreshing a command.
+                    let remaining = PERIOD - (self.now() - start);
+                    if remaining > 0. {
+                        thread::sleep(Duration::from_secs_f64(remaining));
+                    }
+                    continue;
+                }
                 // The bus owners check elapsed time since submission. A long
                 // tick interval alone does not mean a command expired.
                 if let Some(dt) = interval
@@ -316,18 +321,8 @@ impl Agent<'_> {
                 if elapsed < PERIOD {
                     thread::sleep(Duration::from_secs_f64(PERIOD - elapsed));
                 }
-                if supported {
-                    supported::wait_for_delivery(
-                        || robot.snapshot(),
-                        sequence.context("missing walk submission")?,
-                        submitted,
-                        h,
-                        &self.policy.c,
-                        &mut monitor,
-                        |event| self.log.event(event),
-                    )?;
-                }
             }
+            index += 1;
         }
         Ok(())
     }

@@ -101,6 +101,25 @@ def test_missing_release_does_not_hide_an_independent_worker_failure():
     assert len(result["shutdown_warnings"]) == 1
 
 
+def test_three_unconfirmed_buses_preserve_primary_stop_and_release_warning():
+    reason = "worker fault: left_leg transfer"
+    shutdown = ", ".join(
+        f"TORQUE RELEASE UNVERIFIED on IDs {ids}"
+        for ids in ([10, 11], [20, 21], [1, 42])
+    )
+    result = walk.faults(
+        [
+            {"event": "fault", "reason": reason},
+            {"event": "shutdown_fault", "reason": shutdown},
+        ],
+        dict(arm_requested=True, error=reason),
+        False,
+    )
+    assert result["motion_stop_reason"] == reason and result["motion_inhibited"]
+    assert result["shutdown_warnings"] == [shutdown]
+    assert not result["shutdown_errors"]
+
+
 def test_no_arming_is_not_a_release_failure():
     result = walk.faults(
         [], dict(arm_requested=False, error="cancelled before arming"), False
@@ -366,3 +385,93 @@ def test_imu_release_uses_last_confirmation():
         [-0.1, 0.1]
     )
     assert next(walk.imu_timeline(frames, None))["from_last_off_confirmation_s"] is None
+
+
+def asynchronous_trace():
+    ticks, boards, build, c = trace()
+    c.max_target_step_rad = 10 * c.command_resolution_rad
+    build.config["timing"]["max_position_age_s"] = dict.fromkeys(walk.ROLES, 0.1)
+    initial = [490] * 19
+    for b, board in enumerate(boards):
+        for d, _ in board:
+            d["held"] = [False] * 19
+            d["sent_units"] = [None] * 19
+            d["sent_units"][b] = ticks[d["sequence"]]["target_units"][b]
+    return ticks, boards, build, c, initial
+
+
+def test_slow_bus_skips_only_its_own_tick_and_tracking_uses_sent_units():
+    ticks, boards, build, c, initial = asynchronous_trace()
+    boards[1].pop(1)
+    # One skipped target. Next request is 520, but recovery from 500 can only reach 510.
+    ticks[2]["target_units"][1] = 520
+    d, writes = boards[1][1]
+    d["writes"] = 1
+    writes[1] = d["finish_s"]
+    result, rows = walk.deliveries(
+        ticks, boards, build, c, skipped=[[], [1], []], initial=initial
+    )
+    assert result["right_leg"]["skipped_sequences"] == [1]
+    assert result["right_leg"]["completed_batches"] == 4
+    assert result["right_leg"]["recovery_limited_joint_ticks"] == 1
+    assert result["left_leg"]["completed_batches"] == 5
+    assert all(
+        row["target_units"] != 520 for row in rows if row["joint"] == "right_leg"
+    )
+    assert (
+        next(row for row in rows if row["joint"] == "right_leg")["target_units"] == 500
+    )
+
+
+def test_stale_joint_holds_require_a_real_recovery():
+    ticks, boards, build, c, initial = asynchronous_trace()
+    ticks[1]["hardware"]["buses"]["right_leg"]["position_time_s"][0] = 1.001
+    build.config["timing"]["max_position_age_s"]["right_leg"] = 0.02
+    d, writes = boards[1][1]
+    d["held"][1] = True
+    d["sent_units"][1] = 500
+    d["writes"] = 0
+    writes[1] = None
+    for i in range(2, 5):
+        ticks[i]["hardware"]["buses"]["right_leg"]["position_time_s"][0] = (
+            ticks[i]["time_s"] - 0.001
+        )
+    d2, writes2 = boards[1][2]
+    d2["writes"] = 1
+    writes2[1] = d2["finish_s"]
+    result, _ = walk.deliveries(
+        ticks, boards, build, c, skipped=[[], [], []], initial=initial
+    )
+    assert result["right_leg"]["held_joint_ticks"] == 1
+    d["held"][1] = False
+    with pytest.raises(ValueError, match="stale joint advanced"):
+        walk.deliveries(ticks, boards, build, c, skipped=[[], [], []], initial=initial)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "unexplained_gap",
+        "skip_and_send",
+        "unsafe_jump",
+        "phantom_write",
+        "held_with_write",
+    ],
+)
+def test_asynchronous_trace_rejects_invalid_dispatch(error):
+    ticks, boards, build, c, initial = asynchronous_trace()
+    skipped = [[], [], []]
+    d, writes = boards[1][1]
+    if error == "unexplained_gap":
+        boards[1].pop(1)
+    if error == "skip_and_send":
+        skipped[1].append(1)
+    if error == "unsafe_jump":
+        d["sent_units"][1] = 511
+    if error == "phantom_write":
+        d["writes"] = 0
+        writes[1] = None
+    if error == "held_with_write":
+        d["held"][1] = True
+    with pytest.raises(ValueError):
+        walk.deliveries(ticks, boards, build, c, skipped=skipped, initial=initial)

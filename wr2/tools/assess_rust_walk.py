@@ -162,24 +162,49 @@ def delivery_warnings(events, boards):
     return sorted(late.values(), key=lambda w: w["sequence"])
 
 
-def deliveries(ticks, boards, build, c):
-    """Account for changed writes only. A completed write is not a position reply."""
+def deliveries(ticks, boards, build, c, *, skipped=None, initial=None, partial=False):
+    """Verify each independent bus against requests, explicit skips and last sent targets."""
     require(len(boards) == 3, "Missing board trace")
     timeout = build.config["timing"]["command_timeout_s"]
+    if skipped is not None:
+        require(
+            len(skipped) == 3 and initial is not None and len(initial) == 19,
+            "Missing walk dispatch evidence",
+        )
+        step = round(c.max_target_step_rad / c.command_resolution_rad)
     result, samples = {}, []
-    for role, batches in zip(ROLES, boards, strict=True):
-        require(len(batches) == len(ticks), f"Incomplete batch log for {role}")
+    for b, (role, batches) in enumerate(zip(ROLES, boards, strict=True)):
+        omitted = [] if skipped is None else skipped[b]
+        seqs = [d["sequence"] for d, _ in batches]
+        require(
+            seqs == sorted(seqs) and sorted(seqs + omitted) == list(range(len(ticks))),
+            f"Incomplete batch log for {role}",
+        )
         motors = build.boards[role]
         indices = [c.actuator_names.index(m.name) for m in motors]
         delays = []
-        for i, (d, writes) in enumerate(batches):
+        previous = initial
+        last_submit = None
+        actions_by_joint = {j: [] for j in indices}
+        holds = limits = 0
+        last_finish = 0
+        for d, writes in batches:
+            i = d["sequence"]
+            if skipped is not None and last_submit is not None:
+                require(
+                    d["submit_s"] - last_submit < timeout,
+                    f"{role} dispatch gap reached watchdog at tick {i}",
+                )
+            last_submit = d["submit_s"]
             require(
-                d["sequence"] == ticks[i]["sequence"] == i
+                ticks[i]["sequence"] == i
                 and ticks[i]["time_s"] <= d["submit_s"] <= d["start_s"] <= d["finish_s"]
+                and last_finish <= d["start_s"]
                 and d["finish_s"] < d["submit_s"] + timeout,
                 f"{role} invalid delivery at tick {i}",
             )
-            written = [j for j, stamp in enumerate(writes) if stamp is not None]
+            last_finish = d["finish_s"]
+            written = {j for j, stamp in enumerate(writes) if stamp is not None}
             require(
                 len(writes) == 19
                 and len(written) == d["writes"]
@@ -189,27 +214,64 @@ def deliveries(ticks, boards, build, c):
                 ),
                 f"{role} invalid write timestamps at tick {i}",
             )
-            if i:
-                changed = {
-                    j
-                    for j in indices
-                    if ticks[i]["target_units"][j] != ticks[i - 1]["target_units"][j]
-                }
-                require(
-                    changed == set(written), f"{role} missing or extra move at tick {i}"
-                )
+            requested = ticks[i]["target_units"]
+            if skipped is None:
+                actual = requested
+            else:
+                actual, held = d["sent_units"], d["held"]
+                require(len(actual) == len(held) == 19, "Invalid dispatch record")
+                for local, j in enumerate(indices):
+                    require(
+                        type(held[j]) is bool and type(actual[j]) is int,
+                        f"{role} invalid joint result at tick {i}",
+                    )
+                    stamp = ticks[i]["hardware"]["buses"][role]["position_time_s"][
+                        local
+                    ]
+                    deadline = (
+                        stamp + build.config["timing"]["max_position_age_s"][role]
+                    )
+                    require(
+                        held[j] or d["start_s"] < deadline,
+                        f"{role} stale joint advanced at tick {i}",
+                    )
+                    safe = (
+                        previous[j]
+                        if held[j]
+                        else max(
+                            previous[j] - step, min(previous[j] + step, requested[j])
+                        )
+                    )
+                    require(
+                        actual[j] == safe, f"{role} unsafe applied target at tick {i}"
+                    )
+                    holds += int(held[j])
+                    limits += int(not held[j] and safe != requested[j])
+            if previous is not None:
+                changed = {j for j in indices if actual[j] != previous[j]}
+                require(changed == written, f"{role} missing or extra move at tick {i}")
+            for j in written:
+                actions_by_joint[j].append((writes[j], actual[j]))
+            previous = actual
             if ticks[i]["state"] == "walk" and written:
                 delays.append(d["finish_s"] - ticks[i]["time_s"])
+        if skipped is not None and not partial:
+            require(
+                batches
+                and ticks[-1]["time_s"] - last_submit < timeout
+                and all(previous[j] == ticks[-1]["target_units"][j] for j in indices),
+                f"{role} did not reach the final commanded stance",
+            )
         result[role] = dict(
+            completed_batches=len(batches),
+            skipped_sequences=omitted,
+            held_joint_ticks=holds,
+            recovery_limited_joint_ticks=limits,
             walk_batches_with_writes=len(delays),
             tick_to_last_write_ms=timing_ms(delays),
         )
         for j, (m, index) in enumerate(zip(motors, indices, strict=True)):
-            actions = [
-                (writes[index], ticks[i]["target_units"][index])
-                for i, (_, writes) in enumerate(batches)
-                if writes[index] is not None
-            ]
+            actions = actions_by_joint[index]
             stamps = [t for t, _ in actions]
             last = -1
             errors = []
@@ -254,15 +316,40 @@ def deliveries(ticks, boards, build, c):
     return result, samples
 
 
-def partial_delivery(report, ticks, boards, build, c, root):
+def partial_delivery(
+    report, ticks, boards, build, c, root, *, skipped=None, initial=None
+):
     report["last_completed_sequence"] = {
         role: batches[-1][0]["sequence"] if batches else None
         for role, batches in zip(ROLES, boards, strict=True)
     }
-    common = min(len(ticks), *(len(board) for board in boards))
+    # Stop at the first sequence with no known outcome on any board.
+    known = [
+        {d["sequence"] for d, _ in board}
+        | set(skipped[b] if skipped is not None else [])
+        for b, board in enumerate(boards)
+    ]
+    common = next(
+        (i for i in range(len(ticks)) if not all(i in seq for seq in known)), len(ticks)
+    )
     if common:
+        subset = [
+            [entry for entry in board if entry[0]["sequence"] < common]
+            for board in boards
+        ]
+        omissions = (
+            [[i for i in group if i < common] for group in skipped]
+            if skipped is not None
+            else None
+        )
         report["delivery"], encoders = deliveries(
-            ticks[:common], [board[:common] for board in boards], build, c
+            ticks[:common],
+            subset,
+            build,
+            c,
+            skipped=omissions,
+            initial=initial,
+            partial=True,
         )
         write_csv(root / "encoders.csv", encoders)
     report["analyzed_delivery_ticks"] = common
@@ -361,13 +448,15 @@ def faults(events, capture, released):
     elif not released:
         # Preserve mixed faults, e.g. a failed worker and a missing confirmation.
         if len(shutdown) == 1 and re.fullmatch(
-            r"TORQUE RELEASE UNVERIFIED on IDs \[[\d, ]+\]", shutdown[0]
+            r"TORQUE RELEASE UNVERIFIED on IDs \[[\d, ]+\](?:, TORQUE RELEASE UNVERIFIED on IDs \[[\d, ]+\])*",
+            shutdown[0],
         ):
             warnings = [shutdown.pop()]
         elif not any("TORQUE RELEASE UNVERIFIED" in e for e in shutdown):
             warnings.append("Torque release unverified. Support WR2 and cut power.")
     return dict(
         errors=errors,
+        motion_stop_reason=stopped["reason"] if stopped else None,
         motion_inhibited=bool(stopped and capture.get("arm_requested")),
         walk_warnings=walk_warnings,
         shutdown_errors=shutdown,
@@ -412,6 +501,10 @@ def assess(root):
     ticks = [e for e in events if e["event"] == "tick"]
     capture = load(traces / "capture.json")
     off = capture["bus"]["verified_off_s"]
+    dispatch = dict(
+        skipped=capture["bus"].get("skipped"),
+        initial=capture["bus"].get("initial_units"),
+    )
     released = (
         capture["release_verified"]
         and capture["verified_off"] == [True] * 19
@@ -422,6 +515,8 @@ def assess(root):
         passed=False,
         execution_passed=False,
         release_verified=released,
+        dropped_warnings=capture.get("dropped_warnings", 0),
+        imu_read_misses=capture.get("imu_read_misses", 0),
         **faults(events, capture, released),
         delivery_warnings=delivery_warnings(events, capture["bus"]["boards"]),
         voltage_warnings=[e for e in events if e["event"] == "voltage_warning"],
@@ -477,7 +572,9 @@ def assess(root):
         # A partially delivered last tick is common when one worker drops out.
         # Use only the commands with a completion record on every bus.
         try:
-            partial_delivery(report, ticks, capture["bus"]["boards"], build, c, root)
+            partial_delivery(
+                report, ticks, capture["bus"]["boards"], build, c, root, **dispatch
+            )
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             report["errors"].append(f"Partial delivery analysis failed ({exc})")
         return report
@@ -508,7 +605,23 @@ def assess(root):
     )
     report["preflight"] = recorded_preflight(traces, c, build)
     report["max_action_replay_error"] = verify_commands(ticks, bundle, build)
-    report["delivery"], encoders = deliveries(ticks, capture["bus"]["boards"], build, c)
+    if dispatch["skipped"] is not None:
+        for motors in build.boards.values():
+            for m in motors:
+                j = c.actuator_names.index(m.name)
+                require(
+                    dispatch["initial"][j]
+                    == m.safe_units(
+                        header["initial_target"][j],
+                        c.command_resolution_rad,
+                        c.lower_rad[j],
+                        c.upper_rad[j],
+                    ),
+                    f"Wrong arming position for {m.name}",
+                )
+    report["delivery"], encoders = deliveries(
+        ticks, capture["bus"]["boards"], build, c, **dispatch
+    )
     write_csv(root / "encoders.csv", encoders)
     require(
         samples

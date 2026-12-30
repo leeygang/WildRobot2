@@ -204,8 +204,10 @@ nominal voltage. Software watchdogs cannot protect against power loss, a
 stalled kernel driver or abrupt process termination.
 
 The [attended walk](../docs/design/rust_supported_walk.md#delivery-timing-during-the-attended-walk)
-waits for all boards before advancing to the next pose. A 40 ms delivery
-triggers a warning while the configured command watchdog remains active.
+publishes independently to each board. A busy board can miss a tick while
+the others continue. The firmware never receives a backlog of old targets.
+The worker limits each recovery step from its last completed send. The
+command watchdog and verified torque release remain active.
 
 ## Implementation and references
 

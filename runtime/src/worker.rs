@@ -22,6 +22,8 @@ pub struct Feedback {
     pub velocity_units_s: f64,
     pub misses: u32,
     pub recoveries: u32,
+    #[serde(skip)]
+    pub missed_position: bool,
     pub max_read_s: f64,
     pub writes: u64,
     pub health: [Option<u16>; 3],
@@ -39,8 +41,11 @@ impl Feedback {
             }
             self.position = Some(units);
             self.position_s = now;
+            self.recoveries += u32::from(self.missed_position);
+            self.missed_position = false;
         } else {
             self.misses += 1;
+            self.missed_position = true;
         }
         Ok(())
     }
@@ -64,11 +69,46 @@ pub struct Delivery {
 }
 
 #[derive(Clone, Copy)]
+pub struct WalkLimits {
+    pub fresh_until: [f64; 19],
+    pub expires: f64,
+    pub step: u16,
+}
+
+impl WalkLimits {
+    fn target(&self, i: usize, now: f64, requested: u16, sent: u16) -> (u16, bool) {
+        // An expired observation cannot authorize a new write. After skipping
+        // ticks, limit the step against this owner's last successful send.
+        if now >= self.fresh_until[i].min(self.expires) {
+            return (sent, true);
+        }
+        (
+            requested.clamp(
+                sent.saturating_sub(self.step),
+                sent.saturating_add(self.step),
+            ),
+            false,
+        )
+    }
+}
+
+// A skipped sequence or a held joint can make the actual bus target differ
+// from the actor request. Keep the original tick intact for policy replay.
+#[derive(Serialize)]
+struct WalkDelivery {
+    #[serde(flatten)]
+    delivery: Delivery,
+    sent_units: [Option<u16>; 19],
+    held: [bool; 19],
+}
+
+#[derive(Clone, Copy)]
 struct Batch {
     units: Units,
     sequence: u64,
     submitted: f64,
     arm: bool,
+    walk: Option<WalkLimits>,
     // Only the fixture test can request a resend of an unchanged hold.
     retry: Option<[bool; 19]>,
 }
@@ -78,20 +118,41 @@ struct Slot {
     started: Option<f64>,
     supported_walk: bool,
     completed: Option<Delivery>,
-    // One batch can complete between successive snapshots. Preserve every
-    // completion, including the final one, for the bounded walking test.
-    trace: Vec<(Delivery, [Option<f64>; 19])>,
+    trace: Vec<(WalkDelivery, [Option<f64>; 19])>,
+    skipped: Vec<u64>,
+    busy_warned: bool,
     armed_at: Option<f64>,
     last_submit: Option<f64>,
 }
 impl Slot {
+    // Never replay a backlog. Replace an unstarted target, but leave an
+    // in-flight batch alone and take the next control tick after it finishes.
+    fn offer(&mut self, batch: Batch) -> Option<u64> {
+        let skipped = if self.started.is_some() {
+            Some(batch.sequence)
+        } else {
+            self.pending.replace(batch).map(|old| old.sequence)
+        };
+        if let Some(sequence) = skipped {
+            self.skipped.push(sequence);
+            // A replacement must not refresh the oldest outstanding deadline.
+            if !self.busy_warned {
+                self.busy_warned = true;
+                return Some(sequence);
+            }
+        } else {
+            self.last_submit = Some(batch.submitted);
+            self.busy_warned = false;
+        }
+        None
+    }
+
     fn check(&self, now: f64, timeout: f64) -> Result<()> {
         if let Some(t) = self
             .started
             .or_else(|| self.pending.filter(|b| !b.arm).map(|b| b.submitted))
         {
-            // The attended walk waits for each sequence before issuing another.
-            // Other owners can queue commands and keep the two-period hard bound.
+            // Superseding an unsent walk target never extends last_submit.
             if self.supported_walk {
                 ensure!(
                     now < t + timeout,
@@ -114,6 +175,7 @@ impl Slot {
 #[derive(Default)]
 struct Hub {
     readings: [Feedback; 19],
+    initial_units: Option<Units>,
     released: [bool; 19],
     off_s: [Option<f64>; 19],
     slots: [Slot; 3],
@@ -412,8 +474,10 @@ impl Workers {
                 sequence: 0,
                 submitted: s.now(),
                 arm: true,
+                walk: None,
                 retry: None,
             };
+            h.initial_units = Some(units);
             for slot in &mut h.slots {
                 slot.pending = Some(batch);
             }
@@ -435,8 +499,8 @@ impl Workers {
         }
     }
 
-    pub fn submit(&self, units: Units, expires: f64) -> Result<u64> {
-        self.post(units, expires, None)
+    pub fn submit(&self, units: Units, expires: f64, walk: Option<WalkLimits>) -> Result<u64> {
+        self.post(units, expires, None, walk)
     }
 
     pub fn fixture_batch(
@@ -445,7 +509,7 @@ impl Workers {
         expires: f64,
         retry: [bool; 19],
     ) -> Result<[Delivery; 3]> {
-        let sequence = self.post(units, expires, Some(retry))?;
+        let sequence = self.post(units, expires, Some(retry), None)?;
         // Wait before the next submission so even a skipped write has one
         // unambiguous completion record. Never hold the lock during I/O.
         self.drain()?;
@@ -471,6 +535,7 @@ impl Workers {
         for slot in &mut h.slots {
             slot.supported_walk = true;
             slot.trace = Vec::with_capacity(ticks);
+            slot.skipped = Vec::with_capacity(ticks);
         }
     }
 
@@ -478,38 +543,72 @@ impl Workers {
         let h = self.shared.lock();
         serde_json::json!({
             "worker_fault":h.fault,
+            "initial_units":h.initial_units,
+            "skipped":std::array::from_fn::<_,3,_>(|b| &h.slots[b].skipped),
             "verified_off_s":h.off_s,
             "boards":std::array::from_fn::<_,3,_>(|b| &h.slots[b].trace)
         })
     }
 
-    fn post(&self, units: Units, expires: f64, retry: Option<[bool; 19]>) -> Result<u64> {
+    fn post(
+        &self,
+        units: Units,
+        expires: f64,
+        retry: Option<[bool; 19]>,
+        walk: Option<WalkLimits>,
+    ) -> Result<u64> {
         let s = &self.shared;
         loop {
             {
                 let mut h = s.lock();
                 let now = s.now();
                 h.check(now, s.timeout)?;
-                ensure!(
-                    !s.stopped() && now < expires,
-                    "submission deadline expired or stopped"
-                );
+                ensure!(!s.stopped(), "submission deadline expired or stopped");
                 ensure!(
                     h.slots.iter().all(|v| v.armed_at.is_some()),
                     "cannot submit before arming"
                 );
+                if walk.is_some() && now >= expires {
+                    // Inference finished after the shared observation expired.
+                    // Retire this policy output without publishing or renewing a watchdog.
+                    let sequence = h.sequence;
+                    for slot in &mut h.slots {
+                        slot.skipped.push(sequence);
+                    }
+                    h.sequence += 1;
+                    if let Some(emit) = &h.walk_events {
+                        emit(
+                            serde_json::json!({"event":"walk_warning","kind":"expired_input",
+                            "sequence":sequence,"time_s":now,
+                            "reason":format!("Skipped sequence {sequence}. Observation expired during inference.")}),
+                        )?;
+                    }
+                    return Ok(sequence);
+                }
+                ensure!(now < expires, "submission deadline expired or stopped");
                 // Publish all three slots together. No owner can see a partially posted tick.
-                if h.slots.iter().all(|v| v.pending.is_none()) {
+                if walk.is_some() || h.slots.iter().all(|v| v.pending.is_none()) {
                     let batch = Batch {
                         units,
                         submitted: now,
                         sequence: h.sequence,
                         arm: false,
                         retry,
+                        walk,
                     };
-                    for slot in &mut h.slots {
-                        slot.pending = Some(batch);
-                        slot.last_submit = Some(now);
+                    for b in 0..3 {
+                        if walk.is_some() {
+                            if let Some(sequence) = h.slots[b].offer(batch)
+                                && let Some(emit) = &h.walk_events
+                            {
+                                emit(serde_json::json!({"event":"walk_warning","kind":"bus_busy",
+                                    "bus":ROLES[b],"sequence":sequence,"time_s":now,
+                                    "reason":format!("{} busy. Skipped sequence {sequence} on this bus only.", ROLES[b])}))?;
+                            }
+                        } else {
+                            h.slots[b].pending = Some(batch);
+                            h.slots[b].last_submit = Some(now);
+                        }
                     }
                     h.sequence += 1;
                     return Ok(batch.sequence);
@@ -589,7 +688,12 @@ fn startup_loaded(bus: &mut impl Bus, m: &Motor, startup: Startup) -> Result<boo
     if startup == Startup::ReadOnly {
         return Ok(false);
     }
-    match bus.read_field(m.id, 32)? {
+    let status = if startup == Startup::Attended {
+        crate::htd::startup_read(|| bus.read_field(m.id, 32))?
+    } else {
+        bus.read_field(m.id, 32)?
+    };
+    match status {
         Some(0) => Ok(false),
         Some(1) if startup.attended() => Ok(true),
         Some(1) => anyhow::bail!("expected torque off on ID {}", m.id),
@@ -671,14 +775,29 @@ fn poll(
     m: Motor,
     field: Option<usize>,
     misses: &mut usize,
+    priority: f64,
 ) -> Result<bool> {
-    let f = s.lock().readings[m.index];
+    let (f, walking) = {
+        let h = s.lock();
+        (
+            h.readings[m.index],
+            h.slots[b].supported_walk && h.slots[b].armed_at.is_some(),
+        )
+    };
     let (cmd, cached) = if let Some(k) = field {
         (HEALTH[k], f.health[k].map(|_| f.health_s[k]))
     } else {
         (POSITION, f.position.map(|_| f.position_s))
     };
-    let attempts = if cached.is_some_and(|stamp| s.now() - stamp <= 0.2) {
+    let attempts = if walking {
+        // One extra encoder read before expiry. Temperature/torque polls
+        // normally run only once per second and should not consume four windows.
+        if field.is_none() && cached.is_some_and(|stamp| s.now() - stamp >= priority) {
+            2
+        } else {
+            1
+        }
+    } else if cached.is_some_and(|stamp| s.now() - stamp <= 0.2) {
         1
     } else {
         4
@@ -688,7 +807,19 @@ fn poll(
             return Ok(false);
         }
         let begin = s.now();
-        let value = bus.read_field(m.id, cmd)?;
+        let value = match bus.read_field(m.id, cmd) {
+            Err(e) if walking && crate::transient_io(&e) => {
+                if let Some(emit) = &s.lock().walk_events {
+                    emit(
+                        serde_json::json!({"event":"walk_warning","kind":"read_io","bus":ROLES[b],
+                        "id":m.id,"command":cmd,"time_s":s.now(),
+                        "reason":format!("{} ID {} read missed: {e:#}", ROLES[b], m.id)}),
+                    )?;
+                }
+                None
+            }
+            result => result?,
+        };
         let now = s.now();
         let mut h = s.lock();
         let f = &mut h.readings[m.index];
@@ -697,9 +828,6 @@ fn poll(
         } else {
             f.position(value, now)?;
             f.max_read_s = f.max_read_s.max(now - begin);
-            if value.is_some() && *misses > 0 {
-                f.recoveries += 1;
-            }
         }
         *misses += usize::from(value.is_none());
         if value.is_some() || *misses >= attempts {
@@ -724,6 +852,7 @@ fn owner(
     let mut touched = false;
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
         let mut sent: [Option<u16>; 19] = [None; 19];
+        let mut unsent_since = [None; 19];
         let (mut cursor, mut field, mut skips) = (0, 0, 0);
         let mut next_health = 0.;
         let (mut encoder_misses, mut health_misses) = (0, 0);
@@ -740,11 +869,12 @@ fn owner(
                 let start = s.now();
                 let mut writes = 0;
                 let mut written = [None; 19];
+                let mut held = [false; 19];
                 for m in motors {
                     if s.stopped() {
                         return Ok(());
                     }
-                    let units = batch.units[m.index];
+                    let mut units = batch.units[m.index];
                     if batch.arm {
                         ensure!(
                             s.now() - batch.submitted < s.timeout,
@@ -753,6 +883,10 @@ fn owner(
                         );
                     } else {
                         s.lock().slots[b].check(s.now(), s.timeout)?;
+                    }
+                    if let Some(limits) = &batch.walk {
+                        let last = sent[m.index].context("missing armed target")?;
+                        (units, held[m.index]) = limits.target(m.index, s.now(), units, last);
                     }
                     let resend = batch.retry.is_some_and(|retry| retry[m.index]);
                     if batch.retry.is_some() {
@@ -770,11 +904,30 @@ fn owner(
                     }
                     if batch.arm || resend || sent[m.index] != Some(units) {
                         touched = true;
-                        bus.move_to(m.id, units)?;
+                        if let Err(error) = bus.move_to(m.id, units) {
+                            if batch.walk.is_none() || !error.is::<crate::htd::Unsent>() {
+                                return Err(error);
+                            }
+                            // A dropped write holds this joint only. Use a fresh
+                            // request on the next cycle and never replay a move.
+                            held[m.index] = true;
+                            let now = s.now();
+                            let since = unsent_since[m.index].get_or_insert(now);
+                            ensure!(now - *since < s.timeout, "persistent write failure on ID {}", m.id);
+                            if let Some(emit) = &s.lock().walk_events {
+                                emit(serde_json::json!({"event":"walk_warning","kind":"write_missed",
+                                    "bus":ROLES[b],"id":m.id,"sequence":batch.sequence,"time_s":now,
+                                    "reason":format!("{} ID {} held, write not accepted: {error:#}",ROLES[b],m.id)}))?;
+                            }
+                            continue;
+                        }
                         written[m.index] = Some(s.now());
                         s.lock().readings[m.index].writes += 1;
                         sent[m.index] = Some(units);
                         writes += 1;
+                    }
+                    if !held[m.index] {
+                        unsent_since[m.index] = None;
                     }
                     if batch.arm {
                         ensure!(
@@ -798,6 +951,12 @@ fn owner(
                     slot.armed_at = Some(now);
                 } else {
                     slot.started = None;
+                    // Once the replacement actually completed, the old pending
+                    // sequence is no longer outstanding. Preserve the real submit
+                    // time, never grant another timeout from the finish time.
+                    if batch.walk.is_some() {
+                        slot.last_submit = Some(batch.submitted);
+                    }
                     let d = Delivery {
                         sequence: batch.sequence,
                         submit_s: batch.submitted,
@@ -807,15 +966,20 @@ fn owner(
                     };
                     slot.completed = Some(d);
                     if slot.trace.len() < slot.trace.capacity() {
-                        slot.trace.push((d, written));
+                        slot.trace.push((WalkDelivery { delivery: d, sent_units: sent, held }, written));
+                    }
+                    if now - batch.submitted >= 2. * PERIOD && let Some(emit) = &h.walk_events {
+                        emit(serde_json::json!({"event":"delivery_warning","bus":ROLES[b],
+                            "sequence":batch.sequence,"age_ms":(now-batch.submitted)*1000.,
+                            "completed":true,"time_s":now}))?;
                     }
                 }
-                if slot.pending.is_some() {
+                if h.slots[b].pending.is_some() {
                     continue;
                 }
             }
             let m = motors[cursor];
-            if !poll(&mut bus, s, b, m, None, &mut encoder_misses)? {
+            if !poll(&mut bus, s, b, m, None, &mut encoder_misses, priority)? {
                 continue;
             }
             let now = s.now();
@@ -838,7 +1002,7 @@ fn owner(
             if poll_health && !s.stopped() {
                 let m = motors[field / 3];
                 let k = field % 3;
-                if !poll(&mut bus, s, b, m, Some(k), &mut health_misses)? {
+                if !poll(&mut bus, s, b, m, Some(k), &mut health_misses, priority)? {
                     continue;
                 }
                 let now = s.now();
@@ -872,6 +1036,7 @@ mod tests {
         assert_eq!(f.position_s, 1.);
         assert_eq!(f.misses, 1);
         f.position(Some(518), 1.05)?;
+        assert_eq!(f.recoveries, 1);
         assert!((f.velocity_units_s + 40.).abs() < 1e-6);
         f.health(1, Some(12000), 1.);
         f.health(1, None, 1.05);
@@ -955,6 +1120,7 @@ mod tests {
                 units: [0; 19],
                 submitted: 0.02,
                 arm: false,
+                walk: None,
                 sequence: 1,
                 retry: None,
             }),
@@ -976,9 +1142,14 @@ mod tests {
         fail_arm: bool,
         silent: bool,
         stuck_on: bool,
+        fail_read: Option<std::io::ErrorKind>,
+        drop_move: bool,
     }
     impl Bus for TestBus {
         fn read_field(&mut self, id: u8, cmd: u8) -> Result<Option<u16>> {
+            if let Some(kind) = self.fail_read.take() {
+                return Err(std::io::Error::from(kind).into());
+            }
             if cmd == ID_READ {
                 self.events.lock().unwrap().push((id, cmd));
                 return Ok((!self.silent).then_some(id.into()));
@@ -992,8 +1163,12 @@ mod tests {
             }
             Ok(Some(if cmd == POSITION { 500 } else { 0 }))
         }
-        fn move_to(&mut self, id: u8, _: u16) -> Result<()> {
+        fn move_to(&mut self, id: u8, units: u16) -> Result<()> {
             self.events.lock().unwrap().push((id, 1));
+            if self.drop_move && units != 500 {
+                self.drop_move = false;
+                return Err(anyhow::anyhow!("would block").context(crate::htd::Unsent));
+            }
 
             Ok(())
         }
@@ -1014,6 +1189,8 @@ mod tests {
             fail_arm: false,
             silent: false,
             stuck_on: false,
+            fail_read: None,
+            drop_move: false,
         }
     }
     fn motors() -> [Motor; 2] {
@@ -1033,6 +1210,123 @@ mod tests {
             origin: Instant::now(),
             timeout: 0.1,
         }
+    }
+
+    fn walk_limits() -> WalkLimits {
+        WalkLimits {
+            fresh_until: [10.; 19],
+            expires: 10.,
+            step: 27,
+        }
+    }
+
+    #[test]
+    fn blocked_bus_does_not_queue_catch_up_or_block_peers() -> Result<()> {
+        let mut w = Workers {
+            shared: shared(),
+            threads: vec![],
+            startup_findings: vec![],
+        };
+        w.shared.timeout = 1.;
+        w.begin_supported_walk(8, Box::new(|_| Ok(())));
+        for slot in &mut w.shared.lock().slots {
+            slot.armed_at = Some(0.);
+        }
+        w.submit([500; 19], 10., Some(walk_limits()))?;
+        let oldest = {
+            let mut h = w.shared.lock();
+            h.slots[0].pending.take(); // left is already free
+            h.slots[1].pending.take();
+            h.slots[1].started = Some(0.); // right is still transmitting
+            h.slots[2].last_submit // upper is still reading
+        };
+        w.submit([510; 19], 10., Some(walk_limits()))?;
+        {
+            let h = w.shared.lock();
+            assert_eq!(h.slots[0].pending.unwrap().sequence, 1);
+            assert!(h.slots[1].pending.is_none());
+            assert_eq!(h.slots[1].skipped, [1]);
+            assert_eq!(h.slots[2].pending.unwrap().sequence, 1);
+            assert_eq!(h.slots[2].skipped, [0]);
+            assert_eq!(h.slots[2].last_submit, oldest);
+            assert!(h.slots[2].check(oldest.unwrap() + 1.01, 1.).is_err());
+        }
+        w.submit([520; 19], 0., Some(walk_limits()))?;
+        assert!(
+            w.shared
+                .lock()
+                .slots
+                .iter()
+                .all(|s| s.skipped.last() == Some(&2))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_timeout_uses_the_cache_but_disconnect_is_a_fault() -> Result<()> {
+        let mut bus = bus();
+        let s = shared();
+        {
+            let mut h = s.lock();
+            h.slots[0].supported_walk = true;
+            h.slots[0].armed_at = Some(0.);
+            h.readings[0].position(Some(491), 0.)?;
+        }
+        let mut misses = 0;
+        let mut read = |bus: &mut TestBus| poll(bus, &s, 0, motors()[0], None, &mut misses, 1.);
+        bus.fail_read = Some(std::io::ErrorKind::TimedOut);
+        assert!(read(&mut bus)?);
+        assert_eq!(s.lock().readings[0].position, Some(491));
+        assert_eq!(s.lock().readings[0].position_s, 0.);
+        assert!(!s.stopped());
+        assert!(read(&mut bus)?);
+        assert_eq!(s.lock().readings[0].recoveries, 1);
+        bus.fail_read = Some(std::io::ErrorKind::BrokenPipe);
+        assert!(read(&mut bus).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn held_joints_resume_from_last_send_and_other_joints_continue() -> Result<()> {
+        let mut w = Workers {
+            shared: shared(),
+            threads: vec![],
+            startup_findings: vec![],
+        };
+        w.shared.timeout = 1.;
+        w.begin_supported_walk(4, Box::new(|_| Ok(())));
+        for b in 0..3 {
+            let mut dev = bus();
+            dev.drop_move = b == 1;
+            let state = w.shared.clone();
+            let mut group = motors();
+            for m in &mut group {
+                m.index += 2 * b;
+            }
+            w.threads.push(thread::spawn(move || {
+                owner(dev, &state, b, &group, 1., 0.07)
+            }));
+        }
+        w.arm([500; 19])?;
+        let mut limits = walk_limits();
+        limits.fresh_until[0] = 0.;
+        w.submit([527; 19], 10., Some(limits))?;
+        w.drain()?;
+        w.submit([554; 19], 10., Some(walk_limits()))?;
+        w.drain()?;
+        w.close()?;
+        let h = w.shared.lock();
+        for b in [0, 1] {
+            let first = &h.slots[b].trace[0];
+            let i = 2 * b;
+            assert!(first.0.held[i]);
+            assert_eq!(first.0.sent_units[i], Some(500));
+            assert_eq!(first.1[i], None);
+            assert_eq!(first.0.sent_units[i + 1], Some(527));
+            assert_eq!(h.slots[b].trace[1].0.sent_units[i], Some(527));
+        }
+        assert_eq!(h.slots[2].trace[1].0.sent_units[4], Some(554));
+        Ok(())
     }
 
     #[test]
@@ -1142,7 +1436,7 @@ mod tests {
         let mut bus = bus();
         bus.silent = true;
         assert!(startup_loaded(&mut bus, &motors()[0], Startup::Attended).is_err());
-        assert_eq!(*bus.events.lock().unwrap(), [(10, 32)]);
+        assert_eq!(*bus.events.lock().unwrap(), [(10, 32), (10, 32)]);
     }
 
     #[test]
@@ -1177,6 +1471,7 @@ mod tests {
             units: [500; 19],
             submitted: 0.,
             arm: true,
+            walk: None,
             sequence: 0,
             retry: None,
         });
@@ -1200,6 +1495,7 @@ mod tests {
             units: [500; 19],
             submitted: 0.,
             arm: true,
+            walk: None,
             sequence: 0,
             retry: None,
         });

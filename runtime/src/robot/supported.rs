@@ -31,6 +31,7 @@ pub struct WalkMonitor {
     last_voltage: [Option<f64>; 19],
     waiting_since: Option<f64>,
     warned_limit: [bool; 19],
+    held: [bool; 19],
 }
 
 impl WalkMonitor {
@@ -63,32 +64,16 @@ impl WalkMonitor {
         Ok(())
     }
 
-    // Never advance the policy or post another command using a late sample.
-    // Workers continue polling and enforce the original submission watchdog.
-    pub fn read(
-        &mut self,
-        mut snapshot: impl FnMut() -> Result<Snapshot>,
-        h: &Hardware,
-        c: &Contract,
-        mut emit: impl FnMut(Value) -> Result<()>,
-    ) -> Result<Snapshot> {
-        loop {
-            let feedback = snapshot()?;
-            if self.check(&feedback, h, c, &mut emit)? {
-                return Ok(feedback);
-            }
-            std::thread::sleep(std::time::Duration::from_micros(500));
-        }
-    }
-
-    fn check(
+    // A delayed bus never gates the next tick. Only a missing common
+    // observation requests a hold, and no serial I/O runs on this thread.
+    pub fn check(
         &mut self,
         feedback: &Snapshot,
         h: &Hardware,
         c: &Contract,
         mut emit: impl FnMut(Value) -> Result<()>,
     ) -> Result<bool> {
-        let delay = super::feedback_delay(feedback, Some(h), c, true, false)?;
+        let delay = super::feedback_delay(feedback, Some(h), c, true, false, true)?;
         let data = feedback
             .hardware
             .as_ref()
@@ -114,6 +99,20 @@ impl WalkMonitor {
         for (bus, motors) in ROLES.iter().zip(&h.buses) {
             for m in motors {
                 let f = &data.servos[m.index];
+                let stale = now - f.position_s > h.timing.max_position_age_s[*bus];
+                if stale != self.held[m.index] {
+                    self.held[m.index] = stale;
+                    let action = if stale {
+                        "holding last target"
+                    } else {
+                        "feedback recovered"
+                    };
+                    emit(
+                        json!({"event":"walk_warning","kind":"encoder_hold","bus":bus,
+                        "id":m.id,"held":stale,"time_s":now,"age_ms":(now-f.position_s)*1000.,
+                        "reason":format!("{bus} ID {} {action}.",m.id)}),
+                    )?;
+                }
                 let stamp = f.health_s[1];
                 if self.last_voltage[m.index] == Some(stamp) {
                     continue;
@@ -139,57 +138,6 @@ impl WalkMonitor {
             }
         }
         Ok(self.waiting_since.is_none())
-    }
-}
-
-// Wait outside the next tick's read/inference budget. Keep checking live
-// feedback while the owners finish, and never queue another pose behind it.
-pub fn wait_for_delivery(
-    mut snapshot: impl FnMut() -> Result<Snapshot>,
-    sequence: u64,
-    submitted: f64,
-    h: &Hardware,
-    c: &Contract,
-    monitor: &mut WalkMonitor,
-    mut emit: impl FnMut(Value) -> Result<()>,
-) -> Result<()> {
-    let mut warned = [false; 3];
-    loop {
-        let feedback = snapshot()?;
-        let fresh = monitor.check(&feedback, h, c, &mut emit)?;
-        let boards = feedback.hardware.context("missing bus feedback")?.delivery;
-        // Publication is atomic. A finished peer has the exact submission time
-        // even if the delayed board has yet to return a completion record.
-        let posted = boards
-            .iter()
-            .flatten()
-            .find(|d| d.sequence == sequence)
-            .map_or(submitted, |d| d.submit_s);
-        let mut complete = true;
-        for (b, delivery) in boards.iter().enumerate() {
-            ensure!(
-                delivery.is_none_or(|d| d.sequence <= sequence),
-                "unexpected delivery sequence"
-            );
-            let done = delivery.filter(|d| d.sequence == sequence);
-            complete &= done.is_some();
-            let end = done.map_or(feedback.observation_time_s, |d| d.finish_s);
-            if !warned[b] && end >= posted + 2. * PERIOD {
-                emit(json!({"event":"delivery_warning","bus":ROLES[b],
-                    "sequence":sequence,"age_ms":(end-posted)*1000.,"completed":done.is_some(),
-                    "time_s":feedback.observation_time_s}))?;
-                warned[b] = true;
-            }
-            ensure!(
-                end < posted + h.timing.command_timeout_s,
-                "{} command watchdog expired",
-                ROLES[b]
-            );
-        }
-        if complete && fresh {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_micros(500));
     }
 }
 
@@ -245,24 +193,29 @@ impl Stationary {
             .iter()
             .map(|g| g * g)
             .sum::<f32>();
-        for m in h.buses.iter().flatten() {
-            let j = m.index;
-            let f = servos[j];
-            if f.position_s > self.stamp[j] {
-                self.stamp[j] = f.position_s;
-                self.error[j][self.seen[j] % 3] =
-                    f.position.context("missing encoder")?.abs_diff(units[j]);
-                self.seen[j] += 1;
-            }
-            if i + 1 == end {
-                let limit = if LEGS.contains(&j) { 15 } else { 5 };
-                let mut errors = self.error[j];
-                errors.sort_unstable();
-                ensure!(
-                    self.seen[j] >= 3 && errors[1] <= limit && errors[2] <= 15,
-                    "ID {} did not settle before tick {end}, errors {errors:?} units",
-                    m.id
-                );
+        for (role, motors) in ROLES.iter().zip(&h.buses) {
+            for m in motors {
+                let j = m.index;
+                let f = servos[j];
+                if f.position_s > self.stamp[j]
+                    && feedback.observation_time_s - f.position_s
+                        <= h.timing.max_position_age_s[*role]
+                {
+                    self.stamp[j] = f.position_s;
+                    self.error[j][self.seen[j] % 3] =
+                        f.position.context("missing encoder")?.abs_diff(units[j]);
+                    self.seen[j] += 1;
+                }
+                if i + 1 == end {
+                    let limit = if LEGS.contains(&j) { 15 } else { 5 };
+                    let mut errors = self.error[j];
+                    errors.sort_unstable();
+                    ensure!(
+                        self.seen[j] >= 3 && errors[1] <= limit && errors[2] <= 15,
+                        "ID {} did not settle before tick {end}, errors {errors:?} units",
+                        m.id
+                    );
+                }
             }
         }
         if i + 1 == end {
@@ -284,40 +237,46 @@ mod tests {
     use crate::worker::Delivery;
 
     #[test]
-    fn delayed_feedback_warns_once_and_only_returns_the_fresh_sample() -> Result<()> {
+    fn one_late_joint_per_bus_does_not_pause_the_actor() -> Result<()> {
         let (c, mut h, fresh) = setup();
         h.timing
             .max_position_age_s
             .insert("upper_body".into(), 0.25);
-        for source in ["right_leg", "upper_body", "imu"] {
+        let mut late = fresh;
+        let d = late.hardware.as_mut().unwrap();
+        d.servos[17].position_s = 9.89972;
+        d.servos[0].position_s = 9.749;
+        let mut monitor = WalkMonitor::default();
+        let mut warnings = vec![];
+        for sample in [late, late, fresh] {
+            assert!(monitor.check(&sample, &h, &c, |v| {
+                warnings.push(v);
+                Ok(())
+            })?);
+        }
+        assert_eq!(warnings.len(), 4);
+        assert!(warnings.iter().all(|w| w["kind"] == "encoder_hold"));
+        assert_eq!(warnings[0]["held"], true);
+        assert_eq!(warnings[2]["held"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn common_feedback_loss_yields_until_fresh_without_polling() -> Result<()> {
+        let (c, h, fresh) = setup();
+        for imu in [true, false] {
             let mut late = fresh;
             let d = late.hardware.as_mut().unwrap();
-            match source {
-                "right_leg" => d.servos[17].position_s = 9.89972,
-                "upper_body" => d.servos[0].position_s = 9.749,
-                _ => d.imu.gyro_s = 9.949,
+            if imu {
+                d.imu.gyro_s = 9.949;
+            } else {
+                d.servos[17].position_s = 9.89;
+                d.servos[18].position_s = 9.89;
             }
-            let mut samples = [late, late, fresh].into_iter();
-            let mut warnings = Vec::new();
-            WalkMonitor::default().read(
-                || samples.next().context("missed recovery"),
-                &h,
-                &c,
-                |event| {
-                    warnings.push(event);
-                    Ok(())
-                },
-            )?;
-            assert!(samples.next().is_none());
-            assert_eq!(warnings.len(), 1);
-            assert_eq!(warnings[0]["kind"], "feedback");
-            assert!(
-                warnings[0]["reason"]
-                    .as_str()
-                    .unwrap()
-                    .to_lowercase()
-                    .contains(source)
-            );
+            let mut monitor = WalkMonitor::default();
+            assert!(!monitor.check(&late, &h, &c, |_| Ok(()))?);
+            assert!(!monitor.check(&late, &h, &c, |_| panic!("duplicate"))?);
+            assert!(monitor.check(&fresh, &h, &c, |_| Ok(()))?);
         }
         Ok(())
     }
@@ -327,7 +286,7 @@ mod tests {
         let (c, h, mut s) = setup();
         s.hardware.as_mut().unwrap().servos[17].position_s = 9.89972;
         let mut monitor = WalkMonitor::default();
-        assert!(!monitor.check(&s, &h, &c, |_| Ok(()))?);
+        assert!(monitor.check(&s, &h, &c, |_| Ok(()))?);
         for (field, value, reason) in [(0, 80, "overtemperature"), (2, 0, "unexpected torque")] {
             let mut bad = s;
             bad.hardware.as_mut().unwrap().servos[18].health[field] = Some(value);
@@ -336,44 +295,7 @@ mod tests {
         }
         s.observation_time_s += h.timing.command_timeout_s;
         let err = monitor.check(&s, &h, &c, |_| Ok(())).unwrap_err();
-        assert!(err.to_string().contains("watchdog"));
-        Ok(())
-    }
-
-    #[test]
-    fn completed_batch_still_waits_for_the_late_ankle() -> Result<()> {
-        let (c, h, mut s) = setup();
-        s.hardware.as_mut().unwrap().delivery = [Some(Delivery {
-            sequence: 602,
-            submit_s: 9.969,
-            start_s: 9.970,
-            finish_s: 9.998,
-            writes: 6,
-        }); 3];
-        let mut late = s;
-        late.hardware.as_mut().unwrap().servos[17].position_s = 9.89972;
-        let mut samples = [late, s].into_iter();
-        let mut warnings = vec![];
-        wait_for_delivery(
-            || samples.next().context("missed recovery"),
-            602,
-            9.969,
-            &h,
-            &c,
-            &mut WalkMonitor::default(),
-            |event| {
-                warnings.push(event);
-                Ok(())
-            },
-        )?;
-        assert!(samples.next().is_none());
-        assert_eq!(warnings.len(), 1);
-        assert!(
-            warnings[0]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("100.28 ms")
-        );
+        assert!(err.to_string().contains("sustained encoder loss"));
         Ok(())
     }
 
@@ -397,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn knee_dip_warns_once_per_reading_during_walk_and_delivery_wait() -> Result<()> {
+    fn knee_dip_warns_once_per_reading_during_walk() -> Result<()> {
         let (c, mut h, mut s) = setup();
         let knee = &mut h.buses[1][3];
         knee.id = 23;
@@ -415,18 +337,10 @@ mod tests {
         }); 3];
         let mut monitor = WalkMonitor::default();
         let mut events = Vec::new();
-        wait_for_delivery(
-            || Ok(s),
-            605,
-            9.98,
-            &h,
-            &c,
-            &mut monitor,
-            |v| {
-                events.push(v);
-                Ok(())
-            },
-        )?;
+        monitor.check(&s, &h, &c, |v| {
+            events.push(v);
+            Ok(())
+        })?;
         monitor.check(&s, &h, &c, |_| panic!("duplicate warning"))?;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["id"], 23);
@@ -476,78 +390,6 @@ mod tests {
             .check(&s, &h, &c, |_| Ok(()))
             .unwrap_err();
         assert!(err.to_string().contains("unexpected torque"));
-    }
-
-    #[test]
-    fn walk_warns_once_and_resumes_after_right_leg_completes() -> Result<()> {
-        let (c, h, mut snapshot) = setup();
-        let batch = Delivery {
-            sequence: 601,
-            submit_s: 10.,
-            start_s: 10.001,
-            finish_s: 10.005,
-            writes: 6,
-        };
-        let mut times = [10.02, 10.040124, 10.042, 10.046].into_iter();
-        let mut events = vec![];
-        wait_for_delivery(
-            || {
-                let now = times.next().context("waited beyond recovery")?;
-                snapshot.observation_time_s = now;
-                let d = snapshot.hardware.as_mut().unwrap();
-                d.imu.quaternion_s = now;
-                d.imu.gyro_s = now;
-                let right = if now < 10.045 {
-                    Delivery {
-                        sequence: 600,
-                        ..batch
-                    }
-                } else {
-                    Delivery {
-                        finish_s: 10.045,
-                        ..batch
-                    }
-                };
-                d.delivery = [Some(batch), Some(right), Some(batch)];
-                Ok(snapshot)
-            },
-            601,
-            10.0002,
-            &h,
-            &c,
-            &mut WalkMonitor::default(),
-            |e| {
-                events.push(e);
-                Ok(())
-            },
-        )?;
-        assert_eq!(times.next(), None);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["bus"], "right_leg");
-        assert_eq!(events[0]["sequence"], 601);
-        assert!((events[0]["age_ms"].as_f64().unwrap() - 40.124).abs() < 1e-6);
-        Ok(())
-    }
-
-    #[test]
-    fn waiting_keeps_the_watchdog_and_live_feedback_checks() {
-        let (c, h, mut snapshot) = setup();
-        let wait = |s| {
-            wait_for_delivery(
-                || Ok(s),
-                0,
-                9.9,
-                &h,
-                &c,
-                &mut WalkMonitor::default(),
-                |_| Ok(()),
-            )
-            .unwrap_err()
-            .to_string()
-        };
-        assert!(wait(snapshot).contains("watchdog"));
-        snapshot.hardware.as_mut().unwrap().servos[13].health[2] = Some(0);
-        assert!(wait(snapshot).contains("unexpected torque"));
     }
 
     #[test]
@@ -705,8 +547,8 @@ pub fn run(
             &mut w,
             &json!({"actor_manifest":MANIFEST,"time_s":origin.elapsed().as_secs_f64(),
             "error":result.as_ref().err().map(|e|format!("{e:#}")),"arm_requested":attempted,
-            "release_verified":released,"verified_off":off,"bus":bus,
-            "imu_fault":real.imu_fault,"imu":real.imu.take_trace()}),
+            "release_verified":released,"verified_off":off,"bus":bus,"dropped_warnings":log.dropped_warnings(),
+            "imu_fault":real.imu_fault,"imu_read_misses":real.imu.read_misses(),"imu":real.imu.take_trace()}),
         )?;
         w.flush()?;
         result.and_then(|_| {

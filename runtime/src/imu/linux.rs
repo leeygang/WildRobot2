@@ -65,7 +65,14 @@ pub(super) fn run(
             let icm = Icm::open(dev)?;
             let mut last = Instant::now();
             while !stop.load(Ordering::Acquire) {
-                if let Some(raw) = icm.sample()? {
+                let reading = match icm.sample() {
+                    Err(e) if crate::transient_io(&e) => {
+                        latest.lock().unwrap().read_misses += 1;
+                        None
+                    }
+                    result => result?,
+                };
+                if let Some(raw) = reading {
                     last = Instant::now();
                     let sample = estimator.update(raw, origin.elapsed().as_secs_f64())?;
                     latest.lock().unwrap().publish(sample);

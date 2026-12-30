@@ -222,6 +222,7 @@ pub struct Sample {
 struct Stream {
     latest: Option<Sample>,
     trace: Vec<Sample>,
+    read_misses: u64,
 }
 
 impl Stream {
@@ -286,6 +287,9 @@ impl Imu {
     }
     pub fn take_trace(&self) -> Vec<Sample> {
         std::mem::take(&mut self.latest.lock().unwrap().trace)
+    }
+    pub fn read_misses(&self) -> u64 {
+        self.latest.lock().unwrap().read_misses
     }
     pub fn close(&mut self) -> Result<()> {
         self.stop.store(true, Ordering::Release);

@@ -224,36 +224,39 @@ recording a completed write. It never resends the delayed frame.
 If the transfer recovers in time, the walk continues. The warning
 appears in `walk_warnings` and does not fail replay or assessment.
 
-The 20 ms tick is the nominal schedule. **A delivery taking 40 ms
-or longer produces one yellow warning per bus and sequence.** The Pi
-checks live feedback while it waits for all three boards to finish the
-current targets. It takes a fresh observation before advancing the
-policy. A delay extends the trial by the time spent waiting beyond the
-scheduled tick. The Pi never queues catch-up steps or resends the move.
-This follows [ToddlerBot's all-controller wait](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_mch.cpp#L266-L284).
+The controller takes one snapshot per 20 ms tick. Each bus has a single
+pending slot. A newer target replaces one that has not started. During
+an in-flight batch, the worker finishes its current writes and skips new
+ticks for that bus. Other boards keep their schedule. The first skip
+in an episode produces a `bus_busy` warning. A completed batch taking
+at least 40 ms produces a `delivery_warning`. The final shutdown drains
+outstanding work on normal completion only.
 
-During the supported walk, a leg encoder older than 100 ms, an
-upper-body encoder older than 250 ms or an IMU observation older than
-50 ms produces a yellow warning. The Pi keeps checking the buses and
-IMU, waits for fresh feedback and resumes at the same policy step.
-It sends no new targets while waiting. Recovery does not reset the
-100 ms command watchdog, which runs from the last submission.
-For example, a stale encoder discovered 31 ms after submission leaves
-at most 69 ms to recover and submit the next command.
+[ToddlerBot](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_mch.cpp#L230-L284)
+dispatches controllers in parallel and waits for every write. WR2 uses
+independent progress because its three HTD adapters can stall individually
+while the other two keep delivering. For example, in the Dec 30 05:59 UTC
+walk the right-leg batch took 39.89 ms while the left leg took 4.16 ms.
+The Python WR2 walk already supports [isolated late encoders](../../wr2/sim/real_world.py).
 
-If two tick starts are 100 ms apart, the supported walk warns and continues
-when all three bus workers confirm the last command is still current and
-feedback is fresh. The workers measure the watchdog from submission.
-For instance, a command submitted 12 ms into a 101 ms tick interval is
-89 ms old when the next tick starts.
+| Temporary condition | Response during supported walking |
+|---|---|
+| Encoder has no valid reply | Keep its last value and timestamp. When a read starts at 70% of the age limit or later, allow one extra attempt and yield to pending motion. Defer a missed health poll to normal polling. |
+| One encoder on a bus exceeds 100 ms on a leg or 250 ms on the upper body | Use the last measured position and zero velocity in the observation. Hold only that joint at its last sent target. Limit each recovery step to the contract maximum of 27 units. |
+| More than one stale encoder on the same bus or an IMU observation over 50 ms old | Keep sampling on the control schedule. Hold the existing targets without advancing the actor or renewing the watchdog until the common observation is usable. |
+| Interrupted, timed-out or temporarily unavailable read | Count a miss and continue polling. The IMU acquisition clock continues to run. |
+| Transient move write rejected before any bytes were accepted | Record the held joint, discard that request and use the next fresh target. Partial or ambiguous writes remain faults. |
+| Input expires during inference | Record the skipped sequence on each bus and discard the result. |
+| Cycle takes over 25 ms or tick starts are at least 100 ms apart | Warn if independent hardware deadlines are still met. |
+| Excess advisory logging | Count dropped diagnostics and reserve space for every tick and lifecycle record. |
 
-The 25 ms cycle budget also produces a warning. The Pi can submit a late
-command only while the IMU, encoders and health readings used to compute
-it are valid. The first time the policy limits a requested angle or step
-for each joint, the log shows both the requested and limited angles.
-The fixture, startup checks and general runtime retain their own limits.
-If a bus loses communication or torque release is unverified, support
-WR2 and cut motor power. Inspect the bus before another powered trial.
+A skip never refreshes a bus watchdog. Pending replacements retain the
+oldest submission deadline. An isolated encoder has one further watchdog
+interval to recover after reaching its normal age limit. A persistent
+write rejection or inability to make progress for 100 ms inhibits motion.
+Startup permits an immediate read-only retry of a missing response before
+the existing live hardware checks. Arming requires all boards and a valid
+orientation. If release is uncertain, support WR2 and cut power immediately.
 
 ### Voltage during supported motion
 
@@ -278,9 +281,8 @@ The [controller](../../runtime/src/agent.rs) ends the motion loop before
 it calls shutdown. On a fault, it requests release immediately instead of
 trying to return to standing with unreliable feedback. The harness must
 catch the robot if torque drops at any point. The limits below are from
-the WR2 hardware configuration and walking bundle. Each controller tick
-and the [delivery wait](../../runtime/src/robot/supported.rs) check live
-feedback.
+the WR2 hardware configuration and walking bundle. The [walk monitor](../../runtime/src/robot/supported.rs) checks feedback
+on each tick. Bus workers enforce their own deadlines during transfers.
 
 | Phase | What prevents progress |
 |---|---|
@@ -288,8 +290,8 @@ feedback.
 | Zero and standing holds | Fewer than three fresh replies per joint, position errors above the settling limits, or gyro RMS over 0.10 rad/s in the last half-second |
 | Any powered tick | Missing or invalid encoder, missing or stale temperature or torque status (5 s), temperature at or above 80°C, or unexpected loss of torque |
 | IMU and posture | Invalid observations, IMU saturation, a gap over 50 ms in raw ICM acquisition that invalidates the orientation estimate, or combined torso tilt reaching 0.50 rad (28.65°) |
-| Inference and commands | Invalid policy output, a target or step still unsafe after limiting, electrical travel violation or inputs expiring before submission |
-| Workers and scheduling | A bus or IMU worker fault, serial I/O failure, invalid sequence, 100 ms command watchdog, stalled controller, failed or full logger, or operator interruption |
+| Inference and commands | Invalid policy output, a target or step still unsafe after limiting, electrical travel violation or sustained loss of feedback |
+| Workers and scheduling | An unrecoverable bus or IMU fault, ambiguous write, invalid sequence, 100 ms command watchdog, failure to record essential evidence or operator interruption |
 | After motion | Unconfirmed torque release, failed replay, incomplete traces or failed stability and physical checks prevent qualification. They cannot interrupt an earlier walking tick. |
 
 Nominal voltage excursions and slow deliveries at 40 ms are diagnostic.
@@ -317,7 +319,7 @@ Each `results/runtime/rust_walk/walk_*` directory retains the following.
 * `summary.json` includes `walk_warnings` for delayed feedback, cycle
   overruns and limited requests. `voltage_warnings` records servo ID, joint, voltage
   in mV, limits and timestamp. `minimum_voltage_v` includes observations
-  during delivery waits. `progress` distinguishes the 240 walking ticks
+  during control ticks. `progress` distinguishes the 240 walking ticks
   from the 965 total ticks, including the return and final hold. An early
   stop leaves `complete` false. A watchdog expiry, overtemperature, torque
   loss, unsafe final command or worker failure produces a warning marked
@@ -325,8 +327,11 @@ Each `results/runtime/rust_walk/walk_*` directory retains the following.
   analysis and the walk stays unqualified. The Pi retains the original
   fault in `traces/walk.jsonl`. Other failures appear in `errors`.
   `last_completed_sequence` gives each bus's final completion. On a partial
-  run, `analyzed_delivery_ticks` counts the initial commands completed by
-  every bus and limits the tracking analysis in `encoders.csv`.
+  run, `analyzed_delivery_ticks` counts the leading ticks for which every
+  bus has either a completion or an explicit skip. The report separates
+  `completed_batches`, `skipped_sequences`, `held_joint_ticks` and
+  `recovery_limited_joint_ticks`. Check `motion_stop_reason` even if
+  `errors` is empty. `dropped_warnings` and `imu_read_misses` are counters.
   `stop_from_walk_ms` measures elapsed time from the first walking tick.
   `shutdown_warnings` records missing torque-off confirmations separately
   from other `shutdown_errors`. A missing confirmation leaves
@@ -335,6 +340,10 @@ Each `results/runtime/rust_walk/walk_*` directory retains the following.
 * `traces/capture.json` contains the native-rate IMU stream, calibrated
   torso acceleration, gyro and quaternion, each board's batch and per-joint
   host write completion times, and torque-off verification times.
+  The controller log retains requests for Rust policy replay. The Mac
+  verifies each board's `sent_units` against the initial hold, skips,
+  held joints and maximum step, and uses the completed sends for tracking.
+  A skip has no write timestamp. Unexplained missing commands cannot pass.
   `bus.worker_fault` and `imu_fault` retain worker failures even when the
   controller first sees an interruption or the release check fails. A null
   write time means no write for that servo in that batch. A write completion

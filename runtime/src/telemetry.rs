@@ -12,6 +12,10 @@ use std::{
     io::{BufWriter, Write},
     path::Path,
     sync::mpsc::{self, SyncSender},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread::{self, JoinHandle},
 };
 
@@ -46,6 +50,35 @@ pub struct Log {
     tx: SyncSender<Record>,
     writer: JoinHandle<Result<()>>,
     blocking: bool,
+    warnings: Arc<Warnings>,
+}
+
+const WARNING_CAPACITY: usize = 256;
+
+#[derive(Default)]
+struct Warnings {
+    queued: AtomicUsize,
+    dropped: AtomicUsize,
+}
+
+impl Warnings {
+    fn advisory(e: &Value) -> bool {
+        matches!(
+            e["event"].as_str(),
+            Some("voltage_warning" | "delivery_warning" | "walk_warning")
+        ) && e["kind"] != "release_pending"
+    }
+
+    fn send(&self, tx: &SyncSender<Record>, value: Value) -> Result<()> {
+        if self.queued.fetch_add(1, Ordering::Relaxed) < WARNING_CAPACITY
+            && tx.try_send(Record::Event(value)).is_ok()
+        {
+            return Ok(());
+        }
+        self.queued.fetch_sub(1, Ordering::Relaxed);
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 pub type EventSink = Box<dyn Fn(Value) -> Result<()> + Send>;
@@ -58,13 +91,20 @@ impl Log {
             std::fs::create_dir_all(parent)?;
         }
         let mut file = BufWriter::with_capacity(65536, File::create_new(path)?);
-        let (tx, rx) = mpsc::sync_channel(256);
+        // Reserve room for every tick in the bounded walk and lifecycle records,
+        // even if the terminal cannot consume diagnostic output during motion.
+        let (tx, rx) = mpsc::sync_channel(WARNING_CAPACITY + crate::robot::supported::TOTAL + 8);
+        let warnings = Arc::new(Warnings::default());
+        let counts = warnings.clone();
         let writer = thread::Builder::new()
             .name("wr2-log".into())
             .spawn(move || {
                 let mut stage = "";
                 let mut supported_walk = false;
                 for record in rx {
+                    if let Record::Event(e) = &record && Warnings::advisory(e) {
+                        counts.queued.fetch_sub(1, Ordering::Relaxed);
+                    }
                     if let Record::Event(e) = &record && e["event"] == "start" {
                         supported_walk = e["supported_walk"] == true;
                     }
@@ -110,6 +150,7 @@ impl Log {
             tx,
             writer,
             blocking,
+            warnings,
         })
     }
     fn write(&self, r: Record) -> Result<()> {
@@ -124,18 +165,19 @@ impl Log {
         self.write(Record::Tick(Box::new(tick)))
     }
     pub fn event(&self, value: Value) -> Result<()> {
+        if Warnings::advisory(&value) {
+            return self.warnings.send(&self.tx, value);
+        }
         self.write(Record::Event(value))
+    }
+    pub fn dropped_warnings(&self) -> usize {
+        self.warnings.dropped.load(Ordering::Relaxed)
     }
     // Bus owners must never wait for console output while a transfer is pending.
     pub fn event_sink(&self) -> EventSink {
         let tx = self.tx.clone();
-        Box::new(move |event| {
-            ensure!(
-                tx.try_send(Record::Event(event)).is_ok(),
-                "logger failed or fell behind"
-            );
-            Ok(())
-        })
+        let warnings = self.warnings.clone();
+        Box::new(move |event| warnings.send(&tx, event))
     }
     pub fn finish(self) -> Result<()> {
         drop(self.tx);
@@ -197,4 +239,26 @@ fn hardware_record(tick: &Tick, boards: &[Vec<Motor>; 3]) -> Result<Value> {
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advisory_flood_leaves_room_for_every_walk_tick_and_shutdown() -> Result<()> {
+        let (tx, _rx) = mpsc::sync_channel(WARNING_CAPACITY + crate::robot::supported::TOTAL + 8);
+        let warnings = Warnings::default();
+        for _ in 0..WARNING_CAPACITY + 3 {
+            warnings.send(&tx, json!({"event":"walk_warning"}))?;
+        }
+        assert_eq!(warnings.dropped.load(Ordering::Relaxed), 3);
+        for _ in 0..crate::robot::supported::TOTAL + 8 {
+            assert!(
+                tx.try_send(Record::Event(json!({"event":"reserved"})))
+                    .is_ok()
+            );
+        }
+        Ok(())
+    }
 }

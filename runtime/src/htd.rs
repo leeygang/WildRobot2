@@ -5,6 +5,15 @@ pub const ID_READ: u8 = 14;
 pub const POSITION: u8 = 28;
 pub const HEALTH: [u8; 3] = [26, 27, 32]; // temperature, voltage in mV, torque enabled
 
+// One read-only retry for a transient startup miss before rebuilding the buses.
+pub fn startup_read<T>(mut read: impl FnMut() -> Result<Option<T>>) -> Result<Option<T>> {
+    match read() {
+        Ok(None) => read(),
+        Err(e) if crate::transient_io(&e) => read(),
+        first => first,
+    }
+}
+
 fn checksum(data: &[u8]) -> u8 {
     !data.iter().fold(0u8, |a, b| a.wrapping_add(*b))
 }
@@ -59,6 +68,28 @@ pub struct TxDelay {
 }
 
 type CheckTx = dyn Fn(TxDelay, bool) -> Result<()> + Send;
+
+// Only an error returned by Write::write itself guarantees zero bytes
+// accepted. Never apply this marker to a partial frame or a drain failure.
+#[derive(Debug)]
+pub struct Unsent;
+
+impl std::fmt::Display for Unsent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no frame bytes accepted")
+    }
+}
+
+fn written_bytes(result: std::io::Result<usize>) -> Result<usize> {
+    result.map_err(|e| {
+        let error = anyhow::Error::new(e);
+        if crate::transient_io(&error) {
+            error.context(Unsent)
+        } else {
+            error
+        }
+    })
+}
 
 // serialport's Linux flush() calls tcdrain(), which can sleep inside the
 // kernel indefinitely. Its timeout only bounds retries after EINTR. Poll
@@ -135,7 +166,7 @@ mod device {
             let (buf, n) = frame(id, cmd, params);
             let start = Instant::now();
             ensure!(
-                self.port.write(&buf[..n])? == n,
+                written_bytes(self.port.write(&buf[..n]))? == n,
                 "short HTD frame on ID {id}"
             );
             wait_for_tx(
@@ -151,7 +182,7 @@ mod device {
         pub fn preflight(&mut self, m: &Motor) -> Result<Option<[u16; 2]>> {
             let id = m.id;
             let mut query = |cmd| {
-                self.query(id, cmd)?.with_context(|| match cmd {
+                startup_read(|| self.query(id, cmd))?.with_context(|| match cmd {
                     ID_READ => "no valid identity reply".to_owned(),
                     30 => "no position-mode reply".to_owned(),
                     21 => "no travel-limit reply".to_owned(),
@@ -226,6 +257,35 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn startup_recovers_one_missing_reply_without_reopening_the_port() -> Result<()> {
+        let mut results = [None, Some(20)].into_iter();
+        assert_eq!(startup_read(|| Ok(results.next().unwrap()))?, Some(20));
+        Ok(())
+    }
+
+    #[test]
+    fn only_transient_write_errors_are_known_unsent() {
+        use std::io::{Error, ErrorKind};
+        for kind in [
+            ErrorKind::Interrupted,
+            ErrorKind::WouldBlock,
+            ErrorKind::TimedOut,
+        ] {
+            assert!(
+                written_bytes(Err(Error::from(kind)))
+                    .unwrap_err()
+                    .is::<Unsent>()
+            );
+        }
+        assert!(
+            !written_bytes(Err(Error::from(ErrorKind::BrokenPipe)))
+                .unwrap_err()
+                .is::<Unsent>()
+        );
+        assert_eq!(written_bytes(Ok(2)).unwrap(), 2); // caller still rejects a short frame
+    }
 
     #[test]
     fn tx_finishes_only_when_output_queue_drains() -> Result<()> {
