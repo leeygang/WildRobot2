@@ -71,7 +71,7 @@ status=0
 ssh -t "${opts[@]}" "$host" "build='$build' revision='$revision' run='$run' binary_sha='$binary_sha' bundle_sha='$bundle_sha' py='$py'
 $remote" 2>&1 | tee "$out/run.log" || status=${PIPESTATUS[0]}
 if grep -q '^Pi results: ' "$out/run.log"; then
-    if ! grep -q 'All 19 servos verified torque OFF' "$out/run.log"; then
+    if ! grep -Eq '^(All 19 servos verified torque OFF|No arming attempted\.)' "$out/run.log"; then
         echo 'No complete release confirmation. If arming started, support WR2 and cut power immediately.' >&2
     fi
     scp -Cr "${opts[@]}" "$host:$build/$run" "$out/traces"

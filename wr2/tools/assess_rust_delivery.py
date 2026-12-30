@@ -22,32 +22,55 @@ def require(ok, reason):
 
 
 def check_samples(rows, c, build, groups, armed):
+    warnings = {}
+
+    def check(ok, reason):
+        if armed:
+            require(ok, reason)
+        elif not ok:
+            warnings[reason] = warnings.get(reason, 0) + 1
+
+    if not armed:
+        # Unexpected writes violate the read-only protocol. Sensor and timing
+        # findings do not decide whether the later powered stroke passed.
+        for row in rows:
+            if row is not None:
+                require(
+                    all(f["writes"] == 0 for f in row["servos"]),
+                    "Motor write before arming",
+                )
+        rows = [r for r in rows if r is not None and len(r["servos"]) == 19]
+        check(len(rows) == STEPS, f"Recorded {len(rows)}/{STEPS} read-only samples")
+        if not rows:
+            return dict(ticks=0, warnings=warnings)
     t = np.array([r["tick_s"] for r in rows])
     obs = np.array([r["observation_s"] for r in rows])
     end = np.array([r["policy_end_s"] for r in rows])
     times = build.config["timing"]
     deadline = c.control_period_s + times["max_cycle_overrun_s"]
-    require(
+    check(
         len(rows) >= 2 and np.all((np.diff(t) > 0) & (np.diff(t) <= deadline)),
         "Control cadence",
     )
-    require(np.all((t <= obs) & (obs <= end) & (end <= t + deadline)), "Policy timing")
-    require(all(0 <= r["tilt_rad"] < times["max_tilt_rad"] for r in rows), "Tilt limit")
+    check(np.all((t <= obs) & (obs <= end) & (end <= t + deadline)), "Policy timing")
+    check(all(0 <= r["tilt_rad"] < times["max_tilt_rad"] for r in rows), "Tilt limit")
     imu = [r["imu"] for r in rows]
     ages = []
     for field in ("quaternion_s", "gyro_s"):
         stamps = np.array([s[field] for s in imu])
         age = obs - stamps
-        require(
+        check(
             np.all(np.diff(stamps) > 0)
             and np.all((age >= 0) & (age <= min(0.05, times["max_imu_age_s"]))),
             "IMU freshness",
         )
         ages.extend(age)
     count = np.array([s["sample_count"] for s in imu])
-    hz = (count[-1] - count[0]) / (imu[-1]["quaternion_s"] - imu[0]["quaternion_s"])
-    require(
-        160 <= hz <= 240
+    dt = imu[-1]["quaternion_s"] - imu[0]["quaternion_s"]
+    hz = (count[-1] - count[0]) / dt if dt > 0 else None
+    check(
+        hz is not None
+        and 160 <= hz <= 240
         and np.all(np.diff(count) > 0)
         and all(0 < s["max_sample_gap_s"] <= 0.05 for s in imu),
         "IMU rate or gap",
@@ -61,25 +84,31 @@ def check_samples(rows, c, build, groups, armed):
     unavailable = set()
     outside_nominal = outside_eeprom = 0
     for row in rows:
-        require(len(row["servos"]) == 19, "Missing servo")
+        if armed:
+            require(len(row["servos"]) == 19, "Missing servo")
         for i, f in enumerate(row["servos"]):
             now = row["observation_s"]
-            require(
-                0 <= now - f["position_s"] <= limits[i] and 0 <= f["position"] <= 1000,
-                "Encoder freshness",
+            name = c.actuator_names[i]
+            check(
+                f["position"] is not None
+                and 0 <= now - f["position_s"] <= limits[i]
+                and 0 <= f["position"] <= 1000,
+                f"Missing or stale encoder for {name}",
             )
-            require(
+            check(
                 len(f["health_s"]) == 3
                 and all(
                     0 <= now - f["health_s"][k] <= times["max_health_age_s"]
                     for k in (0, 2)
                 ),
-                "Health freshness",
+                f"Stale servo health for {name}",
             )
             temp, mv, torque = f["health"]
-            require(
-                temp < c.temperature_shutdown_c and torque == int(armed),
-                "Unsafe servo feedback",
+            check(
+                temp is not None
+                and temp < c.temperature_shutdown_c
+                and torque == int(armed),
+                f"Unsafe servo feedback for {name} (temperature {temp}, torque {torque})",
             )
             stamp = f["health_s"][1]
             if (
@@ -96,8 +125,6 @@ def check_samples(rows, c, build, groups, armed):
                 bounds = f.get("voltage_limits_mv")
                 if bounds and not bounds[0] <= mv <= bounds[1]:
                     outside_eeprom += 1
-            if not armed:
-                require(f["writes"] == 0, "Motor write before arming")
     return dict(
         voltage=dict(
             minimum_v=min(voltages, default=None),
@@ -107,10 +134,11 @@ def check_samples(rows, c, build, groups, armed):
             stale_or_missing_joints=sorted(unavailable),
         ),
         ticks=len(rows),
-        imu_hz=float(hz),
+        warnings=warnings,
+        imu_hz=float(hz) if hz is not None else None,
         max_imu_age_ms=1000 * max(ages),
-        tick_interval_ms=timing_ms(np.diff(t)),
-        read_policy_ms=timing_ms(end - t),
+        tick_interval_ms=timing_ms(np.diff(t)) if np.all(np.diff(t) >= 0) else None,
+        read_policy_ms=timing_ms(end - t) if np.all(end >= t) else None,
     )
 
 
@@ -131,31 +159,34 @@ def assess(data, c, build):
     names = c.actuator_names[:19]
     groups = {role: [names.index(m.name) for m in build.boards[role]] for role in ROLES}
     rows = data["ticks"]
-    require(len(data["preflight"]) == STEPS, "Incomplete read-only preflight")
     preflight = check_samples(data["preflight"], c, build, groups, False)
+    preflight["pi_warnings"] = data.get("preflight_warnings", {})
     powered = check_samples(rows, c, build, groups, True)
-    for key in ("preview", "plan"):
-        p = data[key]
-        for role in ROLES:
-            for i, m in zip(groups[role], build.boards[role]):
-                lo, hi = m.unit_limits(
-                    c.command_resolution_rad, c.lower_rad[i], c.upper_rad[i]
-                )
-                base = np.clip(p["measured"][i], lo, hi)
-                direction = 1 if hi - base >= base - lo else -1
+    preview, plan = data["preview"], data["plan"]
+    for role in ROLES:
+        for i, m in zip(groups[role], build.boards[role]):
+            lo, hi = m.unit_limits(
+                c.command_resolution_rad, c.lower_rad[i], c.upper_rad[i]
+            )
+            label = f"{names[i]} (ID {m.servo_id})"
+            before, after = preview["measured"][i], plan["measured"][i]
+            require(
+                abs(before - after) <= TOLERANCE,
+                f"{label} changed from {before} to {after} units during ARM (limit {TOLERANCE})",
+            )
+            # Recalculate the reviewed direction only once, from the preview.
+            origin = int(np.clip(before, lo, hi))
+            stroke = TRAVEL if hi - origin >= origin - lo else -TRAVEL
+            for stage, p in (("preview", preview), ("confirmation", plan)):
+                base = int(np.clip(p["measured"][i], lo, hi))
                 require(
                     p["start"][i] == base
                     and abs(p["measured"][i] - base) <= TOLERANCE
-                    and p["out"][i] == base + direction * TRAVEL
+                    and p["out"][i] == base + stroke
                     and lo <= p["out"][i] <= hi,
-                    "Invalid fixture plan",
+                    f"{label} invalid {stage} hold {p['start'][i]}, target {p['out'][i]}, "
+                    f"expected {base} to {base + stroke} within {lo}–{hi}",
                 )
-    for key in ("measured", "start", "out"):
-        require(
-            np.max(np.abs(np.subtract(data["preview"][key], data["plan"][key])))
-            <= TOLERANCE,
-            "Fixture pose changed during confirmation",
-        )
     start, out = (np.array(data["plan"][k]) for k in ("start", "out"))
     previous = start
     index = 0
@@ -256,6 +287,7 @@ def assess(data, c, build):
         passed=True,
         release_verified=True,
         preflight=preflight,
+        confirmation_warnings=data.get("confirmation_warnings", []),
         powered=powered,
         moving_ticks=len(moving),
         leg_batches=len(batches),
@@ -288,13 +320,18 @@ def assess(data, c, build):
 
 def main(root, bundle=DEFAULT_BUNDLE):
     data = json.loads((root / "delivery.json").read_text())
+    if not data["passed"]:
+        if not data["arm_attempted"]:
+            print(
+                "Stopped before arming. No delivery stroke was sent. Release check not applicable."
+            )
+        else:
+            print(
+                f"Stopped after arming was attempted. Verified release {data['release_verified']}."
+            )
+        raise SystemExit(data["error"] or data["shutdown_error"] or "Incomplete trial")
     contract = PolicyBundle.load(bundle).contract
     build = HardwareBuild.load(root / "motors.yml", contract)
-    if not data["passed"]:
-        print(
-            f"Trial failed or cancelled. Arm attempted {data['arm_attempted']}, verified release {data['release_verified']}."
-        )
-        raise SystemExit(data["error"] or data["shutdown_error"] or "Incomplete trial")
     result = assess(data, contract, build)
     (root / "summary.json").write_text(
         json.dumps(result, indent=2, allow_nan=False) + "\n"

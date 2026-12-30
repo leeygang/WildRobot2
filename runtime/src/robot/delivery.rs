@@ -2,7 +2,7 @@
 //! before timing qualification. The policy runs for load, never for targets.
 use super::{Real, RobotBackend, Snapshot, check_snapshot};
 use crate::{
-    config::{Hardware, PERIOD, ROLES, Units},
+    config::{Contract, Hardware, PERIOD, ROLES, Units},
     imu::{Sample, SpiConfig},
     policy::Walk,
     worker::{Delivery, Feedback},
@@ -10,6 +10,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{self, BufWriter, Write},
     path::Path,
@@ -53,8 +54,10 @@ impl Plan {
             let start = raw.clamp(m.low, m.high);
             ensure!(
                 raw.abs_diff(start) <= TOLERANCE,
-                "ID {} too far outside legal hold. Reposition with power off",
-                m.id
+                "ID {} measured {raw}, nearest hold {start}, legal range {}–{}, correction limit {TOLERANCE} units. Reposition with power off",
+                m.id,
+                m.low,
+                m.high
             );
             let left = start - m.low;
             let right = m.high - start;
@@ -70,16 +73,28 @@ impl Plan {
         Ok(p)
     }
 
-    fn confirm(&self, next: &Self) -> Result<()> {
-        for i in 0..19 {
+    fn confirm(&self, h: &Hardware, c: &Contract, mut next: Self) -> Result<Self> {
+        for m in h.buses.iter().flatten() {
+            let i = m.index;
+            // Only the preview chooses direction. One encoder count across
+            // mid-travel must not turn a reviewed +10 stroke into a -10.
+            let stroke = i32::from(self.out[i]) - i32::from(self.start[i]);
+            let target = i32::from(next.start[i]) + stroke;
+            let delta = next.measured[i].abs_diff(self.measured[i]);
             ensure!(
-                next.measured[i].abs_diff(self.measured[i]) <= TOLERANCE
-                    && next.start[i].abs_diff(self.start[i]) <= TOLERANCE
-                    && next.out[i].abs_diff(self.out[i]) <= TOLERANCE,
-                "pose or stroke direction changed during confirmation"
+                delta <= TOLERANCE && (i32::from(m.low)..=i32::from(m.high)).contains(&target),
+                "{} (ID {}) changed from {} to {} units while waiting for ARM (delta {delta}, limit {TOLERANCE}). Reviewed stroke {stroke:+} from {} would target {target}, legal range {}–{}",
+                c.actuator_names[i],
+                m.id,
+                self.measured[i],
+                next.measured[i],
+                next.start[i],
+                m.low,
+                m.high
             );
+            next.out[i] = target as u16;
         }
-        Ok(())
+        Ok(next)
     }
 
     fn target(&self, offset: u16) -> Units {
@@ -123,9 +138,34 @@ struct Report {
     all_torque_enabled: bool,
     preview: Option<Plan>,
     plan: Option<Plan>,
-    preflight: Vec<Reading>,
+    preflight: Vec<Option<Reading>>,
+    preflight_warnings: BTreeMap<String, usize>,
+    confirmation_warnings: Vec<String>,
+    confirmation_feedback: Option<[Feedback; 19]>,
     ticks: Vec<Tick>,
     settled: Vec<Units>,
+}
+
+impl Report {
+    fn check_or_warn(&mut self, armed: bool, check: Result<()>) -> Result<()> {
+        if armed {
+            return check;
+        }
+        if let Err(e) = check {
+            self.warn(self.preflight.len(), format!("{e:#}"));
+        }
+        Ok(())
+    }
+
+    fn warn(&mut self, tick: usize, message: String) {
+        let count = self.preflight_warnings.entry(message.clone()).or_default();
+        if *count == 0 {
+            eprintln!(
+                "\x1b[33mWARNING preflight tick {tick}: {message}. Continuing diagnostics.\x1b[0m"
+            );
+        }
+        *count += 1;
+    }
 }
 
 // Count only the final three distinct replies after the hold (or resend) began.
@@ -177,7 +217,7 @@ fn endpoint(
 
 fn check_rate(first: &Reading, last: &Reading) -> Result<()> {
     let dt = last.imu.quaternion_s - first.imu.quaternion_s;
-    let hz = (last.imu.count - first.imu.count) as f64 / dt;
+    let hz = last.imu.count.saturating_sub(first.imu.count) as f64 / dt;
     ensure!(
         (160.0..=240.0).contains(&hz),
         "IMU rate {hz:.1} Hz outside 160–240 Hz"
@@ -198,38 +238,45 @@ impl Fixture<'_, '_> {
         self.robot.origin.elapsed().as_secs_f64()
     }
 
-    fn feedback(&mut self, armed: bool) -> Result<Snapshot> {
+    fn unarmed_feedback(&mut self, after_confirmation: bool) -> Result<Snapshot> {
         ensure!(!self.stop.load(Ordering::Acquire), "interrupted");
         let s = self.robot.snapshot()?;
-        check_snapshot(&s, Some(self.robot.h), &self.policy.c, armed, false)?;
+        if after_confirmation {
+            self.report.confirmation_feedback = s.hardware.map(|d| d.servos);
+        }
+        check_snapshot(&s, Some(self.robot.h), &self.policy.c, false, false)?;
         Ok(s)
     }
 
-    fn read(&mut self, armed: bool) -> Result<Reading> {
-        let tick_s = self.now();
-        let s = self.feedback(armed)?;
+    fn read(&mut self, armed: bool, tick_s: f64) -> Result<Reading> {
+        let s = self.robot.snapshot()?;
         let hw = s.hardware.context("missing physical feedback")?;
-        let previous = if armed {
-            self.report.ticks.last().map(|t| &t.reading)
-        } else {
-            self.report.preflight.last()
-        };
-        if let Some(prev) = previous {
+        let checks = (|| -> Result<()> {
+            check_snapshot(&s, Some(self.robot.h), &self.policy.c, armed, false)?;
+            let previous = if armed {
+                self.report.ticks.last().map(|t| &t.reading)
+            } else {
+                self.report.preflight.last().and_then(Option::as_ref)
+            };
+            if let Some(prev) = previous {
+                ensure!(
+                    tick_s - prev.tick_s <= self.deadline(),
+                    "control tick exceeded deadline"
+                );
+                ensure!(
+                    hw.imu.count > prev.imu.count
+                        && hw.imu.quaternion_s > prev.imu.quaternion_s
+                        && hw.imu.gyro_s > prev.imu.gyro_s,
+                    "no fresh IMU sample"
+                );
+            }
             ensure!(
-                tick_s - prev.tick_s <= self.deadline(),
-                "control tick exceeded deadline"
+                hw.imu.max_sample_gap_s <= 0.05,
+                "IMU acquisition gap exceeded 50 ms"
             );
-            ensure!(
-                hw.imu.count > prev.imu.count
-                    && hw.imu.quaternion_s > prev.imu.quaternion_s
-                    && hw.imu.gyro_s > prev.imu.gyro_s,
-                "no fresh IMU sample"
-            );
-        }
-        ensure!(
-            hw.imu.max_sample_gap_s <= 0.05,
-            "IMU acquisition gap exceeded 50 ms"
-        );
+            Ok(())
+        })();
+        self.report.check_or_warn(armed, checks)?;
         self.policy.step(&s.observation, self.command)?;
         Ok(Reading {
             tick_s,
@@ -246,10 +293,6 @@ impl Fixture<'_, '_> {
     }
 
     fn finish(&self, start: f64) -> Result<()> {
-        ensure!(
-            self.now() - start <= self.deadline(),
-            "delivery cycle exceeded deadline"
-        );
         let remaining = start + PERIOD - self.now();
         if remaining > 0. {
             thread::sleep(Duration::from_secs_f64(remaining));
@@ -261,32 +304,57 @@ impl Fixture<'_, '_> {
     fn preflight(&mut self) -> Result<()> {
         let end = self.now() + 5.;
         loop {
-            match self.feedback(false) {
+            match self.unarmed_feedback(false) {
                 Ok(_) => break,
                 Err(_) if self.now() < end && !self.stop.load(Ordering::Acquire) => {
                     thread::sleep(Duration::from_millis(10))
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.report.warn(0, e.to_string());
+                    break;
+                }
             }
         }
-        println!("Checking 1,500 read-only ticks at 50 Hz. Torque remains off.");
-        for _ in 0..PREFLIGHT {
-            let reading = self.read(false)?;
-            let start = reading.tick_s;
+        println!("Checking 1,500 read-only ticks at 50 Hz. Findings are diagnostic only.");
+        for i in 0..PREFLIGHT {
+            ensure!(
+                !self.stop.load(Ordering::Acquire),
+                "preflight interrupted or device worker stopped"
+            );
+            let start = self.now();
+            let reading = match self.read(false, start) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    self.report.warn(i, format!("{e:#}"));
+                    None
+                }
+            };
             self.report.preflight.push(reading);
+            if self.now() - start > self.deadline() {
+                self.report.warn(i, "policy cycle exceeded deadline".into());
+            }
             self.finish(start)?;
         }
-        check_rate(
-            &self.report.preflight[0],
-            &self.report.preflight[PREFLIGHT - 1],
-        )?;
+        let mut readings = self.report.preflight.iter().flatten();
+        if let (Some(first), Some(last)) = (readings.next(), readings.next_back()) {
+            if let Err(e) = check_rate(first, last) {
+                self.report.warn(PREFLIGHT - 1, e.to_string());
+            }
+        } else {
+            self.report
+                .warn(PREFLIGHT - 1, "insufficient samples for IMU rate".into());
+        }
+        println!(
+            "Preflight finished with {} findings. Checking current feedback before arming.",
+            self.report.preflight_warnings.values().sum::<usize>()
+        );
         self.policy
             .reset(self.policy.c.quantize(self.robot.h.standing));
         Ok(())
     }
 
-    fn current_plan(&mut self) -> Result<(Plan, f64)> {
-        let snap = self.feedback(false)?;
+    fn current_plan(&mut self, after_confirmation: bool) -> Result<(Plan, f64)> {
+        let snap = self.unarmed_feedback(after_confirmation)?;
         let d = snap.hardware.context("missing arm feedback")?;
         Ok((
             Plan::make(self.robot.h, &d.servos)?,
@@ -295,7 +363,8 @@ impl Fixture<'_, '_> {
     }
 
     fn tick(&mut self, plan: &Plan, target: Units, retry: [bool; 19]) -> Result<()> {
-        let reading = self.read(true)?;
+        ensure!(!self.stop.load(Ordering::Acquire), "interrupted");
+        let reading = self.read(true, self.now())?;
         let start = reading.tick_s;
         let prev = self.report.ticks.last().map_or(plan.start, |t| t.target);
         for m in self.robot.h.buses.iter().flatten() {
@@ -339,13 +408,14 @@ impl Fixture<'_, '_> {
                 ROLES[b]
             );
         }
+        ensure!(
+            self.now() - start <= self.deadline(),
+            "delivery cycle exceeded deadline"
+        );
         self.finish(start)
     }
 
-    fn exercise(&mut self) -> Result<()> {
-        self.preflight()?;
-        let (preview, _) = self.current_plan()?;
-        self.report.preview = Some(preview);
+    fn review(&self, preview: &Plan) -> Result<()> {
         println!("POWERED FIXTURE TEST — all 19 servos, including right elbow ID 42");
         println!("ID    joint                    measured    hold     out    return");
         for m in self.robot.h.buses.iter().flatten() {
@@ -371,12 +441,57 @@ impl Fixture<'_, '_> {
         let mut answer = String::new();
         io::stdin().read_line(&mut answer)?;
         ensure!(answer.trim() == "ARM", "cancelled before torque enable");
-        let (plan, stamp) = self.current_plan()?;
-        preview.confirm(&plan)?;
+        Ok(())
+    }
+
+    fn exercise(&mut self) -> Result<()> {
+        self.preflight()?;
+        let (plan, stamp) = loop {
+            let (preview, _) = self
+                .current_plan(false)
+                .context("live check before delivery preview")?;
+            self.report.preview = Some(preview);
+            self.review(&preview)?;
+            let (candidate, stamp) = self.current_plan(true).context("live check after ARM")?;
+            match preview.confirm(self.robot.h, &self.policy.c, candidate) {
+                Ok(plan) => {
+                    for m in self.robot.h.buses.iter().flatten() {
+                        let i = m.index;
+                        if plan.out[i] != candidate.out[i] {
+                            let message = format!(
+                                "{} (ID {}) crossed midpoint from {} to {} units. Keeping reviewed direction, hold {}, target {} instead of {}.",
+                                self.policy.c.actuator_names[i],
+                                m.id,
+                                preview.measured[i],
+                                plan.measured[i],
+                                plan.start[i],
+                                plan.out[i],
+                                candidate.out[i]
+                            );
+                            eprintln!("\x1b[33mWARNING {message}\x1b[0m");
+                            self.report.confirmation_warnings.push(message);
+                        }
+                    }
+                    break (plan, stamp);
+                }
+                Err(e) => {
+                    let message = format!("{e}. Torque remains off. Review the refreshed targets.");
+                    eprintln!("\x1b[33mWARNING {message}\x1b[0m");
+                    self.report.confirmation_warnings.push(message);
+                }
+            }
+        };
         self.report.plan = Some(plan);
         ensure!(
-            self.now() - stamp < PERIOD && !self.stop.load(Ordering::Acquire),
-            "stale arm request"
+            !self.stop.load(Ordering::Acquire),
+            "interrupted before torque enable"
+        );
+        let age = self.now() - stamp;
+        ensure!(
+            age < PERIOD,
+            "ARM feedback is {:.2} ms old (limit {:.0} ms). No torque enabled",
+            age * 1000.,
+            PERIOD * 1000.
         );
         self.report.arm_attempted = true;
         self.robot.buses.arm(plan.start)?;
@@ -441,8 +556,19 @@ pub(super) fn walk_preflight(
         command,
     }
     .preflight();
+    #[derive(Serialize)]
+    struct Preflight {
+        readings: Vec<Option<Reading>>,
+        warnings: BTreeMap<String, usize>,
+    }
     let mut writer = BufWriter::new(file);
-    serde_json::to_writer(&mut writer, &report.preflight)?;
+    serde_json::to_writer(
+        &mut writer,
+        &Preflight {
+            readings: report.preflight,
+            warnings: report.preflight_warnings,
+        },
+    )?;
     writer.flush()?;
     check
 }
@@ -468,6 +594,7 @@ pub fn run(h: &Hardware, mut policy: Walk, stop: Arc<AtomicBool>, path: &Path) -
     ) {
         Ok(robot) => robot,
         Err(error) => {
+            eprintln!("No arming attempted. Startup failed before motion.");
             report.error = Some(format!("Startup stopped before arming. {error:#}"));
             serde_json::to_writer(file, &report)?;
             return Err(error);
@@ -488,7 +615,9 @@ pub fn run(h: &Hardware, mut policy: Walk, stop: Arc<AtomicBool>, path: &Path) -
     report.error = result.as_ref().err().map(|e| format!("{e:#}"));
     report.shutdown_error = close.as_ref().err().map(|e| format!("{e:#}"));
     report.passed = result.is_ok() && close.is_ok() && report.release_verified;
-    if report.arm_attempted && !report.release_verified {
+    if !report.arm_attempted {
+        eprintln!("No arming attempted. No delivery stroke was sent.");
+    } else if !report.release_verified {
         eprintln!("TORQUE RELEASE UNVERIFIED. Support WR2 and cut motor power now.");
     } else if report.release_verified {
         println!("All 19 servos verified torque OFF.");
@@ -509,8 +638,23 @@ mod tests {
     use crate::robot::safety_tests::setup;
 
     #[test]
-    fn stroke_stays_in_range_and_cancels_on_pose_change() -> Result<()> {
-        let (_, h, s) = setup();
+    fn repeated_preflight_findings_warn_but_powered_failures_stop() -> Result<()> {
+        let mut report = Report::default();
+        for _ in 0..2 {
+            report.check_or_warn(false, Err(anyhow::anyhow!("no fresh IMU sample")))?;
+        }
+        assert_eq!(report.preflight_warnings["no fresh IMU sample"], 2);
+        assert!(
+            report
+                .check_or_warn(true, Err(anyhow::anyhow!("no fresh IMU sample")))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stroke_stays_in_range_and_preserves_reviewed_direction() -> Result<()> {
+        let (c, h, s) = setup();
         let mut f = s.hardware.unwrap().servos;
         assert!(Plan::make(&h, &f).is_err());
         for entry in &mut f {
@@ -526,11 +670,43 @@ mod tests {
             let b = p.target(offset);
             assert!((0..19).all(|i| a[i].abs_diff(b[i]) == 1));
         }
-        // A one-count change can flip the safe direction at mid-travel.
+        // The direction with the most free travel changed but +10 remains legal.
         f[0].position = Some(501);
-        assert!(p.confirm(&Plan::make(&h, &f)?).is_err());
+        let changed = Plan::make(&h, &f)?;
+        assert_eq!(changed.out[0], 491);
+        assert_eq!(p.confirm(&h, &c, changed)?.out[0], 511);
         f[0].position = Some(492);
-        assert!(p.confirm(&Plan::make(&h, &f)?).is_err());
+        let error = p
+            .confirm(&h, &c, Plan::make(&h, &f)?)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ID 0") && error.contains("500 to 492"));
+        Ok(())
+    }
+
+    #[test]
+    fn right_knee_confirmation_uses_approved_stroke_or_requires_new_review() -> Result<()> {
+        let (c, mut h, s) = setup();
+        let mut f = s.hardware.unwrap().servos;
+        for v in &mut f {
+            v.health[2] = Some(0);
+        }
+        let i = h.buses[1][3].index;
+        h.buses[1][3].id = 23;
+        h.buses[1][3].low = 150;
+        h.buses[1][3].high = 525;
+        f[i].position = Some(337);
+        let preview = Plan::make(&h, &f)?;
+        for raw in [337, 338, 339, 342] {
+            f[i].position = Some(raw);
+            let plan = preview.confirm(&h, &c, Plan::make(&h, &f)?)?;
+            assert_eq!(plan.start[i], raw);
+            assert_eq!(plan.out[i], raw + 10);
+        }
+        h.buses[1][3].low = 327;
+        h.buses[1][3].high = 347;
+        f[i].position = Some(338);
+        assert!(preview.confirm(&h, &c, Plan::make(&h, &f)?).is_err());
         Ok(())
     }
 

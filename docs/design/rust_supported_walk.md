@@ -49,6 +49,15 @@ Missing torque feedback or unverified release blocks arming. The
 cancel during startup or Enter at the motion prompt. Standalone read-only
 diagnostics leave torque unchanged.
 
+The 1,500 read-only ticks are diagnostic for both delivery and walking.
+Timing, sensor and inference findings appear as yellow warnings. The Pi
+counts repeated findings and saves a null entry for an unavailable sample.
+The Mac records these findings in the preflight section of the summary.
+Earlier readings do not veto a valid live check. Cancellation, a stopped
+hardware worker or an unexpected motor write still invalidates the run.
+The Pi independently checks current feedback and safe targets before
+enabling torque. The powered checks and release verification still apply.
+
 The launcher reuses the latest matching delivery only if its report and
 the Pi's calibration still match and all later walks passed, including
 release and operator review. Failed, incomplete or unverified trials require
@@ -92,6 +101,15 @@ bash scripts/qualify_rust_walk.sh --delivery
 
 Preflight starts automatically. Review the listed targets before typing
 `ARM` for the [small 19-servo stroke](runtime.md#attended-rust-delivery-test-for-all-19-servos).
+The Pi keeps the displayed stroke direction when a fresh reading changes
+by up to five units and the full stroke still fits the joint limits.
+For example, a preview of 337 → 347 and a fresh reading of 338 give
+338 → 348. If the change exceeds five units or the reviewed stroke would
+exceed a limit, the Pi keeps torque off, identifies the joint and
+refreshes the preview. Review it again before typing `ARM`. This does
+not repeat preflight. The report includes `confirmation_feedback` and
+`confirmation_warnings`. A cancellation before arming requires no release.
+
 Wait for all 19 torque-off confirmations. Cut motor power before changing
 the fixture. Review the independent Mac verification in
 `results/runtime/rust_walk/delivery_*/traces/summary.json`. A failed

@@ -195,7 +195,7 @@ PI
 status=0
 ssh -t "${opts[@]}" "$host" "build='$build' revision='$revision' run='$run' proof='$proof' binary='$binary' manifest='$manifest' report_sha='$report_sha' motor_sha='$motor_sha' pose_sha='$pose_sha' py='$py'
 $remote" 2>&1 | tee "$out/run.log" || status=${PIPESTATUS[0]}
-if ! grep -q 'All 19 servos verified torque OFF' "$out/run.log"; then
+if ! grep -Eq '^(All 19 servos verified torque OFF|No arming attempted\.)' "$out/run.log"; then
     echo 'No release confirmation. If arming started, support WR2 and cut power now.' >&2
 fi
 grep -q '^Pi results: ' "$out/run.log" || exit 1

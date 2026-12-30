@@ -1,5 +1,7 @@
 """Independent checks on a synthetic three-board, all-servo fixture stroke."""
 
+from copy import deepcopy
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -120,6 +122,65 @@ def test_scorer_excludes_holds_and_retry_from_latency(monkeypatch, retry):
     assert result["leg_delivery_ms"]["p99"] == pytest.approx(6)
     assert result["both_legs_from_tick_ms"]["max"] == pytest.approx(9)
     assert result["leg_interval_ms"]["p50"] == pytest.approx(20)
+
+
+def test_midpoint_jitter_keeps_confirmed_direction(monkeypatch):
+    data, c, h = fixture(monkeypatch)
+    # Legal interval [0,999]. The extra count would reverse a freshly computed stroke.
+    c.upper_rad = [1.996] * 19
+    data["preview"] = dict(measured=[499] * 19, start=[499] * 19, out=[509] * 19)
+    assert delivery.assess(data, c, h)["passed"]
+    data["plan"]["out"][12] = 490
+    with pytest.raises(ValueError, match="joint12.*ID 12"):
+        delivery.assess(data, c, h)
+
+
+def test_unreviewed_pose_shift_cannot_pass(monkeypatch):
+    data, c, h = fixture(monkeypatch)
+    data["preview"] = deepcopy(data["plan"])
+    for field in ("measured", "start", "out"):
+        data["preview"][field][12] -= 6
+    with pytest.raises(ValueError, match="joint12.*ID 12.*494.*500"):
+        delivery.assess(data, c, h)
+
+
+def test_cancel_before_arm_has_no_release_alarm(tmp_path, capsys):
+    data = dict(
+        passed=False,
+        arm_attempted=False,
+        release_verified=False,
+        error="cancelled before torque enable",
+        shutdown_error=None,
+    )
+    (tmp_path / "delivery.json").write_text(json.dumps(data))
+    with pytest.raises(SystemExit, match="cancelled before torque enable"):
+        delivery.main(tmp_path)
+    output = capsys.readouterr().out
+    assert "Stopped before arming" in output
+    assert "Release check not applicable" in output
+
+
+@pytest.mark.parametrize(
+    "issue", ["late", "stale", "imu", "missing", "empty", "torque"]
+)
+def test_preflight_findings_only_warn(monkeypatch, issue):
+    data, c, h = fixture(monkeypatch)
+    rows = data["preflight"]
+    if issue == "late":
+        rows[-1]["policy_end_s"] += 0.03
+    if issue == "stale":
+        rows[1]["servos"][1]["position_s"] -= 0.6
+    if issue == "imu":
+        rows[2]["imu"] = rows[1]["imu"]
+    if issue == "missing":
+        rows[2] = None
+    if issue == "empty":
+        rows.clear()
+    if issue == "torque":
+        rows[2]["servos"][1]["health"][2] = 1
+    result = delivery.assess(data, c, h)
+    assert result["passed"] and result["preflight"]["warnings"]
+    assert result["powered"]["ticks"] == STEPS
 
 
 @pytest.mark.parametrize("mv", [8736, 4400, 14100, None])

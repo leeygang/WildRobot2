@@ -509,12 +509,16 @@ small stroke, including the previously short-travelling right elbow, ID 42.
    Startup begins automatically. The Pi verifies the installed IDs,
    EEPROM limits, position mode, calibration and torque state. Keep WR2
    fully supported. If a servo reports torque ON, the Pi warns, releases
-   that servo and verifies torque OFF before the read-only part. It checks
-   1,500 fresh 50 Hz ticks with inference running before offering movement.
+   that servo and verifies torque OFF before the read-only part. It collects
+   1,500 diagnostic ticks at 50 Hz with inference running. Findings warn.
+   Fresh, valid live feedback is required before torque enable.
 3. Inspect the displayed initial positions, holds and outward targets.
    Initial correction is at most 1.2°, followed by up to 2.4° of travel.
    Type `ARM` only if the entire path is clear. Press Enter to cancel.
-   The Pi rechecks the pose, holds for 1 s, moves one unit per tick for
+   The Pi rechecks the pose and retains the reviewed direction across small
+   encoder changes. If the pose moves more than five units or that stroke
+   no longer fits, it displays a fresh preview for confirmation with torque
+   off. Once armed it holds for 1 s, moves one unit per tick for
    10 ticks, holds 1 s, reverses over 10 ticks, holds 1 s and releases.
    Each failed hold allows up to three extra one-second holds with only
    the affected servos receiving the same target again. The actor output

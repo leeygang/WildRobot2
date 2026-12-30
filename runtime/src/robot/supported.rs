@@ -225,9 +225,6 @@ fn evidence(dir: &Path, config: &Path) -> Result<()> {
             && report["release_verified"] == true
             && report["verified_off"] == json!(vec![true; 19])
             && report["settled"].as_array().is_some_and(|a| a.len() == 3)
-            && report["preflight"]
-                .as_array()
-                .is_some_and(|a| a.len() == 1500)
             && report["ticks"].as_array().is_some_and(|a| a.len() >= 170),
         "missing successful Rust delivery and release"
     );
@@ -499,7 +496,7 @@ pub fn run(
                 &path.with_file_name("preflight.json"),
             )?;
             println!(
-                "Torque OFF. Fit overhead fall arrest, clear all limbs and the walkway, keep cutoff in reach."
+                "Preflight finished. Fit overhead fall arrest, clear all limbs and the walkway, keep cutoff in reach."
             );
             println!(
                 "All 19 servos to zero, then standing. Normal tempo, 4.98 cm/s for 4.8 s, return, hold and release."
@@ -515,8 +512,11 @@ pub fn run(
                 "cancelled before arming"
             );
             real.zero_yaw = None;
-            let s = real.snapshot()?;
-            check_snapshot(&s, Some(&h), &agent.policy.c, false, false)?;
+            let s = real
+                .snapshot()
+                .context("live feedback after WALK, before torque enable")?;
+            check_snapshot(&s, Some(&h), &agent.policy.c, false, false)
+                .context("live check after WALK, before torque enable")?;
             real.imu.record();
             real.buses.begin_supported_walk(TOTAL);
             real.walk_ready = true;
@@ -528,7 +528,9 @@ pub fn run(
         }
         let off = real.buses.verified_off();
         let released = attempted && off.iter().all(|v| *v);
-        if released {
+        if !attempted {
+            eprintln!("No arming attempted. No walking targets were sent.");
+        } else if released {
             println!("All 19 servos verified torque OFF.");
         } else if attempted {
             eprintln!("TORQUE RELEASE UNVERIFIED. Support WR2 and cut power immediately.");

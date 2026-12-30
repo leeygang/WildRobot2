@@ -325,7 +325,9 @@ def assess(root):
         actor_manifest=MANIFEST,
         sim_reference="Nominal MJX, normal tempo, 20 ms command delay and 20 ms encoder lag",
     )
-    if not released:
+    if capture.get("arm_requested") is False:
+        errors.append("Stopped before arming. No walking targets were sent.")
+    elif not released:
         errors.append("Torque release unverified or trial cancelled before arming")
     rows = timeline(ticks, sim)
     write_csv(root / "timeline.csv", rows)
@@ -393,8 +395,11 @@ def assess(root):
         for role in ROLES
     }
     preflight = load(traces / "preflight.json")
-    require(len(preflight) == 1500, "Read-only preflight incomplete")
-    report["preflight"] = check_samples(preflight, c, build, groups, False)
+    # Older Pi builds wrote the readings array directly.
+    if isinstance(preflight, list):
+        preflight = {"readings": preflight, "warnings": {}}
+    report["preflight"] = check_samples(preflight["readings"], c, build, groups, False)
+    report["preflight"]["pi_warnings"] = preflight["warnings"]
     report["max_action_replay_error"] = verify_commands(ticks, bundle, build)
     report["delivery"], encoders = deliveries(ticks, capture["bus"]["boards"], build, c)
     write_csv(root / "encoders.csv", encoders)
