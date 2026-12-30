@@ -2,7 +2,6 @@
 
 import errno
 import hashlib
-import json
 import os
 from pathlib import Path
 import pty
@@ -45,8 +44,6 @@ def run(tmp_path):
         home / "projects/WildRobot2/wr2/descriptions/wr2/motors.yml": "motors",
         tmp_path / "onnxruntime.py": "",
         tmp_path / "wr2/__init__.py": "",
-        tmp_path
-        / "wr2/tools/assess_rust_delivery.py": 'import os, sys\nsys.exit(int(os.environ["FAIL"] == "verify"))',
         tmp_path / "wr2/tools/assess_rust_walk.py": 'print("review")',
     }.items():
         write(name, val)
@@ -102,29 +99,9 @@ echo deploy >> stages
 cp stub.log build/wrdev-walk/deploy.log
 """,
     )
-    for folder in [
-        build / DELIVERY,
-        tmp_path / BASE / DELIVERY / "traces",
-        tmp_path / "new_report",
-    ]:
-        for name, body in {
-            "REVISION": revision,
-            "hashes": binary + "  wr2",
-            "bundle-manifest.json": "actor",
-            "motors.yml": "motors",
-            "delivery.json": "report",
-            "summary.json": '{"passed":true,"release_verified":true}',
-        }.items():
-            write(folder / name, body)
     write(
         tmp_path / "scripts/qualify_rust_delivery.sh",
-        f"""
-echo delivery >> stages
-[[ $FAIL != delivery ]] || exit 1
-[[ $FAIL != no_report ]] || exit 0
-mkdir -p {BASE}/delivery_20260101_010104
-cp -R new_report {BASE}/delivery_20260101_010104/traces
-""",
+        '[[ "$*" == "--walk-bundle" ]] || exit 2\necho delivery >> stages\n',
     )
     # Execute the launcher's real file probe against the simulated Pi directory.
     stubs = r"""
@@ -134,8 +111,14 @@ ssh() {
         [[ $FAIL != ssh ]] || return 255
         /bin/sh -c "${cmd//\/home\/leeygang/$HOME}"
     else
+        [[ $cmd == *"supported-walk --armed --bundle"* && $cmd != *"delivery"* ]] || return 2
+        [[ $cmd == *'replay --bundle'* && $cmd == *'motors.yml'* ]] || return 2
+        echo 'Pi results: walk'
+        if [[ $FAIL == cancel ]]; then
+            echo 'No arming attempted. Walk cancelled.'
+            return 1
+        fi
         echo walk >> stages
-        echo 'Pi results: fixture'
         echo 'All 19 servos verified torque OFF'
         [[ $FAIL != walk ]]
     fi
@@ -182,7 +165,7 @@ scp() { :; }
                     output += chunk.decode()
                     if "Type CHECKED" in output:
                         proc.kill()
-                        pytest.fail("Launcher blocked automatic preflight")
+                        pytest.fail("Launcher added an extra confirmation")
         finally:
             os.close(master)
             if slave is not None:
@@ -197,68 +180,40 @@ scp() { :; }
 @pytest.mark.parametrize(
     "scenario,expected",
     [
-        ("first", ["linux", "deploy", "delivery", "walk"]),
+        ("first", ["linux", "deploy", "walk"]),
         ("unchanged", ["walk"]),
-        ("first_delivery", ["delivery", "walk"]),
-        ("calibration", ["delivery", "walk"]),
-        ("runtime", ["linux", "deploy", "delivery", "walk"]),
-        ("missing_pi_build", ["linux", "deploy", "delivery", "walk"]),
-        ("previous_binary", ["delivery", "walk"]),
-        ("unverified_delivery", ["delivery", "walk"]),
-        ("missing_remote_report", ["delivery", "walk"]),
-        ("failed_walk", ["delivery", "walk"]),
-        ("incomplete_walk", ["delivery", "walk"]),
-        ("operator_unverified", ["delivery", "walk"]),
-        ("success", ["walk"]),
+        ("calibration", ["walk"]),
+        ("runtime", ["linux", "deploy", "walk"]),
+        ("pose", ["linux", "deploy", "walk"]),
+        ("missing_pi_build", ["linux", "deploy", "walk"]),
+        ("stale_reports", ["walk"]),
     ],
 )
 def test_combined_stages(tmp_path, run, scenario, expected):
     pi = tmp_path / "pi"
     if scenario == "first":
         (tmp_path / "build/wrdev-walk/deploy.log").unlink()
-    if scenario in ("first", "first_delivery"):
-        (tmp_path / BASE / DELIVERY).rename(tmp_path / "archived")
     elif scenario == "calibration":
         write(pi / "projects/WildRobot2/wr2/descriptions/wr2/motors.yml", "changed")
     elif scenario == "runtime":
         write(pi / BUILD / "runtime/target/release/wr2", "changed")
+    elif scenario == "pose":
+        write(pi / BUILD / "session/standing_pose.json", "changed")
     elif scenario == "missing_pi_build":
         (pi / BUILD).rename(pi / "archived")
-    elif scenario == "previous_binary":
-        write(tmp_path / BASE / DELIVERY / "traces/hashes", "old binary")
-    elif scenario == "unverified_delivery":
-        write(
-            tmp_path / BASE / DELIVERY / "traces/summary.json",
-            '{"passed":true,"release_verified":false}',
-        )
-    elif scenario == "missing_remote_report":
-        (pi / BUILD / DELIVERY / "delivery.json").unlink()
-    elif scenario in (
-        "failed_walk",
-        "incomplete_walk",
-        "operator_unverified",
-        "success",
-    ):
-        folder = tmp_path / BASE / WALK
-        write(
-            folder / "summary.json",
-            json.dumps(dict(passed=True, release_verified=scenario != "failed_walk")),
-        )
-        if scenario != "incomplete_walk":
-            write(
-                folder / "walk_review.json",
-                json.dumps(
-                    dict(
-                        verdict="unverified"
-                        if scenario == "operator_unverified"
-                        else "passed",
-                        operator_confirmed=scenario != "operator_unverified",
-                    )
-                ),
-            )
+    elif scenario == "stale_reports":
+        write(tmp_path / BASE / DELIVERY / "traces/delivery.json", "")
+        write(tmp_path / BASE / WALK / "summary.json", '{"passed":false}')
     code, stages, output = run()
     assert (code, stages) == (0, expected), output
-    assert "review" in output
+    assert "Servo power ON, torque OFF" in output
+    assert "power OFF" not in output and "review" in output.splitlines()
+    assert not list((tmp_path / BASE).glob("walk_*/delivery-proof"))
+
+
+def test_explicit_delivery_stays_separate(run):
+    code, stages, output = run(mode="--delivery")
+    assert (code, stages) == (0, ["delivery"]), output
 
 
 def test_standalone_walk_does_not_auto_deploy_or_move_fixture(run):
@@ -266,21 +221,22 @@ def test_standalone_walk_does_not_auto_deploy_or_move_fixture(run):
     assert (code, stages) == (0, ["walk"]), output
 
 
-@pytest.mark.parametrize(
-    "fail", ["linux", "deploy", "delivery", "no_report", "verify", "ssh", "walk"]
-)
+@pytest.mark.parametrize("fail", ["linux", "deploy", "ssh", "walk", "cancel"])
 def test_no_fallthrough_or_retry(tmp_path, run, fail):
-    if fail in ("linux", "deploy", "delivery", "no_report"):
+    if fail in ("linux", "deploy"):
         (tmp_path / "build/wrdev-walk/deploy.log").unlink()
     code, stages, output = run(fail)
     assert code != 0, output
     if fail == "linux":
         assert stages == ["linux"]
     assert stages.count("walk") == int(fail == "walk"), output
-    assert stages.count("delivery") == int(fail in ("delivery", "no_report")), output
+    assert "delivery" not in stages
+    if fail == "cancel":
+        assert "review" not in output.splitlines()
+        assert "No release confirmation" not in output
 
 
-def test_no_local_confirmation_before_preflight():
+def test_launcher_uses_attended_terminal_with_no_extra_prompt():
     for script in ("qualify_rust_delivery.sh", "qualify_rust_walk.sh"):
         source = (ROOT / "scripts" / script).read_text()
         assert "CHECKED" not in source
@@ -296,4 +252,6 @@ def test_delivery_countdown_keeps_walk_separate():
         < delivery.index(".current_plan(true)")
         < delivery.index("self.robot.buses.arm(plan.start)?")
     )
-    assert 'answer.trim() == "WALK"' in walk
+    assert walk.index('answer.trim() != "WALK"') < walk.index("Real::connect(")
+    assert "walk_preflight" not in walk and "delivery.json" not in walk
+    assert walk.index("recheck_before_motion") < walk.index("real.walk_ready = true")

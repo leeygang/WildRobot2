@@ -1,5 +1,5 @@
 //! One attended walking experiment. No general arming permission is changed.
-use super::{Mock, Real, RobotBackend, Snapshot, delivery};
+use super::{Mock, Real, RobotBackend, Snapshot};
 use crate::{
     agent::{Agent, Mode},
     config::{Contract, Hardware, Joints, LEGS, PERIOD, ROLES, digest},
@@ -275,28 +275,6 @@ impl Stationary {
         }
         Ok(())
     }
-}
-
-fn evidence(dir: &Path, config: &Path) -> Result<()> {
-    let report: Value = serde_json::from_slice(&fs::read(dir.join("delivery.json"))?)?;
-    let hashes = fs::read_to_string(dir.join("hashes"))?;
-    let binary = digest(&fs::read(std::env::current_exe()?)?);
-    ensure!(
-        hashes.split_whitespace().next() == Some(binary.as_str())
-            && digest(&fs::read(dir.join("bundle-manifest.json"))?) == MANIFEST
-            && fs::read(dir.join("motors.yml"))? == fs::read(config)?,
-        "delivery binary, actor or calibration changed"
-    );
-    ensure!(
-        report["passed"] == true
-            && report["all_torque_enabled"] == true
-            && report["release_verified"] == true
-            && report["verified_off"] == json!(vec![true; 19])
-            && report["settled"].as_array().is_some_and(|a| a.len() == 3)
-            && report["ticks"].as_array().is_some_and(|a| a.len() >= 170),
-        "missing successful Rust delivery and release"
-    );
-    Ok(())
 }
 
 #[cfg(test)]
@@ -625,7 +603,7 @@ pub fn run(
     bundle: &Path,
     config: &Path,
     path: &Path,
-    proof: Option<&Path>,
+    armed: bool,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     ensure!(
@@ -644,7 +622,23 @@ pub fn run(
     let home = h.standing;
     let command = expected(PREP, &c).1;
     let policy = Walk::new(c, model, 0, 1)?;
-    let log = Log::open(path, proof.map(|_| &h))?;
+    if armed {
+        println!(
+            "Servo power ON. Support WR2 and hold still for IMU startup. Residual torque may release."
+        );
+        println!("Zero → saved stance → 4.8 s walk at 4.98 cm/s → return to stance and release.");
+        print!(
+            "Confirm the harness can catch WR2 through release. Type WALK to start or Enter to cancel: "
+        );
+        io::stdout().flush()?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        if answer.trim() != "WALK" || stop.load(Ordering::Acquire) {
+            eprintln!("No arming attempted. Walk cancelled.");
+            anyhow::bail!("cancelled before opening robot devices");
+        }
+    }
+    let log = Log::open(path, armed.then_some(&h))?;
     let origin = Instant::now();
     let mut agent = Agent {
         policy,
@@ -653,13 +647,12 @@ pub fn run(
         steps: WALK,
         home,
         hardware: Some(&h),
-        realtime: proof.is_some(),
+        realtime: armed,
         origin,
         stop: &stop,
         log: &log,
     };
-    let result = if let Some(dir) = proof {
-        evidence(dir, config)?;
+    let result = if armed {
         let mut real = Real::connect(
             &h,
             &agent.policy.c,
@@ -669,30 +662,10 @@ pub fn run(
         )?;
         let mut attempted = false;
         let result = (|| -> Result<()> {
-            delivery::walk_preflight(
-                &mut real,
-                &mut agent.policy,
-                &stop,
-                command,
-                &path.with_file_name("preflight.json"),
-            )?;
-            println!(
-                "Preflight finished. Fit overhead fall arrest, clear all limbs and the walkway, keep cutoff in reach."
-            );
-            println!(
-                "All 19 servos to zero, then standing. Normal tempo, 4.98 cm/s for 4.8 s, return, hold and release."
-            );
-            print!(
-                "Confirm the harness can catch WR2 through release. Type WALK to arm once or Enter to cancel: "
-            );
-            io::stdout().flush()?;
-            let mut answer = String::new();
-            io::stdin().read_line(&mut answer)?;
-            ensure!(
-                answer.trim() == "WALK" && !stop.load(Ordering::Acquire),
-                "cancelled before arming"
-            );
-            real.zero_yaw = None;
+            for finding in &real.buses.startup_findings {
+                eprintln!("\x1b[33mWARNING {finding}. Rechecking before motion.\x1b[0m");
+            }
+            real.buses.recheck_before_motion(&h, &stop)?;
             agent
                 .ready(&mut real)
                 .context("live check after WALK, before torque enable")?;

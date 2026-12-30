@@ -267,6 +267,19 @@ def test_align_to_completed_writes_and_deduplicate_replies():
     assert result["left_leg"]["tick_to_last_write_ms"]["max"] == pytest.approx(5.0)
 
 
+def test_direct_walk_needs_no_preflight_file_and_old_recordings_still_load(tmp_path):
+    _, _, build, c = trace()
+    assert walk.recorded_preflight(tmp_path, c, build) is None
+    path = tmp_path / "preflight.json"
+    walk.save(path, [None])
+    old = walk.recorded_preflight(tmp_path, c, build)
+    assert old["ticks"] == 0 and old["pi_warnings"] == {}
+    walk.save(path, {"readings": [], "warnings": {"old finding": 1}})
+    assert walk.recorded_preflight(tmp_path, c, build)["pi_warnings"] == {
+        "old finding": 1
+    }
+
+
 def test_partial_delivery_analysis_uses_only_shared_completions(tmp_path):
     ticks, boards, build, c = trace()
     boards[1].pop()

@@ -42,13 +42,11 @@ enum Task {
         hardware_config: PathBuf,
         #[arg(long)]
         log: PathBuf,
-        #[arg(long, conflicts_with_all=["armed","delivery"])]
+        #[arg(long, conflicts_with = "armed", required_unless_present = "armed")]
         dry_run: bool,
-        #[arg(long, requires = "delivery")]
+        /// Request one harness-supported zero, stand and walk sequence. Requires WALK.
+        #[arg(long)]
         armed: bool,
-        /// Same-build attended fixture evidence directory.
-        #[arg(long, requires = "armed")]
-        delivery: Option<PathBuf>,
     },
     /// Attended 19-servo fixture test. Performs its own 1,500-tick preflight.
     Delivery {
@@ -125,6 +123,24 @@ enum Tempo {
     Half,
 }
 
+#[test]
+fn supported_walk_needs_one_explicit_mode_and_no_fixture_report() {
+    let args = [
+        "wr2",
+        "supported-walk",
+        "--bundle",
+        "bundle",
+        "--hardware-config",
+        "motors.yml",
+        "--log",
+        "walk.jsonl",
+    ];
+    assert!(Cli::try_parse_from(args).is_err());
+    assert!(Cli::try_parse_from(args.into_iter().chain(["--armed"])).is_ok());
+    assert!(Cli::try_parse_from(args.into_iter().chain(["--dry-run"])).is_ok());
+    assert!(Cli::try_parse_from(args.into_iter().chain(["--dry-run", "--armed"])).is_err());
+}
+
 fn main() -> Result<()> {
     let task = Cli::parse().task;
     let bundle = match &task {
@@ -148,11 +164,10 @@ fn main() -> Result<()> {
             log,
             dry_run,
             armed,
-            delivery,
         } => {
             ensure!(
                 dry_run || (armed && io::stdin().is_terminal()),
-                "choose --dry-run or use an attended terminal with --armed and --delivery"
+                "choose --dry-run or use an attended terminal with --armed"
             );
             return robot::supported::run(
                 contract,
@@ -160,7 +175,7 @@ fn main() -> Result<()> {
                 &bundle,
                 &hardware_config,
                 &log,
-                delivery.as_deref(),
+                armed,
                 stop,
             );
         }

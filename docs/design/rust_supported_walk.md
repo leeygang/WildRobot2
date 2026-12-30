@@ -15,61 +15,34 @@ a safe stop. Do not automatically retry a powered trial.
 
 ## Run from Mac Terminal
 
-**The fixture stroke starts automatically after a five-second countdown
-if delivery is needed.** Start at the repository root with motor power **off**. Support WR2's
-full weight, including both arms, and stop other controllers. Keep the
-Pi and USB adapters connected. Use one command for the attended workflow.
+Fit the overhead harness and clear the full range of motion before
+switching on servo power. Stop other controllers. Start with **servo
+power ON and torque OFF**. Leave the Pi, USB adapters and servos powered
+through the trial. Keep the physical cutoff within reach.
 
 ```bash
 bash scripts/qualify_rust_walk.sh --run
 ```
 
-1. The Mac checks the deployment log and verifies the Pi's revision,
-   binary, bundle manifest and standing pose over SSH. It reuses a
-   matching installation. Otherwise it runs the [Linux PC build and tests](../../runtime/README.md#build-on-the-linux-pc-from-the-mac)
-   and installs the verified ARM64 package on the Pi. If Linux is unreachable
-   the command stops before deployment. No Rust executable runs on the Mac.
-2. If delivery is required, inspect the buses with power off and suspend
-   WR2 with both feet clear. Power the servos when supported. Preflight
-   starts automatically. Review the targets during the countdown. Press
-   Ctrl-C to cancel. Stay clear of the robot and keep the cutoff accessible.
-3. Support the robot and **switch motor power off as soon as all 19
-   releases are confirmed**. The Mac checks the report. Fit the overhead
-   harness before powering the servos again. Walk preflight starts
-   automatically. Type `WALK` only when ready for one walk. The Mac
-   collects the traces and asks for observations.
+1. **Build and deploy.** The Mac reuses a verified installation if the
+   revision, binary, actor and standing pose still match. Otherwise it runs
+   the [Linux build and tests](../../runtime/README.md#build-on-the-linux-pc-from-the-mac)
+   and installs the ARM64 package. Type `WALK` in the same terminal when
+   ready. Enter cancels before the Pi opens the robot devices.
+2. **Move to zero.** Keep the torso supported and still while the IMU
+   starts. The Pi reads the current servo positions and checks ID, mode,
+   travel and torque. Startup can release residual torque. The Pi enables
+   torque at the measured pose, then moves all 19 servos to calibrated zero.
+3. **Move to standing.** WR2 ramps to the saved standing pose and checks
+   settling. Allow foot contact and keep the harness ready to catch a fall.
+4. **Walk.** The actor runs for 240 ticks. WR2 then returns to standing,
+   holds and releases torque. The Mac collects the traces for review.
 
-**Startup can release a loaded joint before the test.** Support WR2
-throughout startup. The Pi waits up to 120 seconds for power only while
-all 19 configured IDs are silent. A reply on any bus starts a scan of
-every ID. Like [ToddlerBot's port scan](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_mch.cpp#L24-L64),
-it continues past missing IDs. The console lists per-bus counts and
-warnings for individual servos.
-
-If the scan is incomplete, the Pi runs the 1,500 diagnostic ticks without
-motor writes. Existing torque may still be on. Cancel with Ctrl-C and cut
-power before touching wiring. After diagnostics, the Pi discards those
-readings and scans again with up to three retries. A recovered servo can
-proceed in the same session. A complete scan checks identity, mode, travel,
-position and torque state. The Pi then releases residual torque and verifies
-torque off. Missing live feedback or unconfirmed release prevents arming.
-The delivery countdown and separate `WALK` confirmation still apply.
-
-The 1,500 read-only ticks are diagnostic for both delivery and walking.
-Timing, sensor and inference findings appear as yellow warnings. The Pi
-counts repeated findings and saves a null entry for an unavailable sample.
-The Mac records these findings in the preflight section of the summary.
-Earlier readings do not veto a valid live check. Cancellation, a stopped
-hardware worker or an unexpected motor write still invalidates the run.
-The Pi independently checks current feedback and safe targets before
-enabling torque. The powered checks and release verification still apply.
-
-The launcher reuses the latest matching delivery only if its report and
-the Pi's calibration still match and all later walks passed, including
-release and operator review. Failed, incomplete or unverified trials require
-fresh delivery. If you changed wiring or replaced a servo without changing
-the calibration file, run `--delivery` first. A cancellation or failure
-ends the command. No powered trial is retried automatically.
+The walk has no fixture stroke, delivery-report dependency, 30-second
+diagnostic recording or power cycle. The live checks use current hardware
+feedback. A missing reply triggers a fresh scan with up to three retries
+before motion. A failed live check prevents arming. The separate
+`--delivery` command still runs the suspended fixture test when requested.
 
 ## Isolating a silent servo bus
 
@@ -160,7 +133,7 @@ and uses `pitch_best_normal_1.npz` beside it. The Mac needs its WR2
 `leeygang@wrdev.local`. New builds also need SSH access to the Linux PC
 at `LINUX_PUBLIC_IP` and `LINUX_PUBLIC_PORT` (default 22).
 
-### 1. Deploy with motor power off
+### Deploy separately
 
 ```bash
 python3 scripts/rust_linux.py
@@ -173,7 +146,7 @@ matches 240 policy steps across 965 ticks. The Mac packages the result in
 `build/rust-linux`. The Pi verifies and installs it without opening any
 devices. The separate `--deploy` command still offers an explicit Pi build.
 
-### 2. Check command delivery on the fixture
+### Optional delivery check on the fixture
 
 With servo power off check the right elbow (ID 42) for clearance, binding
 and heat. Secure the torso rigidly with both feet unloaded and support the
@@ -184,7 +157,7 @@ buses with torque off.
 bash scripts/qualify_rust_walk.sh --delivery
 ```
 
-Preflight starts automatically. The Pi prints the targets and counts down
+This optional test runs a 1,500-tick preflight. The Pi prints the targets and counts down
 five seconds before the [small 19-servo stroke](runtime.md#attended-rust-delivery-test-for-all-19-servos).
 It requires an attended terminal. Press Ctrl-C to cancel.
 The Pi keeps the displayed stroke direction when a fresh reading changes
@@ -198,11 +171,10 @@ not repeat preflight. The report includes `confirmation_feedback` and
 
 Wait for all 19 torque-off confirmations. Cut motor power before changing
 the fixture. Review the independent Mac verification in
-`results/runtime/rust_walk/delivery_*/traces/summary.json`. A failed
-or missing delivery blocks the walk. Changing the calibration, binary
-or actor requires new matching evidence.
+`results/runtime/rust_walk/delivery_*/traces/summary.json`. Resolve any
+hardware faults before another powered trial.
 
-### 3. One harness-supported walk
+### One harness-supported walk with an existing deployment
 
 Fit the overhead harness with motor power off. It must catch the full body
 through zeroing, knee flexion, a fall and release. Keep the limbs and feet
@@ -217,9 +189,8 @@ Power the servos with torque off only after setup.
 bash scripts/qualify_rust_walk.sh --walk
 ```
 
-The Mac rechecks the most recent candidate delivery and starts the
-30-second read-only preflight with inference running.
-Press Enter to cancel, or type `WALK` to authorize **one** fixed trial.
+The Mac uses the existing deployment. At the prompt, press Enter to cancel
+or type `WALK` to authorize **one** fixed trial.
 
 | Stage | Duration | Action |
 |---|---:|---|
@@ -301,7 +272,7 @@ feedback.
 
 | Phase | What prevents progress |
 |---|---|
-| Before torque enable | Failed deployment or delivery evidence, missing calibration, invalid device ID or mode, unsafe travel, unverified initial torque-off, missing live feedback, a correction over five units, or cancellation at `WALK` |
+| Before torque enable | Failed deployment, missing calibration, invalid device ID or mode, unsafe travel, unverified initial torque-off, missing live feedback, a correction over five units, or cancellation at `WALK` |
 | Zero and standing holds | Fewer than three fresh replies per joint, position errors above the settling limits, or gyro RMS over 0.10 rad/s in the last half-second |
 | Any powered tick | Missing or invalid encoder, missing or stale temperature or torque status (5 s), temperature at or above 80°C, or unexpected loss of torque |
 | IMU and posture | Invalid observations, IMU saturation, a gap over 50 ms in raw ICM acquisition that invalidates the orientation estimate, or combined torso tilt reaching 0.50 rad (28.65°) |
@@ -314,7 +285,7 @@ The 100 ms encoder limit uses the last successful reply for each servo.
 The command watchdog uses the command's submission time. A successful
 write does not refresh the encoder timestamp.
 
-### 4. Review the evidence
+### Review the evidence
 
 After verified release, support WR2 and turn motor power off. Logs and the
 automated summary save without input. Only a successful automated check
@@ -367,7 +338,7 @@ Each `results/runtime/rust_walk/walk_*` directory retains the following.
   transition through release. Torque-off confirmation times bound what
   the host observed and do not give the exact mechanical release time.
 * `walk_review.json` records physical observations separately. The local
-  bundle, preflight, calibration, pose, checksums, replay and terminal
+  bundle, calibration, pose, checksums, replay and terminal
   logs support reanalysis. On a failure, keep the entire run, including
   partial files. Never interpret missing release evidence as torque off.
 

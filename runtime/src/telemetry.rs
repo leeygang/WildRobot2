@@ -61,7 +61,11 @@ impl Log {
             .name("wr2-log".into())
             .spawn(move || {
                 let mut stage = "";
+                let mut supported_walk = false;
                 for record in rx {
+                    if let Record::Event(e) = &record && e["event"] == "start" {
+                        supported_walk = e["supported_walk"] == true;
+                    }
                     if let Record::Event(e) = &record && e["event"] == "walk_warning" {
                         eprintln!("\x1b[33mWARNING {}\x1b[0m", e["reason"].as_str().unwrap_or("Walk timing"));
                     }
@@ -82,7 +86,12 @@ impl Log {
                     if let (Record::Tick(tick), Some(boards)) = (&record, &boards) {
                         if tick.state != stage {
                             stage = tick.state;
-                            eprintln!("[{stage}] tick {} at {:.3} s", tick.index, tick.time_s);
+                            match (supported_walk, stage) {
+                                (true, "zero") => eprintln!("[2/4] Moving to calibrated zero."),
+                                (true, "prepare") => eprintln!("[3/4] Moving to the saved standing pose."),
+                                (true, "walk") => eprintln!("[4/4] Walking."),
+                                _ => eprintln!("[{stage}] tick {} at {:.3} s", tick.index, tick.time_s),
+                            }
                         }
                         let mut row = serde_json::to_value(tick)?;
                         row["hardware"] = hardware_record(tick, boards)?;

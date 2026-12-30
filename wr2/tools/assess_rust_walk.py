@@ -376,6 +376,23 @@ def faults(events, capture, released):
     )
 
 
+def recorded_preflight(traces, c, build):
+    """Only older walking sessions include a separate read-only recording."""
+    path = traces / "preflight.json"
+    if not path.is_file():
+        return None
+    data = load(path)
+    if isinstance(data, list):
+        data = {"readings": data, "warnings": {}}
+    groups = {
+        role: [c.actuator_names.index(m.name) for m in build.boards[role]]
+        for role in ROLES
+    }
+    result = check_samples(data["readings"], c, build, groups, False)
+    result["pi_warnings"] = data["warnings"]
+    return result
+
+
 def assess(root):
     traces = root / "traces"
     bundle = PolicyBundle.load(root / "bundle")
@@ -489,16 +506,7 @@ def assess(root):
         and all(t["index"] == i for i, t in enumerate(ticks)),
         "Unexpected phase order",
     )
-    groups = {
-        role: [c.actuator_names.index(m.name) for m in build.boards[role]]
-        for role in ROLES
-    }
-    preflight = load(traces / "preflight.json")
-    # Older Pi builds wrote the readings array directly.
-    if isinstance(preflight, list):
-        preflight = {"readings": preflight, "warnings": {}}
-    report["preflight"] = check_samples(preflight["readings"], c, build, groups, False)
-    report["preflight"]["pi_warnings"] = preflight["warnings"]
+    report["preflight"] = recorded_preflight(traces, c, build)
     report["max_action_replay_error"] = verify_commands(ticks, bundle, build)
     report["delivery"], encoders = deliveries(ticks, capture["bus"]["boards"], build, c)
     write_csv(root / "encoders.csv", encoders)

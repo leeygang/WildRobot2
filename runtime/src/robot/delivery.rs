@@ -1,5 +1,4 @@
-//! Attended HTD-45H delivery fixture. Only this fixed trajectory may run
-//! before timing qualification. The policy runs for load, never for targets.
+//! Standalone HTD-45H fixture test. The policy runs for load, never for targets.
 use super::{Real, RobotBackend, Snapshot, check_snapshot};
 use crate::{
     config::{Contract, Hardware, PERIOD, ROLES, Units},
@@ -562,40 +561,6 @@ impl Fixture<'_, '_> {
     }
 }
 
-pub(super) fn walk_preflight(
-    robot: &mut Real,
-    policy: &mut Walk,
-    stop: &Arc<AtomicBool>,
-    command: [f32; 3],
-    path: &Path,
-) -> Result<()> {
-    let file = File::create_new(path)?;
-    let mut report = Report::default();
-    let check = Fixture {
-        robot,
-        policy,
-        report: &mut report,
-        stop,
-        command,
-    }
-    .preflight();
-    #[derive(Serialize)]
-    struct Preflight {
-        readings: Vec<Option<Reading>>,
-        warnings: BTreeMap<String, usize>,
-    }
-    let mut writer = BufWriter::new(file);
-    serde_json::to_writer(
-        &mut writer,
-        &Preflight {
-            readings: report.preflight,
-            warnings: report.preflight_warnings,
-        },
-    )?;
-    writer.flush()?;
-    check
-}
-
 pub fn run(h: &Hardware, mut policy: Walk, stop: Arc<AtomicBool>, path: &Path) -> Result<()> {
     ensure!(
         matches!(h.spi, SpiConfig::Icm { .. }) && h.imu.calibrated(h.spi),
@@ -613,7 +578,7 @@ pub fn run(h: &Hardware, mut policy: Walk, stop: Arc<AtomicBool>, path: &Path) -
         &policy.c,
         Instant::now(),
         stop.clone(),
-        super::Startup::Attended,
+        super::Startup::Fixture,
     ) {
         Ok(robot) => robot,
         Err(error) => {

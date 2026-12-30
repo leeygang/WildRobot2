@@ -85,7 +85,7 @@ with the pinned ARM64 ONNX Runtime. With motor power off, use
 `bash scripts/qualify_rust_walk.sh --deploy-linux` to install it on the Pi.
 That command checks the revision and package hashes and never compiles
 or arms the robot. The ARM64 executable still needs validation on real
-hardware. Follow the separate [attended delivery and walking checks](../docs/design/rust_supported_walk.md#2-check-command-delivery-on-the-fixture).
+hardware. Follow the [attended walking instructions](../docs/design/rust_supported_walk.md#run-from-mac-terminal).
 The existing `--deploy` command still builds on the Pi.
 
 ## Build and test on a development machine
@@ -175,9 +175,10 @@ by the existing Python read-only analyzer.
 ## Powered operation
 
 For the reviewed +186.68M actor, use the [attended Rust walk](../docs/design/rust_supported_walk.md)
-from the Mac. It has a dedicated fixed trajectory, matching delivery
-evidence, a fresh 1,500-tick preflight and a separate confirmation. It
-leaves general arming permissions unchanged. The existing Rust `qualify`
+from the Mac. With servo power on, torque off and the harness fitted,
+run `bash scripts/qualify_rust_walk.sh --run`. Type `WALK` once to authorize
+zeroing, the saved standing pose and the walk. Fixture delivery is a
+separate optional test. General arming permissions stay unchanged. The existing Rust `qualify`
 commands remain previews and read-only diagnostics. The
 [Python qualification procedure](../docs/design/runtime.md#read-only-qualification-and-supported-trials)
 is separate from this experiment.

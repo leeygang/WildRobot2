@@ -165,6 +165,13 @@ pub enum Startup {
     ReadOnly,
     RequireOff,
     Attended,
+    Fixture,
+}
+
+impl Startup {
+    fn attended(self) -> bool {
+        matches!(self, Self::Attended | Self::Fixture)
+    }
 }
 
 // Leave time for the operator to switch power on. One reply anywhere is
@@ -236,7 +243,9 @@ impl Workers {
                 crate::htd::Htd::open(&h.ports[b]).with_context(|| format!("opening {role}"))?;
             ports.push(bus);
         }
-        if startup == Startup::Attended {
+        // Only the standalone fixture allows time to turn on the supply.
+        // Walking starts with servo power already on, including any rescans.
+        if startup == Startup::Fixture {
             let mut next_notice = 0;
             while origin.elapsed() < Duration::from_secs(120)
                 && all_silent(&mut ports, &h.buses, &workers.shared.stop)?
@@ -261,7 +270,7 @@ impl Workers {
                         .filter(|[low, high]| *low > 0 && low < high);
                     if !limits.is_some_and(|[low, high]| low <= 9600 && high >= 12600) {
                         ensure!(
-                            startup == Startup::Attended,
+                            startup.attended(),
                             "EEPROM voltage limits incompatible with ID {}",
                             motor.id
                         );
@@ -280,7 +289,7 @@ impl Workers {
             }
             if !workers.startup_findings.is_empty() {
                 ensure!(
-                    startup == Startup::Attended,
+                    startup.attended(),
                     "{}",
                     workers.startup_findings.join(", ")
                 );
@@ -542,7 +551,7 @@ fn startup_loaded(bus: &mut impl Bus, m: &Motor, startup: Startup) -> Result<boo
     }
     match bus.read_field(m.id, 32)? {
         Some(0) => Ok(false),
-        Some(1) if startup == Startup::Attended => Ok(true),
+        Some(1) if startup.attended() => Ok(true),
         Some(1) => anyhow::bail!("expected torque off on ID {}", m.id),
         _ => anyhow::bail!("missing or invalid torque status on ID {}", m.id),
     }
