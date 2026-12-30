@@ -85,8 +85,18 @@ def run(tmp_path):
     write(tmp_path / "build/wrdev-walk/deploy.log", log)
     write(tmp_path / "stub.log", log)
     write(
+        tmp_path / "scripts/rust_linux.py",
+        """
+import os, sys
+with open("stages", "a") as out:
+    print("linux",file=out)
+sys.exit(int(os.environ["FAIL"] == "linux"))
+""",
+    )
+    write(
         tmp_path / "scripts/deploy_wrdev.sh",
         """
+[[ "$*" == "--walk --from-linux" ]] || exit 2
 echo deploy >> stages
 [[ $FAIL != deploy ]] || exit 1
 cp stub.log build/wrdev-walk/deploy.log
@@ -187,12 +197,12 @@ scp() { :; }
 @pytest.mark.parametrize(
     "scenario,expected",
     [
-        ("first", ["deploy", "delivery", "walk"]),
+        ("first", ["linux", "deploy", "delivery", "walk"]),
         ("unchanged", ["walk"]),
         ("first_delivery", ["delivery", "walk"]),
         ("calibration", ["delivery", "walk"]),
-        ("runtime", ["deploy", "delivery", "walk"]),
-        ("missing_pi_build", ["deploy", "delivery", "walk"]),
+        ("runtime", ["linux", "deploy", "delivery", "walk"]),
+        ("missing_pi_build", ["linux", "deploy", "delivery", "walk"]),
         ("previous_binary", ["delivery", "walk"]),
         ("unverified_delivery", ["delivery", "walk"]),
         ("missing_remote_report", ["delivery", "walk"]),
@@ -257,13 +267,15 @@ def test_standalone_walk_does_not_auto_deploy_or_move_fixture(run):
 
 
 @pytest.mark.parametrize(
-    "fail", ["deploy", "delivery", "no_report", "verify", "ssh", "walk"]
+    "fail", ["linux", "deploy", "delivery", "no_report", "verify", "ssh", "walk"]
 )
 def test_no_fallthrough_or_retry(tmp_path, run, fail):
-    if fail in ("deploy", "delivery", "no_report"):
+    if fail in ("linux", "deploy", "delivery", "no_report"):
         (tmp_path / "build/wrdev-walk/deploy.log").unlink()
     code, stages, output = run(fail)
     assert code != 0, output
+    if fail == "linux":
+        assert stages == ["linux"]
     assert stages.count("walk") == int(fail == "walk"), output
     assert stages.count("delivery") == int(fail in ("delivery", "no_report")), output
 

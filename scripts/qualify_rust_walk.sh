@@ -117,8 +117,10 @@ if [[ $1 == --run ]]; then
     fi
     case $stage in
         deploy)
-            echo '[1/3] Deploying and testing the walking bundle on the Pi.'
-            bash scripts/deploy_wrdev.sh --walk
+            echo '[1/3] Building and testing the walking bundle on the Linux PC.'
+            python3 scripts/rust_linux.py
+            echo '[1/3] Installing the verified ARM64 build on the Pi.'
+            bash scripts/deploy_wrdev.sh --walk --from-linux
             load_deployment || { echo 'Deployment verification failed.' >&2; exit 1; }
             ;;
         delivery | walk) echo "[1/3] Verified existing build $revision." ;;

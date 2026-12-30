@@ -25,8 +25,9 @@ bash scripts/qualify_rust_walk.sh --run
 
 1. The Mac checks the deployment log and verifies the Pi's revision,
    binary, bundle manifest and standing pose over SSH. It reuses a
-   matching installation, including one installed with `--deploy-linux`.
-   Otherwise it deploys and builds on the Pi.
+   matching installation. Otherwise it runs the [Linux PC build and tests](../../runtime/README.md#build-on-the-linux-pc-from-the-mac)
+   and installs the verified ARM64 package on the Pi. If Linux is unreachable
+   the command stops before deployment. No Rust executable runs on the Mac.
 2. If delivery is required, inspect the buses with power off and suspend
    WR2 with both feet clear. Power the servos when supported. Preflight
    starts automatically. Review the targets and type `ARM` for the stroke.
@@ -62,20 +63,21 @@ Use the checkout and local results from the reviewed run. The launcher pins
 `results/validation/wr2_pitch10_phase_200m_review/best_bundle` by manifest
 and uses `pitch_best_normal_1.npz` beside it. The Mac needs its WR2
 `.venv` with NumPy, PyYAML and ONNX Runtime and key-based SSH to
-`leeygang@wrdev.local`. The Pi needs the same build prerequisites as
-[the Rust deployment](../../scripts/deploy_wrdev.sh).
+`leeygang@wrdev.local`. New builds also need SSH access to the Linux PC
+at `LINUX_PUBLIC_IP` and `LINUX_PUBLIC_PORT` (default 22).
 
 ### 1. Deploy with motor power off
 
 ```bash
-bash scripts/qualify_rust_walk.sh --deploy
+python3 scripts/rust_linux.py
+bash scripts/qualify_rust_walk.sh --deploy-linux
 ```
 
-This builds in an isolated Pi directory. It runs Rust tests, an offline
-preview, replay and Python/Rust parity checks without opening servo or
-IMU devices. The expected supported replay matches 240 policy steps
-across 965 ticks. Use `--prepare` to build only the transfer archive
-on the Mac. The candidate cache is `build/wrdev-walk`.
+The Linux PC runs Rust tests, an offline preview, replay and Python/Rust
+parity checks before cross-compiling. The expected supported replay
+matches 240 policy steps across 965 ticks. The Mac packages the result in
+`build/rust-linux`. The Pi verifies and installs it without opening any
+devices. The separate `--deploy` command still offers an explicit Pi build.
 
 ### 2. Check command delivery on the fixture
 
