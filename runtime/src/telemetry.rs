@@ -48,6 +48,8 @@ pub struct Log {
     blocking: bool,
 }
 
+pub type EventSink = Box<dyn Fn(Value) -> Result<()> + Send>;
+
 impl Log {
     pub fn open(path: &Path, hardware: Option<&Hardware>) -> Result<Self> {
         let blocking = hardware.is_none();
@@ -123,6 +125,17 @@ impl Log {
     }
     pub fn event(&self, value: Value) -> Result<()> {
         self.write(Record::Event(value))
+    }
+    // Bus owners must never wait for console output while a transfer is pending.
+    pub fn event_sink(&self) -> EventSink {
+        let tx = self.tx.clone();
+        Box::new(move |event| {
+            ensure!(
+                tx.try_send(Record::Event(event)).is_ok(),
+                "logger failed or fell behind"
+            );
+            Ok(())
+        })
     }
     pub fn finish(self) -> Result<()> {
         drop(self.tx);

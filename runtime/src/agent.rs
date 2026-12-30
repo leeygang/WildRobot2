@@ -40,7 +40,15 @@ impl Agent<'_> {
         let read_only = self.mode == Mode::ReadOnly;
         let result = self.execute(robot);
         let end = self.now();
-        // No filesystem, terminal or logger operation can delay the release request.
+        if result.is_err() && self.mode == Mode::SupportedWalk && self.realtime {
+            // Request release first. A stalled USB driver may delay close() for
+            // seconds, so alert the operator before waiting for the workers.
+            self.stop.store(true, Ordering::Release);
+            let _ = self.log.event(json!({
+                "event":"walk_warning", "kind":"release_pending", "time_s":end,
+                "reason":"Trial stopped. Support WR2 and cut servo power. Torque release is not yet confirmed."
+            }));
+        }
         let shutdown = robot.close(result.is_ok() && !read_only);
         if let Err(e) = &result {
             let _ = self

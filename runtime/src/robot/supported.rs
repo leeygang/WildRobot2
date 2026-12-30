@@ -670,7 +670,7 @@ pub fn run(
                 .ready(&mut real)
                 .context("live check after WALK, before torque enable")?;
             real.imu.record();
-            real.buses.begin_supported_walk(TOTAL);
+            real.buses.begin_supported_walk(TOTAL, log.event_sink());
             real.walk_ready = true;
             attempted = true;
             agent.run(&mut real)

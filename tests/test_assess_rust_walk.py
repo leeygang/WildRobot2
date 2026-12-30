@@ -162,6 +162,25 @@ def test_walk_warnings_allow_completion_but_never_mask_a_stop():
     ]
 
 
+def test_recovered_encoder_query_delay_is_a_warning_only():
+    delay = dict(
+        event="walk_warning",
+        kind="tx_delay",
+        bus="left_leg",
+        id=10,
+        command=28,
+        pending=640,
+        elapsed_ms=20.07,
+    )
+    events = [{"event": "start"}, delay, {"event": "complete"}, {"event": "disabled"}]
+    report = walk.faults(events, dict(arm_requested=True, error=None), True)
+    assert report["walk_warnings"] == [delay]
+    assert not report["errors"] and not report["motion_inhibited"]
+    assert walk.progress(events, [{"state": stage} for stage in walk.STAGES])[
+        "complete"
+    ]
+
+
 def test_unavailable_voltage_is_not_zero_or_a_failure():
     missing = [{"event": "voltage_warning", "millivolts": None}]
     assert walk.minimum_voltage(missing, [[31, None, 1]]) is None

@@ -50,6 +50,16 @@ pub trait Bus: Send {
     fn torque(&mut self, id: u8, enable: bool) -> Result<()>;
 }
 
+#[derive(Clone, Copy)]
+pub struct TxDelay {
+    pub id: u8,
+    pub command: u8,
+    pub pending: u32,
+    pub elapsed: std::time::Duration,
+}
+
+type CheckTx = dyn Fn(TxDelay, bool) -> Result<()> + Send;
+
 // serialport's Linux flush() calls tcdrain(), which can sleep inside the
 // kernel indefinitely. Its timeout only bounds retries after EINTR. Poll
 // TIOCOUTQ instead, so a wedged USB adapter cannot hold the bus owner there.
@@ -59,21 +69,37 @@ fn wait_for_tx(
     cmd: u8,
     start: std::time::Instant,
     mut queued: impl FnMut() -> Result<u32>,
+    check: Option<&CheckTx>,
 ) -> Result<()> {
     use std::time::Duration;
     let budget = Duration::from_secs_f64(crate::config::PERIOD);
+    let mut warned = false;
     loop {
         let pending = queued()?;
         if pending == 0 {
             return Ok(());
         }
         let elapsed = start.elapsed();
-        ensure!(
-            elapsed < budget,
-            "HTD transmit queue stalled on ID {id}, command {cmd}: {pending} bytes still pending after {:.2} ms",
-            elapsed.as_secs_f64() * 1000.
-        );
-        std::thread::sleep(Duration::from_micros(100).min(budget - elapsed));
+        if elapsed >= budget {
+            let Some(check) = check else {
+                bail!(
+                    "HTD transmit queue stalled on ID {id}, command {cmd}: {pending} bytes still pending after {:.2} ms",
+                    elapsed.as_secs_f64() * 1000.
+                );
+            };
+            // Poll the same write. The controller's original watchdog still runs.
+            check(
+                TxDelay {
+                    id,
+                    command: cmd,
+                    pending,
+                    elapsed,
+                },
+                !warned,
+            )?;
+            warned = true;
+        }
+        std::thread::sleep(Duration::from_micros(100));
     }
 }
 
@@ -88,22 +114,38 @@ mod device {
     use serialport::{ClearBuffer, SerialPort};
     use std::io::{ErrorKind, Read, Write};
     use std::time::{Duration, Instant};
-    pub struct Htd(Box<dyn SerialPort>);
+    pub struct Htd {
+        port: Box<dyn SerialPort>,
+        check_tx: Option<Box<CheckTx>>,
+    }
     impl Htd {
         pub fn open(port: &str) -> Result<Self> {
-            Ok(Self(
-                serialport::new(port, 115_200)
+            Ok(Self {
+                port: serialport::new(port, 115_200)
                     .timeout(Duration::from_millis(1))
                     .open()?,
-            ))
+                check_tx: None,
+            })
+        }
+        pub fn monitor_tx(&mut self, check: impl Fn(TxDelay, bool) -> Result<()> + Send + 'static) {
+            self.check_tx = Some(Box::new(check));
         }
         fn write(&mut self, id: u8, cmd: u8, params: &[u8]) -> Result<()> {
             ensure!(id <= 253, "broadcast writes are forbidden");
             let (buf, n) = frame(id, cmd, params);
             let start = Instant::now();
-            ensure!(self.0.write(&buf[..n])? == n, "short HTD frame on ID {id}");
-            wait_for_tx(id, cmd, start, || Ok(self.0.bytes_to_write()?))
-                .with_context(|| self.0.name().unwrap_or_else(|| "HTD serial port".into()))
+            ensure!(
+                self.port.write(&buf[..n])? == n,
+                "short HTD frame on ID {id}"
+            );
+            wait_for_tx(
+                id,
+                cmd,
+                start,
+                || Ok(self.port.bytes_to_write()?),
+                self.check_tx.as_deref(),
+            )
+            .with_context(|| self.port.name().unwrap_or_else(|| "HTD serial port".into()))
         }
 
         pub fn preflight(&mut self, m: &Motor) -> Result<Option<[u16; 2]>> {
@@ -136,13 +178,13 @@ mod device {
             Ok(self.query(id, 23)?.map(|v| [v as u16, (v >> 16) as u16]))
         }
         fn query(&mut self, id: u8, cmd: u8) -> Result<Option<u32>> {
-            self.0.clear(ClearBuffer::Input)?;
+            self.port.clear(ClearBuffer::Input)?;
             self.write(id, cmd, &[])?;
             let deadline = Instant::now() + Duration::from_millis(8);
             let mut buf = [0; 128];
             let mut used = 0;
             while Instant::now() < deadline {
-                match self.0.read(&mut buf[used..]) {
+                match self.port.read(&mut buf[used..]) {
                     Ok(0) => bail!("serial port closed"),
                     Ok(n) => used += n,
                     Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted) => {
@@ -182,12 +224,40 @@ mod device {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     #[test]
     fn tx_finishes_only_when_output_queue_drains() -> Result<()> {
         let mut counts = [12, 6, 0].into_iter();
-        wait_for_tx(20, ID_READ, Instant::now(), || Ok(counts.next().unwrap()))?;
+        wait_for_tx(
+            20,
+            ID_READ,
+            Instant::now(),
+            || Ok(counts.next().unwrap()),
+            None,
+        )?;
+        assert_eq!(counts.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn one_warning_while_a_late_encoder_query_drains() -> Result<()> {
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let recorded = observations.clone();
+        let check = move |delay: TxDelay, first| {
+            recorded.lock().unwrap().push((delay.pending, first));
+            Ok(())
+        };
+        let mut counts = [640, 640, 0].into_iter();
+        wait_for_tx(
+            10,
+            POSITION,
+            Instant::now() - Duration::from_micros(20_070),
+            || Ok(counts.next().unwrap()),
+            Some(&check),
+        )?;
+        assert_eq!(*observations.lock().unwrap(), [(640, true), (640, false)]);
         assert_eq!(counts.len(), 0);
         Ok(())
     }
@@ -195,9 +265,9 @@ mod tests {
     #[test]
     fn stuck_tx_reports_the_id_and_command_without_retrying_the_write() {
         let expired = Instant::now() - Duration::from_secs(1);
-        let error = wait_for_tx(20, POSITION, expired, || Ok(6)).unwrap_err();
+        let error = wait_for_tx(20, POSITION, expired, || Ok(6), None).unwrap_err();
         assert!(error.to_string().contains("ID 20, command 28: 6 bytes"));
-        let error = wait_for_tx(24, 1, expired, || bail!("USB disconnected")).unwrap_err();
+        let error = wait_for_tx(24, 1, expired, || bail!("USB disconnected"), None).unwrap_err();
         assert_eq!(error.to_string(), "USB disconnected");
     }
 

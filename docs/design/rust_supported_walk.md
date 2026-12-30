@@ -114,8 +114,11 @@ the USB serial numbers. If the failure moves with the socket, investigate
 that port or hub. If it stays with the right adapter, try a known-good
 data cable, then isolate the adapter and the servo-side wiring.
 
-The Rust transport polls the Linux output queue for one 20 ms control
-period. The previous [serialport flush](https://docs.rs/serialport/4.10.1/src/serialport/posix/tty.rs.html#561-578)
+The Rust transport polls the Linux output queue. A frame still pending
+after 20 ms during an armed supported walk generates a warning. The Pi
+continues checking that transfer under the existing command watchdog.
+Startup, the standalone fixture and torque release retain the short bound.
+The previous [serialport flush](https://docs.rs/serialport/4.10.1/src/serialport/posix/tty.rs.html#561-578)
 could block in `tcdrain` before the receive deadline began. Like
 [ToddlerBot's Linux transport](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_sdk/port_handler_linux.cpp#L151-L159),
 WR2 avoids a blocking drain. WR2 retains a queue check to timestamp host
@@ -211,6 +214,15 @@ fresh feedback, voltage, temperature, torque, tilt and deadlines.
 The general `timing.qualified` setting remains unchanged.
 
 ### Delivery timing during the attended walk
+
+One pending serial transfer generates one yellow `tx_delay` warning at
+20 ms. The warning includes the bus, ID, HTD command, elapsed time and
+driver queue reading. Command 28 requests an encoder position. The
+reported queue size is distinct from the six-byte request length.
+The worker waits for the queue to drain before reading the reply or
+recording a completed write. It never resends the delayed frame.
+If the transfer recovers in time, the walk continues. The warning
+appears in `walk_warnings` and does not fail replay or assessment.
 
 The 20 ms tick is the nominal schedule. **A delivery taking 40 ms
 or longer produces one yellow warning per bus and sequence.** The Pi

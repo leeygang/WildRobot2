@@ -1,7 +1,8 @@
 //! Three independent bus owners. The shared lock covers only snapshot and queue copies.
 use crate::{
     config::{Hardware, Motor, PERIOD, ROLES, Units},
-    htd::{Bus, HEALTH, ID_READ, POSITION},
+    htd::{Bus, HEALTH, ID_READ, POSITION, TxDelay},
+    telemetry::EventSink,
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -117,6 +118,7 @@ struct Hub {
     off_s: [Option<f64>; 19],
     slots: [Slot; 3],
     fault: Option<String>,
+    walk_events: Option<EventSink>,
     sequence: u64,
 }
 impl Hub {
@@ -150,6 +152,37 @@ impl Shared {
     fn fail(&self, msg: String) {
         self.stop.store(true, Ordering::Release);
         self.lock().fault.get_or_insert(msg);
+    }
+    fn check_tx(&self, b: usize, delay: TxDelay, first: bool) -> Result<()> {
+        let h = self.lock();
+        let slot = &h.slots[b];
+        let now = self.now();
+        let TxDelay {
+            id,
+            command,
+            pending,
+            elapsed,
+        } = delay;
+        let ms = elapsed.as_secs_f64() * 1000.;
+        // Keep the short bound while arming, shutting down or outside a walk.
+        ensure!(
+            slot.supported_walk && slot.armed_at.is_some() && !self.stopped(),
+            "HTD transmit queue stalled on ID {id}, command {command}: {pending} bytes still pending after {ms:.2} ms"
+        );
+        if first {
+            let emit = h.walk_events.as_ref().context("missing walk logger")?;
+            emit(serde_json::json!({
+                "event":"walk_warning", "kind":"tx_delay", "bus":ROLES[b], "id":id,
+                "command":command, "pending":pending, "elapsed_ms":ms, "time_s":now,
+                "reason":format!("{} ID {id} command {command} still pending after {ms:.2} ms (driver queue {pending}). Waiting for the same transfer.", ROLES[b])
+            }))?;
+        }
+        slot.check(now, self.timeout)?;
+        ensure!(
+            elapsed.as_secs_f64() < self.timeout,
+            "command watchdog expired waiting for ID {id} command {command}"
+        );
+        Ok(())
     }
 }
 
@@ -305,6 +338,10 @@ impl Workers {
                 release_initial(&mut bus, &loaded[b], role)?;
             }
             let s = workers.shared.clone();
+            if startup == Startup::Attended {
+                let monitor = s.clone();
+                bus.monitor_tx(move |delay, first| monitor.check_tx(b, delay, first));
+            }
             let motors = h.buses[b].clone();
             let health = h.timing.health_poll_interval_s;
             let priority = 0.7 * h.timing.max_position_age_s[role];
@@ -428,8 +465,10 @@ impl Workers {
         self.shared.lock().released
     }
 
-    pub fn begin_supported_walk(&self, ticks: usize) {
-        for slot in &mut self.shared.lock().slots {
+    pub fn begin_supported_walk(&self, ticks: usize, events: EventSink) {
+        let mut h = self.shared.lock();
+        h.walk_events = Some(events);
+        for slot in &mut h.slots {
             slot.supported_walk = true;
             slot.trace = Vec::with_capacity(ticks);
         }
@@ -499,6 +538,7 @@ impl Workers {
 
     pub fn close(&mut self) -> Result<()> {
         self.shared.stop.store(true, Ordering::Release);
+        self.shared.lock().walk_events = None;
         // Only incomplete startup scans have private, read-only owners. Do not
         // reopen any port while an old owner could still be stuck in the driver.
         let diagnostic = !self.startup_findings.is_empty();
@@ -856,6 +896,57 @@ mod tests {
         assert!(slot.check(0.101, 0.1).is_err());
     }
 
+    #[test]
+    fn tx_delay_warns_once_without_advancing_a_batch_or_resetting_the_watchdog() -> Result<()> {
+        let mut s = shared();
+        s.timeout = 0.100;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let workers = Workers {
+            shared: s.clone(),
+            threads: vec![],
+            startup_findings: vec![],
+        };
+        workers.begin_supported_walk(
+            1,
+            Box::new(move |event| {
+                tx.send(event).unwrap();
+                Ok(())
+            }),
+        );
+        let delay = TxDelay {
+            id: 10,
+            command: POSITION,
+            pending: 640,
+            elapsed: Duration::from_micros(20_070),
+        };
+        // No relaxation during arming or release.
+        assert!(s.check_tx(0, delay, true).is_err());
+        {
+            let mut h = s.lock();
+            h.slots[0].armed_at = Some(0.);
+            h.slots[0].last_submit = Some(0.);
+        }
+        s.check_tx(0, delay, true)?;
+        s.check_tx(0, delay, false)?;
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event["kind"], "tx_delay");
+        assert_eq!(event["bus"], "left_leg");
+        assert_eq!(event["id"], 10);
+        assert_eq!(event["command"], 28);
+        assert_eq!(event["pending"], 640);
+        assert!(rx.try_recv().is_err());
+        {
+            let mut h = s.lock();
+            assert_eq!(h.slots[0].last_submit, Some(0.));
+            assert!(h.slots[0].completed.is_none());
+            h.slots[0].last_submit = Some(s.now() - s.timeout);
+        }
+        let error = s.check_tx(0, delay, false).unwrap_err();
+        assert!(error.to_string().contains("watchdog"));
+        s.stop.store(true, Ordering::Release);
+        assert!(s.check_tx(0, delay, true).is_err());
+        Ok(())
+    }
     #[test]
     fn a_new_batch_cannot_extend_an_older_deadline() {
         let mut slot = Slot {
