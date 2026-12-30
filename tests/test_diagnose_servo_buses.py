@@ -104,3 +104,153 @@ def test_stalled_right_bus_does_not_block_upper_body(monkeypatch, capsys, tmp_pa
         (1, "ok"),
     ]
     assert len(ports[1].sent) == 1
+
+
+@pytest.fixture
+def pi(tmp_path, monkeypatch):
+    root = tmp_path / "pi"
+    mapping = root / "wr2/descriptions/wr2/motors.yml"
+    mapping.parent.mkdir(parents=True)
+    mapping.write_text("boards:\n  right_leg: {port: /dev/ttyACM1}\n")
+
+    def command(*args):
+        if args[0] == "ps" and "-C" in args:
+            return dict(code=1, output="", error="")
+        return dict(code=0, output="USB disconnect 1-1.3", error="")
+
+    monkeypatch.setattr(scan, "command", command)
+    return root
+
+
+def records(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_host_only_never_opens_ports_and_sudo_only_for_journal(pi, monkeypatch):
+    calls = []
+
+    def command(*args):
+        calls.append(args)
+        return dict(
+            code=1, output="", error="access denied" if "journalctl" in args else ""
+        )
+
+    monkeypatch.setattr(scan, "command", command)
+    monkeypatch.setattr(
+        scan, "probe", lambda *a: pytest.fail("unexpected identity query")
+    )
+    path, rc = scan.capture(pi, host_only=True, sudo_journal=True)
+    assert rc == 0
+    assert [c[:2] for c in calls if "sudo" in c] == [("sudo", "journalctl")]
+    assert any(r.get("error") == "access denied" for r in records(path))
+    assert records(path)[-1]["status"] == "host_only"
+
+
+def test_busy_pi_saves_tty_wait_and_skips_all_servo_reads(pi, monkeypatch):
+    def command(*args):
+        if args[0] == "ps":
+            out = (
+                "43652"
+                if "-C" in args
+                else "43672 Ssl+ tty_wait_until_sent 08:35 right_leg"
+            )
+        else:
+            out = ""
+        return dict(code=0, output=out, error="")
+
+    monkeypatch.setattr(scan, "command", command)
+    monkeypatch.setattr(scan, "PROC", pi / "proc")
+    root = pi / "proc/43652"
+    (root / "task/43672").mkdir(parents=True)
+    (root / "task/43672/syscall").write_text("29 0x7 0x5409 0x1 0xdeadbeef")
+    (root / "fd").mkdir()
+    (root / "fd/7").symlink_to("/dev/ttyACM1")
+    monkeypatch.setattr(scan, "probe", lambda *a: pytest.fail("active controller"))
+    path, rc = scan.capture(pi)
+    rows = records(path)
+    assert rc == 1 and rows[-1]["status"] == "skipped"
+    thread = next(r for r in rows if r["event"] == "wr2")["threads"][0]
+    assert (
+        thread["device"] == "/dev/ttyACM1" and thread["wait"] == "tty_wait_until_sent"
+    )
+    assert "0xdeadbeef" not in path.read_text()
+
+
+def test_remote_preserves_failed_scan_and_collects_partial_without_a_second_probe(
+    pi, tmp_path, monkeypatch
+):
+    def probe(config, emit):
+        emit(dict(role="right_leg", id=20, status="tx_stalled", pending=6))
+        return False
+
+    monkeypatch.setattr(scan, "probe", probe)
+    path, rc = scan.capture(pi)
+    assert rc == 1
+    data = path.read_bytes()
+    mac = tmp_path / "mac"
+    saved = mac / scan.REPORTS / path.name
+    real_run = scan.subprocess.run
+
+    def fake_ssh(cmd, **kwargs):
+        assert cmd[0] == "ssh" and "leeygang@wrdev.local" in cmd
+        if cmd[-1].endswith("--collect"):
+            return real_run([sys.executable, "-u", "-", "--collect"], cwd=pi, **kwargs)
+        return SimpleNamespace(returncode=1, stdout=data)
+
+    monkeypatch.setattr(scan.subprocess, "run", fake_ssh)
+    assert scan.remote(mac) == 1
+    assert saved.read_bytes() == data
+    assert records(saved)[-2]["status"] == "tx_stalled"
+    saved.write_bytes(data.splitlines(keepends=True)[0])
+    assert scan.remote(mac, collect=True) == 0
+    assert saved.read_bytes() == data
+    assert scan.remote(mac, collect=True) == 0
+    assert saved.read_bytes() == data
+    assert list(path.parent.glob("scan_*.jsonl")) == [path]
+
+
+def test_disconnected_report_is_still_retrievable(pi, monkeypatch):
+    def interrupt(config, emit):
+        emit(dict(role="right_leg", device="/dev/ttyACM1"))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(scan, "probe", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        scan.capture(pi)
+    path = scan.latest(pi / scan.REPORTS)
+    assert records(path)[-1]["role"] == "right_leg"
+    assert not any(r.get("event") == "end" for r in records(path))
+
+
+def test_mac_streams_host_only_script_and_saves_exact_copy(pi, tmp_path, monkeypatch):
+    real_run = scan.subprocess.run
+
+    def fake_ssh(cmd, **kwargs):
+        assert cmd[-1].endswith("--host-only")
+        # Simulate an installation with no Linux utilities. No real host queries.
+        return real_run(
+            [sys.executable, "-u", "-", "--host-only"],
+            cwd=pi,
+            env={"PATH": ""},
+            **kwargs,
+        )
+
+    monkeypatch.setattr(scan.subprocess, "run", fake_ssh)
+    mac = tmp_path / "mac"
+    assert scan.remote(mac, host_only=True) == 0
+    report = scan.latest(pi / scan.REPORTS)
+    assert records(report)[-1]["status"] == "host_only"
+    assert any(r.get("error") for r in records(report))
+    assert (mac / scan.REPORTS / report.name).read_bytes() == report.read_bytes()
+
+
+def test_transport_rejects_invalid_report_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        scan.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(
+            stdout=b'{"report":"../bad.jsonl"}\n', returncode=0
+        ),
+    )
+    with pytest.raises(SystemExit, match="Invalid Pi report name"):
+        scan.remote(tmp_path, collect=True)

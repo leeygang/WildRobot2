@@ -73,16 +73,50 @@ ends the command. No powered trial is retried automatically.
 
 ## Isolating a silent servo bus
 
-If diagnostics finish but the live scan never starts, support WR2, cut
-motor power and cancel the launcher. Check `ps -C wr2 -o pid,etime` on
-the Pi. If a process remains, use `ps -T -p PID -o tid,comm,stat,wchan:40`
-with its PID to see individual bus threads. A worker in `tty_wait_until_sent`
-is waiting for the host to transmit data. The USB adapter can still appear
-in `/dev/serial/by-id` in this state. Keep motor power off while reseating
-the USB cable and wait for the old controller to exit.
+If the run stalls, support WR2 and cut motor power. From a second Mac
+terminal at the repository root, capture the Pi state while the process
+is still visible. This command never opens a servo port.
+
+```bash
+python3 scripts/diagnose_servo_buses.py --host-only
+```
+
+The Mac streams the current script to `wrdev.local` over SSH. No Pi
+checkout update or Rust build is needed. The Pi records WR2 thread
+waits, blocked serial drains, adapter mappings, port owners, USB topology,
+Pi throttling flags and recent USB and power events from the kernel journal.
+A worker in `tty_wait_until_sent` is waiting for the host to transmit data.
+The USB adapter can still appear in `/dev/serial/by-id` in this state.
+Cancel the launcher and wait for the old controller to exit. Keep motor
+power off when reseating a USB cable.
+
+The Pi writes each record to `results/runtime/servo_buses/scan_*.jsonl`
+in its project directory. The Mac automatically saves a copy under the
+same relative path, including failed scans. If the connection drops,
+retrieve the latest Pi report from the Mac without running diagnostics again.
+
+```bash
+python3 scripts/diagnose_servo_buses.py --collect
+```
+
+To work directly in a Pi terminal, first make sure the Pi has the current
+script. If needed, copy it from the Mac with
+`scp scripts/diagnose_servo_buses.py leeygang@wrdev.local:projects/WildRobot2/scripts/`.
+Then on the Pi run the following and use `--collect` on the Mac.
+
+```bash
+cd ~/projects/WildRobot2
+.venv/bin/python scripts/diagnose_servo_buses.py --local --host-only
+```
+
+If the report shows a journal permission error, append `--sudo-journal`
+to that Pi command. Only the filtered kernel log command uses sudo.
+Missing tools and restricted reads are recorded alongside available data.
 
 With the robot supported and other controllers stopped, run this from
-the Mac. It sends only unicast identity queries. It leaves torque unchanged.
+the Mac to include unicast servo identity queries. It leaves torque
+unchanged. On the Pi use `--local` without `--host-only`. If WR2 is running
+or a port is busy, the report records the skip and no ports are opened.
 
 ```bash
 python3 scripts/diagnose_servo_buses.py

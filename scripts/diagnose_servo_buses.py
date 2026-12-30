@@ -1,8 +1,12 @@
-"""Compare WR2's three USB paths from the Mac using only HTD identity reads."""
+"""Capture USB and WR2 worker diagnostics on the Pi and collect them on the Mac."""
 
+import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+import platform
+import re
 import subprocess
 import sys
 import time
@@ -52,7 +56,11 @@ def identity(port, sid):
     )
 
 
-def probe(config):
+def print_record(record):
+    print(json.dumps(record), flush=True)
+
+
+def probe(config, emit=print_record):
     import serial
 
     boards = config["boards"]
@@ -71,7 +79,7 @@ def probe(config):
         board = boards[role]
         path = board["port"]
         info = dict(role=role, port=path, device=str(Path(path).resolve()))
-        print(json.dumps(info), flush=True)
+        emit(info)
         try:
             with serial.Serial(
                 path, 115200, timeout=0.001, write_timeout=0.020, exclusive=True
@@ -79,35 +87,200 @@ def probe(config):
                 for joint in board["joints"]:
                     sid = config["motors"][joint]["id"]
                     result = identity(port, sid)
-                    print(json.dumps(dict(role=role, id=sid, **result)), flush=True)
+                    emit(dict(role=role, id=sid, **result))
                     all_replied &= result["status"] == "ok"
                     if result["status"] in ("tx_stalled", "short_write"):
                         break
         except OSError as exc:
             all_replied = False
-            print(
-                json.dumps(dict(role=role, status="io_error", error=str(exc))),
-                flush=True,
-            )
+            emit(dict(role=role, status="io_error", error=str(exc)))
     return all_replied
 
 
-def main():
-    if sys.argv[0] == "-":
-        import yaml
+REPORTS = Path("results/runtime/servo_buses")
+SCAN_NAME = re.compile(r"scan_[0-9]{8}_[0-9]{6}_[0-9]{6}\.jsonl")
+PROC = Path("/proc")
 
-        return int(
-            not probe(
-                yaml.safe_load(Path("wr2/descriptions/wr2/motors.yml").read_text())
+
+def command(*args):
+    try:
+        run = subprocess.run(
+            args,
+            text=True,
+            errors="replace",
+            capture_output=True,
+            timeout=60 if args[0] == "sudo" else 5,
+        )
+        return dict(
+            code=run.returncode, output=run.stdout.strip(), error=run.stderr.strip()
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return dict(code=None, output="", error=str(exc))
+
+
+def process_state(pid):
+    # ps -C alone misses the named bus workers. Limit /proc reads to this WR2 PID.
+    tasks = command("ps", "-T", "-p", pid, "-o", "tid=,stat=,wchan:40=,etime=,comm=")
+    threads = []
+    for line in tasks["output"].splitlines():
+        fields = line.split(maxsplit=4)
+        if len(fields) != 5:
+            threads.append(dict(unparsed=line))
+            continue
+        tid, state, wait, elapsed, name = fields
+        thread = dict(tid=tid, name=name, state=state, wait=wait, elapsed=elapsed)
+        if wait == "tty_wait_until_sent":
+            try:
+                root = PROC / pid
+                call = (root / "task" / tid / "syscall").read_text().split()
+                # AArch64 ioctl(fd, request, arg). Exclude registers and memory addresses.
+                if (
+                    len(call) >= 4
+                    and call[0] == "29"
+                    and call[2:4] == ["0x5409", "0x1"]
+                ):
+                    fd = int(call[1], 0)
+                    target = os.readlink(root / "fd" / str(fd))
+                    if target.startswith(("/dev/ttyACM", "/dev/ttyUSB")):
+                        thread.update(device=target, fd=fd, ioctl=call[2], arg=call[3])
+            except (OSError, ValueError) as exc:
+                thread["detail_error"] = str(exc)
+        threads.append(thread)
+    return dict(pid=pid, threads=threads, error=tasks["error"])
+
+
+def capture(root, *, host_only=False, sudo_journal=False):
+    """Keep the snapshot even when a busy or stalled port prevents a scan."""
+    output = root / REPORTS
+    output.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(timezone.utc)
+    path = output / now.strftime("scan_%Y%m%d_%H%M%S_%f.jsonl")
+    with path.open("x", buffering=1) as log:
+
+        def emit(row):
+            print(json.dumps(row), file=log)
+
+        emit(
+            dict(
+                event="start",
+                report=path.name,
+                utc=now.isoformat(),
+                host=platform.node(),
+                kernel=platform.release(),
+                host_only=host_only,
             )
         )
-    output = Path(__file__).resolve().parents[1] / "results/runtime/servo_buses"
-    output.mkdir(parents=True, exist_ok=True)
-    path = output / datetime.now(timezone.utc).strftime("scan_%Y%m%d_%H%M%S.log")
-    print(
-        f"Read-only USB and servo ID check. Torque stays unchanged. Log {path}",
-        flush=True,
-    )
+        print(f"Pi report {path}", file=sys.stderr, flush=True)
+        processes = command("ps", "-C", "wr2", "-o", "pid=")
+        emit(dict(event="process_check", **processes))
+        pids = [p for p in processes["output"].split() if p.isdecimal()]
+        for pid in pids:
+            emit(dict(event="wr2", **process_state(pid)))
+        emit(dict(event="usb_tree", **command("lsusb", "-t")))
+        emit(dict(event="pi_power", **command("vcgencmd", "get_throttled")))
+        journal = [
+            "journalctl",
+            "-k",
+            "--utc",
+            "--no-pager",
+            "-o",
+            "short-iso",
+            "-n",
+            "150",
+            "-g",
+            "(?i)usb |cdc_acm|ttyACM|ttyUSB|under.?volt|over.?current",
+        ]
+        if sudo_journal:
+            journal = ["sudo", *journal]
+        emit(dict(event="kernel_usb", **command(*journal)))
+        try:
+            import yaml
+
+            try:
+                config = yaml.safe_load(
+                    (root / "wr2/descriptions/wr2/motors.yml").read_text()
+                )
+            except yaml.YAMLError:
+                raise ValueError("Invalid motors.yml") from None
+            for role, board in config["boards"].items():
+                port = Path(board["port"])
+                tty = port.resolve()
+                device = Path("/sys/class/tty") / tty.name / "device"
+                emit(
+                    dict(
+                        event="mapping",
+                        role=role,
+                        port=str(port),
+                        device=str(tty),
+                        present=port.exists(),
+                        owners=command("fuser", str(port)) if port.exists() else None,
+                        usb_path=str(device.resolve()) if device.exists() else None,
+                    )
+                )
+            if host_only:
+                status = "host_only"
+            elif pids or processes["code"] != 1 or processes["error"]:
+                status = "skipped"
+                emit(
+                    dict(
+                        event="skip",
+                        reason="WR2 is running or process check failed",
+                        **processes,
+                    )
+                )
+            else:
+                status = "ok" if probe(config, emit) else "check_required"
+        except (
+            OSError,
+            ImportError,
+            ValueError,
+            KeyError,
+            TypeError,
+            SystemExit,
+        ) as exc:
+            status = "skipped"
+            emit(dict(event="skip", reason=str(exc)))
+        emit(
+            dict(event="end", status=status, utc=datetime.now(timezone.utc).isoformat())
+        )
+    return path, int(status not in ("ok", "host_only"))
+
+
+def latest(output):
+    paths = [
+        p
+        for p in output.glob("scan_*.jsonl")
+        if SCAN_NAME.fullmatch(p.name)
+        and not p.is_symlink()
+        and p.is_file()
+        and p.stat().st_size
+    ]
+    if not paths:
+        raise SystemExit("No saved servo diagnostic on the Pi.")
+    return max(paths)
+
+
+def show(path):
+    print(f"Report saved to {path}")
+    end = None
+    for line in path.read_text().splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            break
+        event = row.get("event")
+        if event == "end":
+            end = row["status"]
+        elif event in ("wr2", "mapping", "skip") or "status" in row:
+            print_record(row)
+        elif row.get("error"):
+            print(f"{event}  {row['error']}")
+    print(f"Diagnostic status  {end or 'incomplete'}")
+
+
+def remote(root, *, collect=False, host_only=False):
+    # Stream this exact script so locally committed changes need no Pi git pull.
+    mode = "--collect" if collect else "--host-only" if host_only else ""
     cmd = [
         "ssh",
         "-T",
@@ -120,24 +293,80 @@ def main():
         "-o",
         "ForwardAgent=no",
         "leeygang@wrdev.local",
-        'cd "$HOME/projects/WildRobot2" && timeout -k 2s 15s .venv/bin/python -u -',
+        f'cd "$HOME/projects/WildRobot2" && timeout -k 2s 40s .venv/bin/python -u - {mode}',
     ]
-    with path.open("x") as log:
-        try:
-            run = subprocess.run(
-                cmd,
-                input=Path(__file__).read_bytes(),
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                timeout=25,
-            )
-        except subprocess.TimeoutExpired:
-            print("SSH timed out. Check the last reported device.", file=log)
-            return 1
-        finally:
-            log.flush()
-            print(path.read_text(), end="")
+    try:
+        run = subprocess.run(
+            cmd, input=Path(__file__).read_bytes(), stdout=subprocess.PIPE, timeout=50
+        )
+    except subprocess.TimeoutExpired:
+        raise SystemExit(
+            "SSH timed out. Use --collect to recover the Pi report."
+        ) from None
+    if not run.stdout:
+        if not collect and run.returncode != 255:
+            print("No report received. Use --collect to recover saved Pi output.")
+        return run.returncode or 1
+    try:
+        name = json.loads(run.stdout.splitlines()[0])["report"]
+    except (ValueError, KeyError, TypeError):
+        raise SystemExit("Invalid Pi report header") from None
+    if not isinstance(name, str) or not SCAN_NAME.fullmatch(name):
+        raise SystemExit("Invalid Pi report name")
+    path = root / REPORTS / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise SystemExit(f"Refusing to follow a link at {path}")
+    existing = path.read_bytes() if path.exists() else b""
+    if not run.stdout.startswith(existing):
+        raise SystemExit(f"Refusing to overwrite a different report at {path}")
+    with path.open("ab") as log:
+        log.write(run.stdout[len(existing) :])
+    show(path)
     return run.returncode
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--local", action="store_true", help="run directly on the Pi")
+    modes.add_argument(
+        "--collect",
+        action="store_true",
+        help="copy the latest saved Pi report without a new scan",
+    )
+    parser.add_argument(
+        "--host-only",
+        action="store_true",
+        help="inspect Linux without opening servo ports",
+    )
+    parser.add_argument(
+        "--sudo-journal",
+        action="store_true",
+        help="on the Pi only, use sudo for the filtered kernel log",
+    )
+    args = parser.parse_args()
+    if args.collect and args.host_only:
+        parser.error("--collect retrieves an existing report")
+    if args.sudo_journal and not args.local:
+        parser.error("--sudo-journal requires --local")
+    streamed = sys.argv[0] == "-"
+    root = Path.cwd() if streamed else Path(__file__).resolve().parents[1]
+    if not streamed and not args.local:
+        return remote(root, collect=args.collect, host_only=args.host_only)
+    if args.collect:
+        path, code = latest(root / REPORTS), 0
+    else:
+        sys.path.insert(0, str(root))
+        path, code = capture(
+            root, host_only=args.host_only, sudo_journal=args.sudo_journal
+        )
+    if streamed:
+        sys.stdout.buffer.write(path.read_bytes())
+    else:
+        show(path)
+    return code
 
 
 if __name__ == "__main__":
