@@ -71,6 +71,51 @@ fresh delivery. If you changed wiring or replaced a servo without changing
 the calibration file, run `--delivery` first. A cancellation or failure
 ends the command. No powered trial is retried automatically.
 
+## Isolating a silent servo bus
+
+If diagnostics finish but the live scan never starts, support WR2, cut
+motor power and cancel the launcher. Check `ps -C wr2 -o pid,etime` on
+the Pi. If a process remains, use `ps -T -p PID -o tid,comm,stat,wchan:40`
+with its PID to see individual bus threads. A worker in `tty_wait_until_sent`
+is waiting for the host to transmit data. The USB adapter can still appear
+in `/dev/serial/by-id` in this state. Keep motor power off while reseating
+the USB cable and wait for the old controller to exit.
+
+With the robot supported and other controllers stopped, run this from
+the Mac. It sends only unicast identity queries. It leaves torque unchanged.
+
+```bash
+python3 scripts/diagnose_servo_buses.py
+```
+
+Compare all three adapters in `results/runtime/servo_buses/`. First test
+with motor power off. A USB-powered adapter can drain its output queue even
+with the motors off. Missing servo replies are expected then. Repeat with
+servos powered and WR2 suspended to check for 19 valid replies.
+
+| Result | Meaning |
+|---|---|
+| `tx_stalled` | Linux still reports pending output after 20 ms. Check the adapter, USB lead, power and Pi port. Further requests on that port are skipped. |
+| `no_reply` | The host queue emptied but no bytes arrived within 50 ms. With servo power on, check the shared servo supply, ground, data cable and board. |
+| `invalid_reply` | Bytes arrived but did not contain a valid matching ID frame. |
+| `late` | A valid reply arrived outside the Rust 8 ms receive window. |
+| `ok` | The ID replied within the receive window. This does not test behavior under motor load. |
+
+With motor power off, swap just the Pi USB sockets for the left and right
+adapters. Keep the adapters connected to their own servo buses. WR2 follows
+the USB serial numbers. If the failure moves with the socket, investigate
+that port or hub. If it stays with the right adapter, try a known-good
+data cable, then isolate the adapter and the servo-side wiring.
+
+The Rust transport polls the Linux output queue for one 20 ms control
+period. The previous [serialport flush](https://docs.rs/serialport/4.10.1/src/serialport/posix/tty.rs.html#561-578)
+could block in `tcdrain` before the receive deadline began. Like
+[ToddlerBot's Linux transport](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_sdk/port_handler_linux.cpp#L151-L159),
+WR2 avoids a blocking drain. WR2 retains a queue check to timestamp host
+write completion. If a diagnostic worker cannot exit within one second,
+the Pi reports its name and prevents reopening the port or arming. This
+join limit applies only to read-only workers from an incomplete startup scan.
+
 ## Individual commands and setup
 
 The individual commands remain available for troubleshooting.

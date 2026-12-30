@@ -50,6 +50,33 @@ pub trait Bus: Send {
     fn torque(&mut self, id: u8, enable: bool) -> Result<()>;
 }
 
+// serialport's Linux flush() calls tcdrain(), which can sleep inside the
+// kernel indefinitely. Its timeout only bounds retries after EINTR. Poll
+// TIOCOUTQ instead, so a wedged USB adapter cannot hold the bus owner there.
+#[cfg(any(target_os = "linux", test))]
+fn wait_for_tx(
+    id: u8,
+    cmd: u8,
+    start: std::time::Instant,
+    mut queued: impl FnMut() -> Result<u32>,
+) -> Result<()> {
+    use std::time::Duration;
+    let budget = Duration::from_secs_f64(crate::config::PERIOD);
+    loop {
+        let pending = queued()?;
+        if pending == 0 {
+            return Ok(());
+        }
+        let elapsed = start.elapsed();
+        ensure!(
+            elapsed < budget,
+            "HTD transmit queue stalled on ID {id}, command {cmd}: {pending} bytes still pending after {:.2} ms",
+            elapsed.as_secs_f64() * 1000.
+        );
+        std::thread::sleep(Duration::from_micros(100).min(budget - elapsed));
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub use device::Htd;
 
@@ -73,9 +100,10 @@ mod device {
         fn write(&mut self, id: u8, cmd: u8, params: &[u8]) -> Result<()> {
             ensure!(id <= 253, "broadcast writes are forbidden");
             let (buf, n) = frame(id, cmd, params);
+            let start = Instant::now();
             ensure!(self.0.write(&buf[..n])? == n, "short HTD frame on ID {id}");
-            self.0.flush()?;
-            Ok(())
+            wait_for_tx(id, cmd, start, || Ok(self.0.bytes_to_write()?))
+                .with_context(|| self.0.name().unwrap_or_else(|| "HTD serial port".into()))
         }
 
         pub fn preflight(&mut self, m: &Motor) -> Result<Option<[u16; 2]>> {
@@ -154,6 +182,25 @@ mod device {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn tx_finishes_only_when_output_queue_drains() -> Result<()> {
+        let mut counts = [12, 6, 0].into_iter();
+        wait_for_tx(20, ID_READ, Instant::now(), || Ok(counts.next().unwrap()))?;
+        assert_eq!(counts.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn stuck_tx_reports_the_id_and_command_without_retrying_the_write() {
+        let expired = Instant::now() - Duration::from_secs(1);
+        let error = wait_for_tx(20, POSITION, expired, || Ok(6)).unwrap_err();
+        assert!(error.to_string().contains("ID 20, command 28: 6 bytes"));
+        let error = wait_for_tx(24, 1, expired, || bail!("USB disconnected")).unwrap_err();
+        assert_eq!(error.to_string(), "USB disconnected");
+    }
+
     #[test]
     fn wire_format_and_filtering() -> Result<()> {
         let (p, n) = frame(10, 1, &[244, 1, 20, 0]);

@@ -315,9 +315,8 @@ impl Workers {
         let origin = self.shared.origin;
         // No commands have been sent on this connection. Discard its caches.
         for attempt in 1..=4 {
-            if let Err(e) = self.close() {
-                eprintln!("\x1b[33mWARNING Read-only collection ended with {e:#}.\x1b[0m");
-            }
+            println!("[init] Closing diagnostic bus workers before live scan {attempt}/4.");
+            self.close()?;
             if attempt > 1 {
                 thread::sleep(Duration::from_millis(250));
             }
@@ -491,11 +490,38 @@ impl Workers {
 
     pub fn close(&mut self) -> Result<()> {
         self.shared.stop.store(true, Ordering::Release);
+        // Only incomplete startup scans have private, read-only owners. Do not
+        // reopen any port while an old owner could still be stuck in the driver.
+        let diagnostic = !self.startup_findings.is_empty();
+        if diagnostic {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while self.threads.iter().any(|t| !t.is_finished()) {
+                if Instant::now() >= deadline {
+                    let pending: Vec<_> = self
+                        .threads
+                        .iter()
+                        .filter(|t| !t.is_finished())
+                        .map(|t| t.thread().name().unwrap_or("unknown").to_owned())
+                        .collect();
+                    if pending.is_empty() {
+                        break;
+                    }
+                    self.threads.clear();
+                    anyhow::bail!(
+                        "Diagnostic USB workers still blocked after 1 s: {pending:?}. No rescan or arming. Check the adapters with motor power off."
+                    );
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
         let mut errors = vec![];
         for t in self.threads.drain(..) {
             match t.join() {
                 Ok(Ok(())) => (),
-                Ok(Err(e)) => errors.push(e.to_string()),
+                Ok(Err(e)) if diagnostic => {
+                    eprintln!("\x1b[33mWARNING Read-only collection ended with {e:#}.\x1b[0m");
+                }
+                Ok(Err(e)) => errors.push(format!("{e:#}")),
                 Err(_) => errors.push("bus owner panic; release unverified".into()),
             }
         }
@@ -777,7 +803,7 @@ fn owner(
     }))
     .unwrap_or_else(|_| Err(anyhow::anyhow!("bus owner panic")));
     if let Err(e) = &run {
-        s.fail(format!("{}: {e}", ROLES[b]));
+        s.fail(format!("{}: {e:#}", ROLES[b]));
     }
     if touched {
         release(&mut bus, motors, s)?;
@@ -907,6 +933,28 @@ mod tests {
             origin: Instant::now(),
             timeout: 0.1,
         }
+    }
+
+    #[test]
+    fn blocked_diagnostic_owner_cannot_be_reopened_or_armed() -> Result<()> {
+        let (resume, blocked) = std::sync::mpsc::channel::<()>();
+        let owner = thread::Builder::new()
+            .name("right_leg".into())
+            .spawn(move || {
+                let _ = blocked.recv_timeout(Duration::from_secs(4));
+                Ok(())
+            })?;
+        let mut workers = Workers {
+            shared: shared(),
+            threads: vec![owner],
+            startup_findings: vec!["right_leg ID 20: no valid identity reply".into()],
+        };
+        let error = workers.close().unwrap_err();
+        assert!(error.to_string().contains("right_leg"));
+        assert!(workers.shared.stopped());
+        assert!(workers.arm([500; 19]).is_err());
+        let _ = resume.send(());
+        Ok(())
     }
 
     #[test]
