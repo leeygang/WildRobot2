@@ -25,29 +25,97 @@ pub const PREP: usize = 600;
 pub const WALK: usize = 240;
 pub const TOTAL: usize = PREP + WALK + 25 + 100;
 
-/// The same voltage reply can appear in many ticks and delivery polls.
+/// The same sample can appear in many ticks and delivery polls.
 #[derive(Default)]
-pub struct WalkVoltage {
-    last: [Option<f64>; 19],
+pub struct WalkMonitor {
+    last_voltage: [Option<f64>; 19],
+    waiting_since: Option<f64>,
+    warned_limit: [bool; 19],
 }
 
-impl WalkVoltage {
-    pub fn check(
+impl WalkMonitor {
+    // Walk::step already bounds requests and slew. Report the first intervention
+    // per joint, excluding differences due only to encoder rounding.
+    pub fn report_limits(
+        &mut self,
+        c: &Contract,
+        tick: usize,
+        requested: Joints,
+        target: Joints,
+        mut emit: impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
+        let quantized = c.quantize(requested);
+        for i in LEGS {
+            if !self.warned_limit[i]
+                && (requested[i] < c.lower_rad[i]
+                    || requested[i] > c.upper_rad[i]
+                    || (quantized[i] - target[i]).abs() > 1e-6)
+            {
+                self.warned_limit[i] = true;
+                emit(
+                    json!({"event":"walk_warning","kind":"target_limited","tick":tick,
+                    "joint":c.actuator_names[i],"requested_rad":requested[i],"target_rad":target[i],
+                    "reason":format!("Tick {tick} limited {} request from {:.2}° to {:.2}°.",
+                        c.actuator_names[i], requested[i].to_degrees(), target[i].to_degrees())}),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    // Never advance the policy or post another command using a late sample.
+    // Workers continue polling and enforce the original submission watchdog.
+    pub fn read(
+        &mut self,
+        mut snapshot: impl FnMut() -> Result<Snapshot>,
+        h: &Hardware,
+        c: &Contract,
+        mut emit: impl FnMut(Value) -> Result<()>,
+    ) -> Result<Snapshot> {
+        loop {
+            let feedback = snapshot()?;
+            if self.check(&feedback, h, c, &mut emit)? {
+                return Ok(feedback);
+            }
+            std::thread::sleep(std::time::Duration::from_micros(500));
+        }
+    }
+
+    fn check(
         &mut self,
         feedback: &Snapshot,
         h: &Hardware,
         c: &Contract,
         mut emit: impl FnMut(Value) -> Result<()>,
-    ) -> Result<()> {
-        check_snapshot(feedback, Some(h), c, true, false)?;
-        let Some(data) = &feedback.hardware else {
-            return Ok(());
-        };
+    ) -> Result<bool> {
+        let delay = super::feedback_delay(feedback, Some(h), c, true, false)?;
+        let data = feedback
+            .hardware
+            .as_ref()
+            .context("missing walk feedback")?;
+        let now = feedback.observation_time_s;
+        if let Some(start) = self.waiting_since {
+            ensure!(
+                now < start + h.timing.command_timeout_s,
+                "feedback recovery exceeded command watchdog"
+            );
+        }
+        if let Some(reason) = delay {
+            if self.waiting_since.is_none() {
+                self.waiting_since = Some(now);
+                emit(
+                    json!({"event":"walk_warning","kind":"feedback","time_s":now,
+                    "reason":format!("{reason}. Waiting for fresh feedback.")}),
+                )?;
+            }
+        } else {
+            self.waiting_since = None;
+        }
         for (bus, motors) in ROLES.iter().zip(&h.buses) {
             for m in motors {
                 let f = &data.servos[m.index];
                 let stamp = f.health_s[1];
-                if self.last[m.index] == Some(stamp) {
+                if self.last_voltage[m.index] == Some(stamp) {
                     continue;
                 }
                 let mv = f.health[1];
@@ -66,11 +134,11 @@ impl WalkVoltage {
                         "sample_s":mv.map(|_|stamp),"time_s":feedback.observation_time_s,
                         "nominal_v":c.voltage_range_v,"eeprom_mv":f.voltage_limits_mv,
                         "outside_eeprom":outside,"stale_or_missing":stale}))?;
-                    self.last[m.index] = Some(stamp);
+                    self.last_voltage[m.index] = Some(stamp);
                 }
             }
         }
-        Ok(())
+        Ok(self.waiting_since.is_none())
     }
 }
 
@@ -82,13 +150,13 @@ pub fn wait_for_delivery(
     submitted: f64,
     h: &Hardware,
     c: &Contract,
-    voltage: &mut WalkVoltage,
+    monitor: &mut WalkMonitor,
     mut emit: impl FnMut(Value) -> Result<()>,
 ) -> Result<()> {
     let mut warned = [false; 3];
     loop {
         let feedback = snapshot()?;
-        voltage.check(&feedback, h, c, &mut emit)?;
+        let fresh = monitor.check(&feedback, h, c, &mut emit)?;
         let boards = feedback.hardware.context("missing bus feedback")?.delivery;
         // Publication is atomic. A finished peer has the exact submission time
         // even if the delayed board has yet to return a completion record.
@@ -118,7 +186,7 @@ pub fn wait_for_delivery(
                 ROLES[b]
             );
         }
-        if complete {
+        if complete && fresh {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_micros(500));
@@ -238,6 +306,119 @@ mod tests {
     use crate::worker::Delivery;
 
     #[test]
+    fn delayed_feedback_warns_once_and_only_returns_the_fresh_sample() -> Result<()> {
+        let (c, mut h, fresh) = setup();
+        h.timing
+            .max_position_age_s
+            .insert("upper_body".into(), 0.25);
+        for source in ["right_leg", "upper_body", "imu"] {
+            let mut late = fresh;
+            let d = late.hardware.as_mut().unwrap();
+            match source {
+                "right_leg" => d.servos[17].position_s = 9.89972,
+                "upper_body" => d.servos[0].position_s = 9.749,
+                _ => d.imu.gyro_s = 9.949,
+            }
+            let mut samples = [late, late, fresh].into_iter();
+            let mut warnings = Vec::new();
+            WalkMonitor::default().read(
+                || samples.next().context("missed recovery"),
+                &h,
+                &c,
+                |event| {
+                    warnings.push(event);
+                    Ok(())
+                },
+            )?;
+            assert!(samples.next().is_none());
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0]["kind"], "feedback");
+            assert!(
+                warnings[0]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .to_lowercase()
+                    .contains(source)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_encoder_during_delivery_does_not_hide_a_hardware_fault() -> Result<()> {
+        let (c, h, mut s) = setup();
+        s.hardware.as_mut().unwrap().servos[17].position_s = 9.89972;
+        let mut monitor = WalkMonitor::default();
+        assert!(!monitor.check(&s, &h, &c, |_| Ok(()))?);
+        for (field, value, reason) in [(0, 80, "overtemperature"), (2, 0, "unexpected torque")] {
+            let mut bad = s;
+            bad.hardware.as_mut().unwrap().servos[18].health[field] = Some(value);
+            let err = monitor.check(&bad, &h, &c, |_| Ok(())).unwrap_err();
+            assert!(err.to_string().contains(reason));
+        }
+        s.observation_time_s += h.timing.command_timeout_s;
+        let err = monitor.check(&s, &h, &c, |_| Ok(())).unwrap_err();
+        assert!(err.to_string().contains("watchdog"));
+        Ok(())
+    }
+
+    #[test]
+    fn completed_batch_still_waits_for_the_late_ankle() -> Result<()> {
+        let (c, h, mut s) = setup();
+        s.hardware.as_mut().unwrap().delivery = [Some(Delivery {
+            sequence: 602,
+            submit_s: 9.969,
+            start_s: 9.970,
+            finish_s: 9.998,
+            writes: 6,
+        }); 3];
+        let mut late = s;
+        late.hardware.as_mut().unwrap().servos[17].position_s = 9.89972;
+        let mut samples = [late, s].into_iter();
+        let mut warnings = vec![];
+        wait_for_delivery(
+            || samples.next().context("missed recovery"),
+            602,
+            9.969,
+            &h,
+            &c,
+            &mut WalkMonitor::default(),
+            |event| {
+                warnings.push(event);
+                Ok(())
+            },
+        )?;
+        assert!(samples.next().is_none());
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("100.28 ms")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn limit_warning_ignores_rounding_and_repeated_clips() -> Result<()> {
+        let (c, _, _) = setup();
+        let mut monitor = WalkMonitor::default();
+        let mut warnings = vec![];
+        let mut requested = [0.; 21];
+        requested[4] = 0.001;
+        requested[13] = 0.2;
+        for tick in 600..602 {
+            monitor.report_limits(&c, tick, requested, [0.; 21], |e| {
+                warnings.push(e);
+                Ok(())
+            })?;
+        }
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["joint"], c.actuator_names[13]);
+        Ok(())
+    }
+
+    #[test]
     fn knee_dip_warns_once_per_reading_during_walk_and_delivery_wait() -> Result<()> {
         let (c, mut h, mut s) = setup();
         let knee = &mut h.buses[1][3];
@@ -254,7 +435,7 @@ mod tests {
             finish_s: 9.99,
             writes: 6,
         }); 3];
-        let mut monitor = WalkVoltage::default();
+        let mut monitor = WalkMonitor::default();
         let mut events = Vec::new();
         wait_for_delivery(
             || Ok(s),
@@ -295,7 +476,7 @@ mod tests {
             f.health[1] = mv;
             f.health_s[1] = 0.;
             let mut warnings = vec![];
-            WalkVoltage::default()
+            WalkMonitor::default()
                 .check(&s, &h, &c, |v| {
                     warnings.push(v);
                     Ok(())
@@ -313,7 +494,7 @@ mod tests {
             check_snapshot(&idle, Some(&h), &c, false, false).unwrap();
         }
         s.hardware.as_mut().unwrap().servos[13].health = [Some(30), Some(8736), Some(0)];
-        let err = WalkVoltage::default()
+        let err = WalkMonitor::default()
             .check(&s, &h, &c, |_| Ok(()))
             .unwrap_err();
         assert!(err.to_string().contains("unexpected torque"));
@@ -356,7 +537,7 @@ mod tests {
             10.0002,
             &h,
             &c,
-            &mut WalkVoltage::default(),
+            &mut WalkMonitor::default(),
             |e| {
                 events.push(e);
                 Ok(())
@@ -380,7 +561,7 @@ mod tests {
                 9.9,
                 &h,
                 &c,
-                &mut WalkVoltage::default(),
+                &mut WalkMonitor::default(),
                 |_| Ok(()),
             )
             .unwrap_err()
@@ -533,7 +714,9 @@ pub fn run(
         } else if released {
             println!("All 19 servos verified torque OFF.");
         } else if attempted {
-            eprintln!("TORQUE RELEASE UNVERIFIED. Support WR2 and cut power immediately.");
+            eprintln!(
+                "\x1b[33mWARNING TORQUE RELEASE UNVERIFIED. Support WR2 and cut power immediately.\x1b[0m"
+            );
         }
         let file = fs::File::create_new(path.with_file_name("capture.json"))?;
         let mut w = io::BufWriter::new(file);

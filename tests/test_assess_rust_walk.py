@@ -23,7 +23,8 @@ def test_stop_before_release_is_reported_once():
     )
     result = walk.faults(events, capture, False)
     assert result["errors"] == [reason]
-    assert result["shutdown_errors"] == [shutdown]
+    assert result["shutdown_errors"] == []
+    assert result["shutdown_warnings"] == [shutdown]
     assert result["stop_time_s"] == events[0]["time_s"]
 
 
@@ -36,7 +37,18 @@ def test_shutdown_failure_is_not_a_motion_stop():
     )
     assert result["errors"] == []
     assert result["stop_time_s"] is None
-    assert result["shutdown_errors"] == [shutdown]
+    assert result["shutdown_errors"] == []
+    assert result["shutdown_warnings"] == [shutdown]
+
+
+def test_missing_release_does_not_hide_an_independent_worker_failure():
+    result = walk.faults(
+        [{"event": "shutdown_fault", "reason": "ICM data-ready stream stalled"}],
+        dict(arm_requested=True, error="ICM data-ready stream stalled"),
+        False,
+    )
+    assert result["shutdown_errors"] == ["ICM data-ready stream stalled"]
+    assert len(result["shutdown_warnings"]) == 1
 
 
 def test_no_arming_is_not_a_release_failure():
@@ -45,6 +57,7 @@ def test_no_arming_is_not_a_release_failure():
     )
     assert result["errors"] == ["cancelled before arming"]
     assert result["shutdown_errors"] == []
+    assert result["shutdown_warnings"] == []
 
 
 def test_stopped_walk_reports_progress_and_fault_voltage():
@@ -78,6 +91,25 @@ def test_voltage_warning_preserves_completed_sequence_and_minimum():
     assert walk.minimum_voltage(events, [[32, 11.9, 1]]) == pytest.approx(8.736)
     events.pop(2)
     assert not walk.progress(events, ticks)["complete"]
+
+
+def test_walk_warnings_allow_completion_but_never_mask_a_stop():
+    events = [
+        {"event": "start"},
+        {"event": "walk_warning", "kind": "feedback"},
+        {"event": "walk_warning", "kind": "control_period"},
+        {"event": "walk_warning", "kind": "target_limited"},
+        {"event": "complete"},
+        {"event": "disabled"},
+    ]
+    ticks = [{"state": stage} for stage in walk.STAGES]
+    assert walk.progress(events, ticks)["complete"]
+    assert not walk.faults(events, {"error": None}, True)["errors"]
+    events.insert(4, {"event": "fault", "reason": "command watchdog expired"})
+    assert not walk.progress(events, ticks)["complete"]
+    assert walk.faults(events, {"error": None}, True)["errors"] == [
+        "command watchdog expired"
+    ]
 
 
 def test_unavailable_voltage_is_not_zero_or_a_failure():

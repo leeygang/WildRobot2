@@ -258,7 +258,8 @@ def progress(events, ticks):
     lifecycle = [
         e["event"]
         for e in events
-        if e["event"] not in ("tick", "delivery_warning", "voltage_warning")
+        if e["event"]
+        not in ("tick", "delivery_warning", "voltage_warning", "walk_warning")
     ]
     stages = [t["state"] for t in ticks]
     return dict(
@@ -290,17 +291,25 @@ def faults(events, capture, released):
     stopped = next((e for e in events if e["event"] == "fault"), None)
     errors = [stopped["reason"]] if stopped else []
     shutdown = [e["reason"] for e in events if e["event"] == "shutdown_fault"]
+    warnings = []
     # Older capture files also contain a concatenation of both event messages.
     if capture["error"] and not errors and not shutdown:
         errors.append(capture["error"])
     if capture.get("arm_requested") is False:
         if not errors:
             errors.append("Stopped before arming. No walking targets were sent.")
-    elif not released and not any("TORQUE RELEASE UNVERIFIED" in e for e in shutdown):
-        shutdown.append("Torque release unverified. Support WR2 and cut power.")
+    elif not released:
+        # Preserve mixed faults, e.g. a failed worker and a missing confirmation.
+        if len(shutdown) == 1 and re.fullmatch(
+            r"TORQUE RELEASE UNVERIFIED on IDs \[[\d, ]+\]", shutdown[0]
+        ):
+            warnings = [shutdown.pop()]
+        elif not any("TORQUE RELEASE UNVERIFIED" in e for e in shutdown):
+            warnings.append("Torque release unverified. Support WR2 and cut power.")
     return dict(
         errors=errors,
         shutdown_errors=shutdown,
+        shutdown_warnings=warnings,
         stop_time_s=stopped.get("time_s") if stopped else None,
     )
 
@@ -335,6 +344,7 @@ def assess(root):
         execution_passed=False,
         release_verified=released,
         **faults(events, capture, released),
+        walk_warnings=[e for e in events if e["event"] == "walk_warning"],
         delivery_warnings=delivery_warnings(events, capture["bus"]["boards"]),
         voltage_warnings=[e for e in events if e["event"] == "voltage_warning"],
         progress=progress(events, ticks),
@@ -380,7 +390,7 @@ def assess(root):
             a["quaternion_s"] > max(off) for a in samples
         )
         report["imu_gap_ms"] = timing_ms(np.diff([a["quaternion_s"] for a in samples]))
-    if report["errors"] or report["shutdown_errors"]:
+    if report["errors"] or report["shutdown_errors"] or not released:
         return report
     if not report["progress"]["complete"]:
         report["errors"].append(

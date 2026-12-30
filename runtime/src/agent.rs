@@ -142,6 +142,7 @@ impl Agent<'_> {
                 measured,
                 start_pose,
                 initial.observation_time_s,
+                false,
             )?;
             if supported && let Some(d) = initial.hardware {
                 let units = hold.units().context("missing hold units")?;
@@ -160,7 +161,7 @@ impl Agent<'_> {
             robot.arm(hold)?;
         }
         let mut stability = supported::Stationary::default();
-        let mut voltage = supported::WalkVoltage::default();
+        let mut monitor = supported::WalkMonitor::default();
         for index in 0..total {
             ensure!(!self.stop.load(Ordering::Acquire), "session interrupted");
             let start = self.now();
@@ -173,15 +174,15 @@ impl Agent<'_> {
                 );
             }
             previous_start = Some(start);
-            let feedback = robot.snapshot()?;
-            if supported && self.realtime {
-                voltage.check(
-                    &feedback,
+            let feedback = if supported && self.realtime {
+                monitor.read(
+                    || robot.snapshot(),
                     self.hardware.context("missing hardware")?,
                     &self.policy.c,
                     |e| self.log.event(e),
-                )?;
+                )?
             } else {
+                let feedback = robot.snapshot()?;
                 check_snapshot(
                     &feedback,
                     self.hardware,
@@ -189,7 +190,8 @@ impl Agent<'_> {
                     !read_only,
                     read_only,
                 )?;
-            }
+                feedback
+            };
             let after_read = self.now();
             if supported && self.realtime {
                 stability.check(index, &feedback, self.hardware.context("missing hardware")?)?;
@@ -240,7 +242,20 @@ impl Agent<'_> {
                     previous,
                     target,
                     start,
+                    supported,
                 )?;
+                if supported
+                    && self.realtime
+                    && let Some(out) = &output
+                {
+                    monitor.report_limits(
+                        &self.policy.c,
+                        index,
+                        out.requested_rad,
+                        target,
+                        |event| self.log.event(event),
+                    )?;
+                }
                 target_units = cmd.units();
                 ensure!(
                     !self.stop.load(Ordering::Acquire),
@@ -272,10 +287,15 @@ impl Agent<'_> {
             if self.realtime {
                 let h = self.hardware.context("missing timing configuration")?;
                 let elapsed = self.now() - start;
-                ensure!(
-                    read_only || elapsed <= PERIOD + h.timing.max_cycle_overrun_s,
-                    "control deadline exceeded"
-                );
+                let budget = PERIOD + h.timing.max_cycle_overrun_s;
+                if !read_only && elapsed > budget {
+                    ensure!(supported, "control deadline exceeded");
+                    self.log
+                        .event(json!({"event":"walk_warning","kind":"control_period",
+                        "time_s":start,"tick":index,"elapsed_s":elapsed,"budget_s":budget,
+                        "reason":format!("Tick {index} took {:.2} ms (budget {:.0} ms).",
+                            elapsed * 1000., budget * 1000.)}))?;
+                }
                 if elapsed < PERIOD {
                     thread::sleep(Duration::from_secs_f64(PERIOD - elapsed));
                 }
@@ -286,7 +306,7 @@ impl Agent<'_> {
                         submitted,
                         h,
                         &self.policy.c,
-                        &mut voltage,
+                        &mut monitor,
                         |event| self.log.event(event),
                     )?;
                 }

@@ -228,39 +228,69 @@ pub fn check_snapshot(
     armed: bool,
     read_only: bool,
 ) -> Result<()> {
+    if let Some(reason) = feedback_delay(snapshot, h, c, armed, read_only)? {
+        anyhow::bail!(reason);
+    }
+    Ok(())
+}
+
+// A late sample can be replaced. Still check every motor for faults on this
+// snapshot so waiting on one encoder cannot hide a loss of torque elsewhere.
+fn feedback_delay(
+    snapshot: &Snapshot,
+    h: Option<&Hardware>,
+    c: &Contract,
+    armed: bool,
+    read_only: bool,
+) -> Result<Option<String>> {
     let obs = &snapshot.observation;
     obs.validate()?;
     let Some(d) = snapshot.hardware else {
-        return Ok(());
+        return Ok(None);
     };
     let h = h.context("no calibration for hardware feedback")?;
     let t = &h.timing;
     let now = snapshot.observation_time_s;
     let fresh = |stamp: f64, limit: f64| (0.0..=limit).contains(&(now - stamp));
-    ensure!(
-        fresh(d.imu.gyro_s, t.max_imu_age_s.min(0.05))
-            && fresh(d.imu.quaternion_s, t.max_imu_age_s.min(0.05)),
-        "stale IMU feedback"
-    );
+    let imu_limit = t.max_imu_age_s.min(0.05);
+    let mut delay = None;
+    for stamp in [d.imu.gyro_s, d.imu.quaternion_s] {
+        ensure!(stamp.is_finite() && stamp <= now, "invalid IMU timestamp");
+        if !fresh(stamp, imu_limit) {
+            delay = Some(format!(
+                "stale IMU feedback, age {:.2} ms, limit {:.0} ms",
+                (now - stamp) * 1000.,
+                imu_limit * 1000.
+            ));
+            break;
+        }
+    }
     if read_only {
-        return Ok(());
+        return Ok(delay);
     }
     ensure!((obs.tilt()? as f64) < t.max_tilt_rad, "torso tilt exceeded");
     for (b, motors) in h.buses.iter().enumerate() {
         for m in motors {
             let f = d.servos[m.index];
             ensure!(
-                f.position.is_some() && fresh(f.position_s, t.max_position_age_s[ROLES[b]]),
-                "stale encoder on ID {} ({} / {}), age {:.2} ms, limit {:.0} ms, total missed reads {}, last completed bus sequence {}",
-                m.id,
-                c.actuator_names[m.index],
-                ROLES[b],
-                (now - f.position_s) * 1000.,
-                t.max_position_age_s[ROLES[b]] * 1000.,
-                f.misses,
-                d.delivery[b]
-                    .map_or_else(|| "none".to_string(), |batch| batch.sequence.to_string())
+                f.position.is_some() && f.position_s.is_finite() && f.position_s <= now,
+                "missing or invalid encoder on ID {}",
+                m.id
             );
+            let limit = t.max_position_age_s[ROLES[b]];
+            if delay.is_none() && !fresh(f.position_s, limit) {
+                delay = Some(format!(
+                    "stale encoder on ID {} ({} / {}), age {:.2} ms, limit {:.0} ms, total missed reads {}, last completed bus sequence {}",
+                    m.id,
+                    c.actuator_names[m.index],
+                    ROLES[b],
+                    (now - f.position_s) * 1000.,
+                    limit * 1000.,
+                    f.misses,
+                    d.delivery[b]
+                        .map_or_else(|| "none".to_string(), |batch| batch.sequence.to_string())
+                ));
+            }
             ensure!(
                 [f.health_s[0], f.health_s[2]]
                     .iter()
@@ -297,7 +327,7 @@ pub fn check_snapshot(
             );
         }
     }
-    Ok(())
+    Ok(delay)
 }
 
 pub fn validate_command(
@@ -307,6 +337,7 @@ pub fn validate_command(
     previous: Joints,
     target: Joints,
     start: f64,
+    supported: bool,
 ) -> Result<ValidatedCommand> {
     let mut expires = start + PERIOD + 0.005;
     for i in 0..21 {
@@ -320,8 +351,23 @@ pub fn validate_command(
     let units = if let Some(build) = h {
         if let Some(d) = snapshot.hardware {
             let t = &build.timing;
-            expires = (start + PERIOD + t.max_cycle_overrun_s)
-                .min(d.imu.gyro_s.min(d.imu.quaternion_s) + t.max_imu_age_s.min(0.05));
+            let imu_expiry = d.imu.gyro_s.min(d.imu.quaternion_s) + t.max_imu_age_s.min(0.05);
+            if supported {
+                // In the supported walk the cycle budget is diagnostic. A
+                // command may only be posted while its inputs are still valid.
+                expires = imu_expiry.min(start + t.command_timeout_s);
+                for (role, motors) in ROLES.iter().zip(&build.buses) {
+                    let limit = t.max_position_age_s[*role];
+                    for m in motors {
+                        let f = d.servos[m.index];
+                        expires = expires
+                            .min(f.position_s + limit)
+                            .min(f.health_s[0].min(f.health_s[2]) + t.max_health_age_s);
+                    }
+                }
+            } else {
+                expires = (start + PERIOD + t.max_cycle_overrun_s).min(imu_expiry);
+            }
         }
         let u = build.units(target)?;
         let prev = build.units(previous)?;
@@ -499,9 +545,26 @@ mod safety_tests {
     }
 
     #[test]
+    fn supported_budget_allows_a_late_tick_only_with_valid_inputs() -> Result<()> {
+        let (c, h, mut s) = setup();
+        let expiry = |s: &Snapshot| {
+            validate_command(&c, Some(&h), s, [0.; 21], [0.; 21], 10., true).map(|cmd| cmd.expires)
+        };
+        assert!((expiry(&s)? - 10.04).abs() < 1e-8);
+        s.hardware.as_mut().unwrap().servos[17].position_s = 9.91;
+        assert!((expiry(&s)? - 10.01).abs() < 1e-8);
+        s.hardware.as_mut().unwrap().imu.quaternion_s = 9.955;
+        assert!((expiry(&s)? - 10.005).abs() < 1e-8);
+        let mut bad = [0.; 21];
+        bad[4] = 0.12;
+        assert!(validate_command(&c, Some(&h), &s, [0.; 21], bad, 10., true).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn bounds_and_expiration_before_dispatch() -> Result<()> {
         let (c, h, s) = setup();
-        let validate = |q| validate_command(&c, Some(&h), &s, [0.; 21], q, 10.);
+        let validate = |q| validate_command(&c, Some(&h), &s, [0.; 21], q, 10., false);
         assert_eq!(validate([0.; 21])?.units(), Some([500; 19]));
         let mut bad = [0.; 21];
         bad[4] = 0.12;
@@ -513,7 +576,7 @@ mod safety_tests {
         assert!(validate(bad).is_err());
         let mut old = s;
         old.hardware.as_mut().unwrap().imu.gyro_s = 9.955;
-        let cmd = validate_command(&c, Some(&h), &old, [0.; 21], [0.; 21], 10.)?;
+        let cmd = validate_command(&c, Some(&h), &old, [0.; 21], [0.; 21], 10., false)?;
         assert!((cmd.expires - 10.005).abs() < 1e-8);
         Ok(())
     }

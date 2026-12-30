@@ -62,6 +62,9 @@ impl Log {
             .spawn(move || {
                 let mut stage = "";
                 for record in rx {
+                    if let Record::Event(e) = &record && e["event"] == "walk_warning" {
+                        eprintln!("\x1b[33mWARNING {}\x1b[0m", e["reason"].as_str().unwrap_or("Walk timing"));
+                    }
                     if let Record::Event(e) = &record && e["event"] == "voltage_warning" {
                         let voltage = e["millivolts"].as_f64()
                             .map_or_else(|| "unavailable".to_string(), |mv| format!("{:.3} V",mv/1000.));

@@ -166,10 +166,20 @@ policy. A delay extends the trial by the time spent waiting beyond the
 scheduled tick. The Pi never queues catch-up steps or resends the move.
 This follows [ToddlerBot's all-controller wait](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_mch.cpp#L266-L284).
 
-The existing `timing.command_timeout_s` watchdog (100 ms on this robot)
-still bounds an unfinished delivery. A worker fault, stale feedback,
-unsafe motion or a missed control computation deadline can stop the
-trial earlier. The fixture and general runtime retain their own limits.
+During the supported walk, a leg encoder older than 100 ms, an
+upper-body encoder older than 250 ms or an IMU observation older than
+50 ms produces a yellow warning. The Pi keeps checking the buses and
+IMU, waits for fresh feedback and resumes at the same policy step.
+It sends no new targets while waiting. Recovery does not reset the
+100 ms command watchdog, which runs from the last submission.
+For example, a stale encoder discovered 31 ms after submission leaves
+at most 69 ms to recover and submit the next command.
+
+The 25 ms cycle budget also produces a warning. The Pi can submit a late
+command only while the IMU, encoders and health readings used to compute
+it are valid. The first time the policy limits a requested angle or step
+for each joint, the log shows both the requested and limited angles.
+The fixture, startup checks and general runtime retain their own limits.
 If a bus loses communication or torque release is unverified, support
 WR2 and cut motor power. Inspect the bus before another powered trial.
 
@@ -204,9 +214,9 @@ feedback.
 |---|---|
 | Before torque enable | Failed deployment or delivery evidence, missing calibration, invalid device ID or mode, unsafe travel, unverified initial torque-off, missing live feedback, a correction over five units, or cancellation at `WALK` |
 | Zero and standing holds | Fewer than three fresh replies per joint, position errors above the settling limits, or gyro RMS over 0.10 rad/s in the last half-second |
-| Any powered tick | Missing encoder or one joint's feedback older than 100 ms on a leg or 250 ms on the upper body, missing or stale temperature or torque status (5 s), temperature at or above 80°C, or unexpected loss of torque |
-| IMU and posture | Invalid observations, IMU saturation, an acquisition gap or sample age over 50 ms, or combined torso tilt reaching 0.50 rad (28.65°) |
-| Inference and commands | Invalid policy output, unsafe joint target or step, electrical travel violation, expired submission, or a read/inference/submission cycle over 25 ms |
+| Any powered tick | Missing or invalid encoder, missing or stale temperature or torque status (5 s), temperature at or above 80°C, or unexpected loss of torque |
+| IMU and posture | Invalid observations, IMU saturation, a gap over 50 ms in raw ICM acquisition that invalidates the orientation estimate, or combined torso tilt reaching 0.50 rad (28.65°) |
+| Inference and commands | Invalid policy output, a target or step still unsafe after limiting, electrical travel violation or inputs expiring before submission |
 | Workers and scheduling | A bus or IMU worker fault, serial I/O failure, invalid sequence, 100 ms command watchdog, stalled controller, failed or full logger, or operator interruption |
 | After motion | Unconfirmed torque release, failed replay, incomplete traces or failed stability and physical checks prevent qualification. They cannot interrupt an earlier walking tick. |
 
@@ -232,15 +242,17 @@ Each `results/runtime/rust_walk/walk_*` directory retains the following.
   as `delivery_ms` when a completion exists. A null duration indicates
   an unresolved warning. Use these durations alongside position tracking
   and torso motion to evaluate the provisional 40 ms threshold.
-* `summary.json` includes `voltage_warnings` with servo ID, joint, voltage
+* `summary.json` includes `walk_warnings` for delayed feedback, cycle
+  overruns and limited requests. `voltage_warnings` records servo ID, joint, voltage
   in mV, limits and timestamp. `minimum_voltage_v` includes observations
   during delivery waits. `progress` distinguishes the 240 walking ticks
   from the 965 total ticks, including the return and final hold. An early
   stop leaves `complete` false. `errors` contains the initiating fault.
   `stop_from_walk_ms` measures elapsed time from the first walking tick.
-  `shutdown_errors` lists subsequent problems, including any missing
-  torque-off confirmations. Never start another powered test with
-  unresolved release or bus faults.
+  `shutdown_warnings` records missing torque-off confirmations separately
+  from other `shutdown_errors`. A missing confirmation leaves
+  `release_verified` false and prevents qualification even if all walking
+  ticks finished. Keep WR2 supported and cut power immediately.
 * `traces/capture.json` contains the native-rate IMU stream, calibrated
   torso acceleration, gyro and quaternion, each board's batch and per-joint
   host write completion times, and torque-off verification times. A null
