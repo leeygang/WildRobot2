@@ -12,7 +12,7 @@ import pytest
 from scripts import rust_linux as pipeline
 
 
-ELF = b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\0" + bytes(44)
+ELF = b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\0" + bytes(44) + b"GLIBC_2.38\0"
 PATCH = b"""diff --git a/runtime/src/main.rs b/runtime/src/main.rs
 --- a/runtime/src/main.rs
 +++ b/runtime/src/main.rs
@@ -71,7 +71,7 @@ def project(tmp_path, monkeypatch):
     return root
 
 
-def simulate(monkeypatch, failures, patch=PATCH, data=ELF):
+def simulate(monkeypatch, failures, patch=PATCH, data=ELF, original=ELF):
     run = subprocess.run
     calls = []
 
@@ -98,7 +98,7 @@ def simulate(monkeypatch, failures, patch=PATCH, data=ELF):
             assert (pipeline.ROOT / "runtime/src/main.rs").read_text() == "broken\n"
         for stage in pipeline.PHASES:
             kw["stderr"].write(f"WR2_STAGE {stage}\n".encode())
-        kw["stderr"].write(f"WR2_ARM64_SHA256 {hashlib.sha256(ELF).hexdigest()}\n".encode())
+        kw["stderr"].write(f"WR2_ARM64_SHA256 {hashlib.sha256(original).hexdigest()}\n".encode())
         kw["stdout"].write(data)
         return subprocess.CompletedProcess(cmd, 0)
 
@@ -134,6 +134,21 @@ def test_wrong_architecture_and_transfer_corruption(project, monkeypatch, data):
     simulate(monkeypatch, [], data=data)
     with pytest.raises(RuntimeError, match="ELF|checksum"):
         pipeline.run(SimpleNamespace(prepare=False, max_fixes=0))
+
+
+def test_newer_glibc_is_rejected_before_packaging(project, monkeypatch):
+    binary = ELF + b"GLIBC_2.43\0"
+    calls = simulate(monkeypatch, [], data=binary, original=binary)
+    with pytest.raises(RuntimeError, match=r"wr2.*2\.43.*2\.41"):
+        pipeline.run(SimpleNamespace(prepare=False, max_fixes=3))
+    assert calls == ["ssh"]
+    assert not (pipeline.OUT / "wr2-arm64.tar.gz").exists()
+
+
+def test_pi_abi_boundary():
+    pipeline.check_pi_glibc("wr2", ELF + b"GLIBC_2.9\0GLIBC_2.41\0")
+    with pytest.raises(RuntimeError, match="onnxruntime"):
+        pipeline.check_pi_glibc("onnxruntime", b"GLIBC_2.43\0GLIBC_2.27\0")
 
 
 @pytest.mark.parametrize("patch", [PATCH, PATCH.replace(b"src/main.rs", b"tests/parity.py")])

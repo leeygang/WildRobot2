@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "build/rust-linux"
 BUNDLE = ROOT / "results/validation/wr2_pitch10_phase_200m_review/best_bundle"
 MANIFEST = "4143e5c257d71d5eb2cead121e084be8be8232c415547a6efc4870ff378637d8"
+PI_GLIBC = (2, 41)  # wrdev.local. The Pi installer also checks the live host.
 SOURCES = [
     "runtime",
     "pyproject.toml",
@@ -170,6 +171,16 @@ def ssh_command(digest):
     ]
 
 
+def check_pi_glibc(name, data):
+    versions = re.findall(rb"GLIBC_(\d+\.\d+(?:\.\d+)?)\x00", data)
+    needed = max((tuple(map(int, v.split(b"."))) for v in versions), default=())
+    if needed > PI_GLIBC:
+        raise RuntimeError(
+            f"{name} needs glibc {'.'.join(map(str, needed))}, Pi supports "
+            f"{'.'.join(map(str, PI_GLIBC))}. Check the pinned Arm sysroot with bash setup.sh pc."
+        )
+
+
 def build(source, log):
     command = ssh_command(sha(source.read_bytes()))
     binary = OUT / "wr2.download"
@@ -196,6 +207,7 @@ def build(source, log):
     require(
         f"WR2_ARM64_SHA256 {sha(data)}" in text.splitlines(), "Linux artifact checksum mismatch"
     )
+    check_pi_glibc("wr2", data)
     return None
 
 
@@ -270,6 +282,10 @@ def ort_wheel():
 def package(files, rev, wheel):
     binary = (OUT / "wr2.download").read_bytes()
     path = OUT / "wr2-arm64.tar.gz"
+    with zipfile.ZipFile(wheel) as z:
+        for name in z.namelist():
+            if name.startswith("onnxruntime/capi/") and ".so" in name:
+                check_pi_glibc(name, z.read(name))
     with tarfile.open(path, "w:gz") as dst, zipfile.ZipFile(wheel) as z:
         add(dst, "REVISION", (rev + "\n").encode())
         add(dst, "runtime/target/release/wr2", binary, 0o755)

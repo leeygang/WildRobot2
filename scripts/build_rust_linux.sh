@@ -5,11 +5,16 @@ umask 077
 exec 3>&1 1>&2
 stage() { echo "WR2_STAGE $1"; }
 stage prerequisites
-export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH" RUSTUP_TOOLCHAIN=stable
 [[ $(uname -sm) == 'Linux x86_64' ]] || { echo 'Expected an x86_64 Linux build host'; exit 1; }
-for tool in cargo rustc uv cc aarch64-linux-gnu-{gcc,ar} readelf flock sha256sum; do
-    command -v "$tool" || { echo "Missing $tool on the Linux PC"; exit 1; }
+for tool in cargo rustc uv cc readelf flock sha256sum; do
+    command -v "$tool" || { echo "Missing $tool on the Linux PC. Run bash setup.sh pc from the Mac."; exit 1; }
 done
+toolchain="$HOME/.local/opt/wr2/arm-gnu-toolchain-13.3.rel1-x86_64-aarch64-none-linux-gnu"
+cross="$toolchain/bin/aarch64-none-linux-gnu"
+[[ -x $cross-gcc && -x $cross-ar && -f $toolchain/.wr2-verified ]] ||
+    { echo 'Missing pinned Arm compiler. Run bash setup.sh pc from the Mac.'; exit 1; }
+echo "Pi sysroot: $("$cross-gcc" -print-sysroot)"
 target=aarch64-unknown-linux-gnu
 rustc --version
 cargo --version
@@ -31,9 +36,6 @@ cat > source.tar.gz
 echo "$1  source.tar.gz" | sha256sum -c -
 tar -xzf source.tar.gz
 export CARGO_TARGET_DIR="$base/target" UV_PROJECT_ENVIRONMENT="$base/venv"
-export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
-export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
 export PYTHONPATH="$PWD" PYTHONDONTWRITEBYTECODE=1
 stage dependencies
 uv sync --locked --no-install-project --python 3.10 --extra runtime
@@ -54,9 +56,15 @@ grep -Fx 'Replay matched 240 policy steps across 965 ticks' replay.log >/dev/nul
 stage parity
 "$py" runtime/tests/parity.py --bundle bundle --binary "$bin" --hardware-config session/motors.yml
 stage cross
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$cross-gcc"
+export CC_aarch64_unknown_linux_gnu="$cross-gcc"
+export AR_aarch64_unknown_linux_gnu="$cross-ar"
+# Do not reuse objects linked against Ubuntu's newer ARM64 glibc.
+export CARGO_TARGET_DIR="$base/target-arm-13.3"
 cargo build "${args[@]}" --target "$target"
 stage artifact
 arm="$CARGO_TARGET_DIR/$target/release/wr2"
 LC_ALL=C readelf -h "$arm" | grep -E 'Machine: +AArch64'
+LC_ALL=C readelf --version-info "$arm" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | tail -1
 echo "WR2_ARM64_SHA256 $(sha256sum "$arm" | cut -d' ' -f1)"
 cat "$arm" >&3

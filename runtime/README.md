@@ -5,6 +5,41 @@ the existing WR2 bundle, robot description, `motors.yml` and optional adjacent
 `standing_pose.json`. Training and export remain in Python. This is an
 experimental hardware backend. A successful replay does not qualify the robot.
 
+## Ubuntu setup
+
+Keep motor power off and leave the USB adapters connected. From a regular
+Mac Terminal in the WR2 checkout, run `bash setup.sh all` or select one
+host with `bash setup.sh pc` or `bash setup.sh pi`. Add `--check` to
+verify without installing packages. The Mac sends the [script](../setup.sh)
+to each host over SSH. It requires key access, trusted SSH host keys and
+an existing checkout in `~/projects/WildRobot2` on each host. No Git pull
+is performed. The commands use the same Linux address and port as the
+build launcher and `leeygang@wrdev.local` for the Pi.
+
+For local installation on Ubuntu, run `bash setup.sh` from the checkout as
+the regular login user. The script detects the machine and uses `sudo`
+for system changes. It installs uv, Python 3.10 and the locked project
+dependencies, retaining existing compatible environments and extra packages.
+
+* **Linux PC (x86-64)** installs the training, simulation, development,
+  runtime and export extras, Rust via rustup and the AArch64 Rust target.
+  GPU training needs an existing NVIDIA driver. The installer reports GPU
+  availability and leaves driver installation to the system administrator.
+* **Raspberry Pi (64-bit Ubuntu)** installs the runtime extra, `fuser`,
+  Avahi, and serial, SPI and GPIO access. When SPI0 is missing, the script
+  backs up the boot config before adding `dtparam=spi=on` if needed.
+  It runs `wr2.tools.check_hardware --os-only` without sending motor commands.
+  If group or boot changes are pending, log in again or reboot the Pi,
+  then run `bash setup.sh pi --check` from the Mac. The script never reboots
+  automatically, changes calibration, arms servos or starts training.
+
+The Linux build uses the checksum-pinned [Arm GNU Toolchain 13.3.Rel1](https://developer.arm.com/Tools%20and%20Software/GNU%20Toolchain/downloads)
+in `~/.local/opt/wr2`. Its GLIBC 2.38 headers and libraries support the
+Pi's GLIBC 2.41. Ubuntu 26.04's default cross linker pulled in GLIBC 2.43
+math symbols. The launcher now checks library requirements before packaging,
+and the Pi still validates the actual installed GLIBC. After changing the
+toolchain, rebuild the package before retrying deployment.
+
 ## Build on the Linux PC from the Mac
 
 For the +186.68M walking candidate, run this from a clean, committed checkout.
@@ -23,13 +58,9 @@ The target should report Linux x86_64. The Mac needs the reviewed bundle
 under `results/validation/wr2_pitch10_phase_200m_review/best_bundle` and
 an authenticated Codex CLI for automatic repairs.
 
-The Linux PC needs Bash, uv, Rust 1.91 or newer, a native C compiler,
-`flock`, `readelf`, and the AArch64 GNU C toolchain including libc headers.
-For a Debian or Ubuntu host with Rust and uv already installed, the one-time
-cross-build prerequisites are
-`sudo apt install build-essential gcc-aarch64-linux-gnu libc6-dev-arm64-cross`
-and `rustup target add aarch64-unknown-linux-gnu`. The first run needs
-access to the locked Cargo and Python dependencies.
+The Linux PC needs the prerequisites from `bash setup.sh pc`, including
+Rust 1.91 or newer. The first build also needs network access to the
+locked Cargo and Python dependencies.
 
 The [worker](../scripts/build_rust_linux.sh) extracts the source, model,
 calibration and policy in a private job directory. It runs native release

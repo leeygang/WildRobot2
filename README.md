@@ -37,6 +37,21 @@ also explains the effect on walking-agent training. The
 [BNO085 test loop](docs/design/bno085_remote_test_loop.md#run-from-the-mac)
 and [BNO085 axis setup](docs/hardware/setup_imu.md) remain available for legacy builds.
 
+## Ubuntu setup
+
+With servo power off, run this once from the WR2 repository in a regular
+Mac Terminal. The [setup script](setup.sh) uses SSH and prompts for
+`sudo` on each Ubuntu machine when needed.
+
+```bash
+bash setup.sh all
+bash setup.sh all --check
+```
+
+Use `pc` or `pi` instead of `all` to target one machine. See the
+[host requirements and verification steps](runtime/README.md#ubuntu-setup)
+before building the ARM64 release.
+
 ## Architecture
 
 ```text
