@@ -508,10 +508,11 @@ small stroke, including the previously short-travelling right elbow, ID 42.
    mechanical checks are complete, power the boards and servos with torque off.
    Startup begins automatically. The Pi verifies the installed IDs,
    EEPROM limits, position mode, calibration and torque state. Keep WR2
-   fully supported. If a servo reports torque ON, the Pi warns, releases
-   that servo and verifies torque OFF before the read-only part. It collects
-   1,500 diagnostic ticks at 50 Hz with inference running. Findings warn.
-   Fresh, valid live feedback is required before torque enable.
+   fully supported. A complete scan allows the Pi to release residual
+   torque and verify torque OFF. An incomplete scan produces warnings
+   and the Pi leaves torque unchanged for the 1,500 read-only ticks.
+   It then scans all 19 servos again before the countdown. Fresh, valid
+   live feedback is required before torque enable.
 3. Inspect the displayed initial positions, holds and outward targets.
    Initial correction is at most 1.2°, followed by up to 2.4° of travel.
    **The fixture stroke starts automatically after a five-second countdown.**

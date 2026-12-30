@@ -1,5 +1,5 @@
 //! One attended walking experiment. No general arming permission is changed.
-use super::{Mock, Real, RobotBackend, Snapshot, check_snapshot, delivery};
+use super::{Mock, Real, RobotBackend, Snapshot, delivery};
 use crate::{
     agent::{Agent, Mode},
     config::{Contract, Hardware, Joints, LEGS, PERIOD, ROLES, digest},
@@ -302,7 +302,7 @@ fn evidence(dir: &Path, config: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::robot::safety_tests::setup;
+    use crate::robot::{check_snapshot, safety_tests::setup};
     use crate::worker::Delivery;
 
     #[test]
@@ -693,10 +693,8 @@ pub fn run(
                 "cancelled before arming"
             );
             real.zero_yaw = None;
-            let s = real
-                .snapshot()
-                .context("live feedback after WALK, before torque enable")?;
-            check_snapshot(&s, Some(&h), &agent.policy.c, false, false)
+            agent
+                .ready(&mut real)
                 .context("live check after WALK, before torque enable")?;
             real.imu.record();
             real.buses.begin_supported_walk(TOTAL);

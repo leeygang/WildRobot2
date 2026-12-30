@@ -229,7 +229,7 @@ struct Fixture<'a, 'b> {
     robot: &'a mut Real<'b>,
     policy: &'a mut Walk,
     report: &'a mut Report,
-    stop: &'a AtomicBool,
+    stop: &'a Arc<AtomicBool>,
     command: [f32; 3],
 }
 
@@ -301,19 +301,30 @@ impl Fixture<'_, '_> {
         Ok(())
     }
 
-    fn preflight(&mut self) -> Result<()> {
+    fn wait_for_feedback(&mut self) -> Result<()> {
         let end = self.now() + 5.;
         loop {
             match self.unarmed_feedback(false) {
-                Ok(_) => break,
+                Ok(_) => return Ok(()),
                 Err(_) if self.now() < end && !self.stop.load(Ordering::Acquire) => {
                     thread::sleep(Duration::from_millis(10))
                 }
-                Err(e) => {
-                    self.report.warn(0, e.to_string());
-                    break;
-                }
+                Err(e) => return Err(e),
             }
+        }
+    }
+
+    fn preflight(&mut self) -> Result<()> {
+        for message in &self.robot.buses.startup_findings {
+            self.report.warn(0, message.clone());
+        }
+        if !self.robot.buses.startup_findings.is_empty() {
+            println!(
+                "Incomplete scan. Support WR2. Torque state is unknown. No motor writes during diagnostics. The Pi will rescan before motion."
+            );
+        }
+        if let Err(e) = self.wait_for_feedback() {
+            self.report.warn(0, e.to_string());
         }
         println!("Checking 1,500 read-only ticks at 50 Hz. Findings are diagnostic only.");
         for i in 0..PREFLIGHT {
@@ -350,7 +361,11 @@ impl Fixture<'_, '_> {
         );
         self.policy
             .reset(self.policy.c.quantize(self.robot.h.standing));
-        Ok(())
+        self.robot
+            .buses
+            .recheck_before_motion(self.robot.h, self.stop)?;
+        self.wait_for_feedback()
+            .context("live feedback unavailable before motion")
     }
 
     fn current_plan(&mut self, after_confirmation: bool) -> Result<(Plan, f64)> {
@@ -550,7 +565,7 @@ impl Fixture<'_, '_> {
 pub(super) fn walk_preflight(
     robot: &mut Real,
     policy: &mut Walk,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
     command: [f32; 3],
     path: &Path,
 ) -> Result<()> {

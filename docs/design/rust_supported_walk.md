@@ -39,17 +39,21 @@ bash scripts/qualify_rust_walk.sh --run
    automatically. Type `WALK` only when ready for one walk. The Mac
    collects the traces and asks for observations.
 
-**Startup can release a loaded joint before the test.** For
-attended delivery and walking, the Pi polls the first configured servo
-on each bus for up to 120 seconds while waiting for power. If power is
-already on, initialization proceeds immediately. After checking IDs,
-mode and limits, the Pi warns in yellow for each servo reporting torque
-ON, sends torque OFF only to those IDs and verifies release with up to
-three retries. The warnings and confirmations appear in `run.log`.
-Missing torque feedback or unverified release blocks arming. The
-1,500-tick read-only check starts once torque is off. Press Ctrl-C to
-cancel during startup or Enter at the `WALK` prompt. Standalone read-only
-diagnostics leave torque unchanged.
+**Startup can release a loaded joint before the test.** Support WR2
+throughout startup. The Pi waits up to 120 seconds for power only while
+all 19 configured IDs are silent. A reply on any bus starts a scan of
+every ID. Like [ToddlerBot's port scan](https://github.com/hshi74/toddlerbot/blob/main/toddlerbot/actuation/src/dynamixel_mch.cpp#L24-L64),
+it continues past missing IDs. The console lists per-bus counts and
+warnings for individual servos.
+
+If the scan is incomplete, the Pi runs the 1,500 diagnostic ticks without
+motor writes. Existing torque may still be on. Cancel with Ctrl-C and cut
+power before touching wiring. After diagnostics, the Pi discards those
+readings and scans again with up to three retries. A recovered servo can
+proceed in the same session. A complete scan checks identity, mode, travel,
+position and torque state. The Pi then releases residual torque and verifies
+torque off. Missing live feedback or unconfirmed release prevents arming.
+The delivery countdown and separate `WALK` confirmation still apply.
 
 The 1,500 read-only ticks are diagnostic for both delivery and walking.
 Timing, sensor and inference findings appear as yellow warnings. The Pi
@@ -135,7 +139,7 @@ bash scripts/qualify_rust_walk.sh --walk
 ```
 
 The Mac rechecks the most recent candidate delivery and starts the
-30-second preflight with inference running and torque off.
+30-second read-only preflight with inference running.
 Press Enter to cancel, or type `WALK` to authorize **one** fixed trial.
 
 | Stage | Duration | Action |

@@ -161,7 +161,7 @@ def test_cancel_before_arm_has_no_release_alarm(tmp_path, capsys):
 
 
 @pytest.mark.parametrize(
-    "issue", ["late", "stale", "imu", "missing", "empty", "torque"]
+    "issue", ["late", "stale", "imu", "missing", "empty", "torque", "silent_bus"]
 )
 def test_preflight_findings_only_warn(monkeypatch, issue):
     data, c, h = fixture(monkeypatch)
@@ -178,8 +178,18 @@ def test_preflight_findings_only_warn(monkeypatch, issue):
         rows.clear()
     if issue == "torque":
         rows[2]["servos"][1]["health"][2] = 1
+    if issue == "silent_bus":
+        data["preflight_warnings"] = {"right_leg ID 20: no ID reply": 1}
+        for row in rows:
+            for m in h.boards["right_leg"]:
+                servo = row["servos"][c.actuator_names.index(m.name)]
+                servo.update(
+                    position=None, position_s=0.0, health=[None] * 3, health_s=[0.0] * 3
+                )
     result = delivery.assess(data, c, h)
     assert result["passed"] and result["preflight"]["warnings"]
+    if issue == "silent_bus":
+        assert result["preflight"]["pi_warnings"] == data["preflight_warnings"]
     assert result["powered"]["ticks"] == STEPS
 
 

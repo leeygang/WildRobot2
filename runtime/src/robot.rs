@@ -173,7 +173,7 @@ impl RobotBackend for Real<'_> {
                 observation.joint_velocity_rad_s[m.index] = (m.scale * v.velocity_units_s) as f32;
             } else {
                 ensure!(
-                    self.startup == Startup::ReadOnly,
+                    self.startup == Startup::ReadOnly || !self.buses.startup_findings.is_empty(),
                     "waiting for position from ID {}",
                     m.id
                 );

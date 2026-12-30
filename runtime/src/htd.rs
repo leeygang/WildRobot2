@@ -1,6 +1,7 @@
 //! HTD-45H bus servo protocol, Table 4. One transaction per request.
 use anyhow::{Result, bail, ensure};
 
+pub const ID_READ: u8 = 14;
 pub const POSITION: u8 = 28;
 pub const HEALTH: [u8; 3] = [26, 27, 32]; // temperature, voltage in mV, torque enabled
 
@@ -20,7 +21,7 @@ fn reply(data: &[u8], id: u8, cmd: u8) -> Result<Option<u32>> {
     let n = match cmd {
         21 | 23 | 30 => 10,
         POSITION | 27 => 8,
-        14 | 26 | 32 => 7,
+        ID_READ | 26 | 32 => 7,
         _ => bail!("unsupported feedback field"),
     };
     for p in data.windows(n) {
@@ -77,44 +78,21 @@ mod device {
             Ok(())
         }
 
-        // Servo power can still be off when an attended launcher reaches the Pi.
-        // Only poll identity here. Never retry a motion or a failed validation.
-        pub fn wait_for_power(
-            &mut self,
-            id: u8,
-            stop: &std::sync::atomic::AtomicBool,
-        ) -> Result<()> {
-            let start = Instant::now();
-            let mut waiting = false;
-            loop {
-                ensure!(
-                    !stop.load(std::sync::atomic::Ordering::Acquire),
-                    "startup interrupted"
-                );
-                if let Some(actual) = self.query(id, 14)? {
-                    ensure!(actual == u32::from(id), "servo ID mismatch on {id}");
-                    return Ok(());
-                }
-                if !waiting {
-                    println!(
-                        "Waiting for servo power on ID {id}. Support WR2 before powering up. Ctrl-C cancels."
-                    );
-                    waiting = true;
-                }
-                ensure!(
-                    start.elapsed() < Duration::from_secs(120),
-                    "no reply from ID {id} after 120 s. Check power and bus wiring"
-                );
-                std::thread::sleep(Duration::from_millis(250));
-            }
-        }
         pub fn preflight(&mut self, m: &Motor) -> Result<Option<[u16; 2]>> {
             let id = m.id;
             let mut query = |cmd| {
-                self.query(id, cmd)?
-                    .with_context(|| format!("ID {id} did not answer query {cmd}"))
+                self.query(id, cmd)?.with_context(|| match cmd {
+                    ID_READ => "no valid identity reply".to_owned(),
+                    30 => "no position-mode reply".to_owned(),
+                    21 => "no travel-limit reply".to_owned(),
+                    POSITION => "no encoder reply".to_owned(),
+                    _ => format!("no reply to query {cmd}"),
+                })
             };
-            ensure!(query(14)? == u32::from(id), "servo ID mismatch on {id}");
+            ensure!(
+                query(ID_READ)? == u32::from(id),
+                "servo ID mismatch on {id}"
+            );
             ensure!(query(30)? & 255 == 0, "servo {id} is not in position mode");
             let limits = query(21)?;
             let (lo, hi) = (limits as u16, (limits >> 16) as u16);
@@ -158,7 +136,7 @@ mod device {
     impl Bus for Htd {
         fn read_field(&mut self, id: u8, cmd: u8) -> Result<Option<u16>> {
             ensure!(
-                cmd == POSITION || HEALTH.contains(&cmd),
+                cmd == ID_READ || cmd == POSITION || HEALTH.contains(&cmd),
                 "unsupported field"
             );
             Ok(self.query(id, cmd)?.map(|v| v as u16))

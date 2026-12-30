@@ -68,7 +68,7 @@ impl Agent<'_> {
         self.origin.elapsed().as_secs_f64()
     }
 
-    fn ready(&self, robot: &mut impl RobotBackend) -> Result<Snapshot> {
+    pub(crate) fn ready(&self, robot: &mut impl RobotBackend) -> Result<Snapshot> {
         let start = Instant::now();
         loop {
             ensure!(!self.stop.load(Ordering::Acquire), "startup stopped");
