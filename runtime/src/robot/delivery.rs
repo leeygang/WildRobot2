@@ -12,7 +12,7 @@ use serde::Serialize;
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, IsTerminal, Write},
     path::Path,
     sync::{
         Arc,
@@ -83,7 +83,7 @@ impl Plan {
             let delta = next.measured[i].abs_diff(self.measured[i]);
             ensure!(
                 delta <= TOLERANCE && (i32::from(m.low)..=i32::from(m.high)).contains(&target),
-                "{} (ID {}) changed from {} to {} units while waiting for ARM (delta {delta}, limit {TOLERANCE}). Reviewed stroke {stroke:+} from {} would target {target}, legal range {}–{}",
+                "{} (ID {}) changed from {} to {} units during countdown (delta {delta}, limit {TOLERANCE}). Previewed stroke {stroke:+} from {} would target {target}, legal range {}–{}",
                 c.actuator_names[i],
                 m.id,
                 self.measured[i],
@@ -415,7 +415,7 @@ impl Fixture<'_, '_> {
         self.finish(start)
     }
 
-    fn review(&self, preview: &Plan) -> Result<()> {
+    fn countdown(&self, preview: &Plan) -> Result<()> {
         println!("POWERED FIXTURE TEST — all 19 servos, including right elbow ID 42");
         println!("ID    joint                    measured    hold     out    return");
         for m in self.robot.h.buses.iter().flatten() {
@@ -431,16 +431,20 @@ impl Fixture<'_, '_> {
             );
         }
         println!(
-            "Confirm the power-off mechanical check of ID 42, rigid torso support, both feet unloaded, clear travel and a reachable power cutoff."
+            "Keep WR2 suspended, both feet unloaded and limbs clear. Keep the physical power cutoff in reach."
         );
         println!(
             "Up to 1.2 degrees initial correction, 2.4 degrees out and back, then torque release. Up to three 1 s same-target retries per hold. Support limbs through release."
         );
-        print!("Type ARM to confirm all checks and start, or press Enter to cancel: ");
-        io::stdout().flush()?;
-        let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
-        ensure!(answer.trim() == "ARM", "cancelled before torque enable");
+        for seconds in (1..=5).rev() {
+            ensure!(
+                io::stdin().is_terminal() && !self.stop.load(Ordering::Acquire),
+                "delivery cancelled before torque enable"
+            );
+            println!("Automatic fixture stroke in {seconds} s. Press Ctrl-C to cancel.");
+            io::stdout().flush()?;
+            thread::sleep(Duration::from_secs(1));
+        }
         Ok(())
     }
 
@@ -451,15 +455,17 @@ impl Fixture<'_, '_> {
                 .current_plan(false)
                 .context("live check before delivery preview")?;
             self.report.preview = Some(preview);
-            self.review(&preview)?;
-            let (candidate, stamp) = self.current_plan(true).context("live check after ARM")?;
+            self.countdown(&preview)?;
+            let (candidate, stamp) = self
+                .current_plan(true)
+                .context("live check after delivery countdown")?;
             match preview.confirm(self.robot.h, &self.policy.c, candidate) {
                 Ok(plan) => {
                     for m in self.robot.h.buses.iter().flatten() {
                         let i = m.index;
                         if plan.out[i] != candidate.out[i] {
                             let message = format!(
-                                "{} (ID {}) crossed midpoint from {} to {} units. Keeping reviewed direction, hold {}, target {} instead of {}.",
+                                "{} (ID {}) crossed midpoint from {} to {} units. Keeping previewed direction, hold {}, target {} instead of {}.",
                                 self.policy.c.actuator_names[i],
                                 m.id,
                                 preview.measured[i],
@@ -475,7 +481,9 @@ impl Fixture<'_, '_> {
                     break (plan, stamp);
                 }
                 Err(e) => {
-                    let message = format!("{e}. Torque remains off. Review the refreshed targets.");
+                    let message = format!(
+                        "{e}. Torque remains off. Refreshing targets and restarting the countdown."
+                    );
                     eprintln!("\x1b[33mWARNING {message}\x1b[0m");
                     self.report.confirmation_warnings.push(message);
                 }
@@ -483,13 +491,13 @@ impl Fixture<'_, '_> {
         };
         self.report.plan = Some(plan);
         ensure!(
-            !self.stop.load(Ordering::Acquire),
+            io::stdin().is_terminal() && !self.stop.load(Ordering::Acquire),
             "interrupted before torque enable"
         );
         let age = self.now() - stamp;
         ensure!(
             age < PERIOD,
-            "ARM feedback is {:.2} ms old (limit {:.0} ms). No torque enabled",
+            "Delivery feedback is {:.2} ms old (limit {:.0} ms). No torque enabled",
             age * 1000.,
             PERIOD * 1000.
         );

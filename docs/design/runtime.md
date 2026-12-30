@@ -514,10 +514,10 @@ small stroke, including the previously short-travelling right elbow, ID 42.
    Fresh, valid live feedback is required before torque enable.
 3. Inspect the displayed initial positions, holds and outward targets.
    Initial correction is at most 1.2°, followed by up to 2.4° of travel.
-   Type `ARM` only if the entire path is clear. Press Enter to cancel.
-   The Pi rechecks the pose and retains the reviewed direction across small
+   **The fixture stroke starts automatically after a five-second countdown.**
+   Press Ctrl-C to cancel. The Pi rechecks the pose and retains the previewed direction across small
    encoder changes. If the pose moves more than five units or that stroke
-   no longer fits, it displays a fresh preview for confirmation with torque
+   no longer fits, it displays a fresh preview and countdown with torque
    off. Once armed it holds for 1 s, moves one unit per tick for
    10 ticks, holds 1 s, reverses over 10 ticks, holds 1 s and releases.
    Each failed hold allows up to three extra one-second holds with only

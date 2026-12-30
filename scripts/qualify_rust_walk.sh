@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One attended trial. Each powered stage requires its own operator confirmation.
+# Attended fixture stroke with a countdown. Walking requires WALK separately.
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
@@ -107,6 +107,7 @@ PI
 proof=$(latest_delivery || true)
 if [[ $1 == --run ]]; then
     echo '[1/3] Keep motor power OFF. Checking the Rust deployment.'
+    echo 'If delivery is required, the suspended fixture stroke starts automatically after a countdown. Walking still requires WALK.'
     git diff --quiet HEAD -- "${inputs[@]}" || { echo 'Commit runtime or model changes before deployment.' >&2; exit 1; }
     stage=deploy
     if load_deployment; then

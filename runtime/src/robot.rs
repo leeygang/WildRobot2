@@ -251,8 +251,15 @@ pub fn check_snapshot(
             let f = d.servos[m.index];
             ensure!(
                 f.position.is_some() && fresh(f.position_s, t.max_position_age_s[ROLES[b]]),
-                "stale encoder on ID {}",
-                m.id
+                "stale encoder on ID {} ({} / {}), age {:.2} ms, limit {:.0} ms, total missed reads {}, last completed bus sequence {}",
+                m.id,
+                c.actuator_names[m.index],
+                ROLES[b],
+                (now - f.position_s) * 1000.,
+                t.max_position_age_s[ROLES[b]] * 1000.,
+                f.misses,
+                d.delivery[b]
+                    .map_or_else(|| "none".to_string(), |batch| batch.sequence.to_string())
             );
             ensure!(
                 [f.health_s[0], f.health_s[2]]
@@ -476,7 +483,10 @@ mod safety_tests {
         }
         let mut stale = s;
         stale.hardware.as_mut().unwrap().servos[4].position_s = 9.89;
-        assert!(check(&stale).is_err());
+        let reason = check(&stale).unwrap_err().to_string();
+        assert!(reason.contains("ID 4") && reason.contains("left_leg"));
+        assert!(reason.contains("age 110.00 ms, limit 100 ms"));
+        assert!(reason.contains("last completed bus sequence none"));
         check_snapshot(&stale, Some(&h), &c, false, true)?;
         let mut stale = s;
         stale.hardware.as_mut().unwrap().imu.gyro_s = 9.949;

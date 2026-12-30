@@ -172,7 +172,7 @@ def assess(data, c, build):
             before, after = preview["measured"][i], plan["measured"][i]
             require(
                 abs(before - after) <= TOLERANCE,
-                f"{label} changed from {before} to {after} units during ARM (limit {TOLERANCE})",
+                f"{label} changed from {before} to {after} units during the fixture preview (limit {TOLERANCE})",
             )
             # Recalculate the reviewed direction only once, from the preview.
             origin = int(np.clip(before, lo, hi))

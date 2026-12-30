@@ -15,7 +15,8 @@ a safe stop. Do not automatically retry a powered trial.
 
 ## Run from Mac Terminal
 
-Start at the repository root with motor power **off**. Support WR2's
+**The fixture stroke starts automatically after a five-second countdown
+if delivery is needed.** Start at the repository root with motor power **off**. Support WR2's
 full weight, including both arms, and stop other controllers. Keep the
 Pi and USB adapters connected. Use one command for the attended workflow.
 
@@ -30,14 +31,15 @@ bash scripts/qualify_rust_walk.sh --run
    the command stops before deployment. No Rust executable runs on the Mac.
 2. If delivery is required, inspect the buses with power off and suspend
    WR2 with both feet clear. Power the servos when supported. Preflight
-   starts automatically. Review the targets and type `ARM` for the stroke.
+   starts automatically. Review the targets during the countdown. Press
+   Ctrl-C to cancel. Stay clear of the robot and keep the cutoff accessible.
 3. Support the robot and **switch motor power off as soon as all 19
    releases are confirmed**. The Mac checks the report. Fit the overhead
    harness before powering the servos again. Walk preflight starts
    automatically. Type `WALK` only when ready for one walk. The Mac
    collects the traces and asks for observations.
 
-**Startup can release a loaded joint before the motion prompt.** For
+**Startup can release a loaded joint before the test.** For
 attended delivery and walking, the Pi polls the first configured servo
 on each bus for up to 120 seconds while waiting for power. If power is
 already on, initialization proceeds immediately. After checking IDs,
@@ -46,7 +48,7 @@ ON, sends torque OFF only to those IDs and verifies release with up to
 three retries. The warnings and confirmations appear in `run.log`.
 Missing torque feedback or unverified release blocks arming. The
 1,500-tick read-only check starts once torque is off. Press Ctrl-C to
-cancel during startup or Enter at the motion prompt. Standalone read-only
+cancel during startup or Enter at the `WALK` prompt. Standalone read-only
 diagnostics leave torque unchanged.
 
 The 1,500 read-only ticks are diagnostic for both delivery and walking.
@@ -99,14 +101,15 @@ buses with torque off.
 bash scripts/qualify_rust_walk.sh --delivery
 ```
 
-Preflight starts automatically. Review the listed targets before typing
-`ARM` for the [small 19-servo stroke](runtime.md#attended-rust-delivery-test-for-all-19-servos).
+Preflight starts automatically. The Pi prints the targets and counts down
+five seconds before the [small 19-servo stroke](runtime.md#attended-rust-delivery-test-for-all-19-servos).
+It requires an attended terminal. Press Ctrl-C to cancel.
 The Pi keeps the displayed stroke direction when a fresh reading changes
 by up to five units and the full stroke still fits the joint limits.
 For example, a preview of 337 → 347 and a fresh reading of 338 give
-338 → 348. If the change exceeds five units or the reviewed stroke would
+338 → 348. If the change exceeds five units or the previewed stroke would
 exceed a limit, the Pi keeps torque off, identifies the joint and
-refreshes the preview. Review it again before typing `ARM`. This does
+refreshes the preview and countdown. This does
 not repeat preflight. The report includes `confirmation_feedback` and
 `confirmation_warnings`. A cancellation before arming requires no release.
 
@@ -187,6 +190,31 @@ loss, overtemperature and communication faults still stop motion.
 Check the supply and wiring if a warning recurs. A servo can lose torque
 under load even when the voltage is inside its protection limits.
 
+### What can stop a supported walk
+
+The [controller](../../runtime/src/agent.rs) ends the motion loop before
+it calls shutdown. On a fault, it requests release immediately instead of
+trying to return to standing with unreliable feedback. The harness must
+catch the robot if torque drops at any point. The limits below are from
+the WR2 hardware configuration and walking bundle. Each controller tick
+and the [delivery wait](../../runtime/src/robot/supported.rs) check live
+feedback.
+
+| Phase | What prevents progress |
+|---|---|
+| Before torque enable | Failed deployment or delivery evidence, missing calibration, invalid device ID or mode, unsafe travel, unverified initial torque-off, missing live feedback, a correction over five units, or cancellation at `WALK` |
+| Zero and standing holds | Fewer than three fresh replies per joint, position errors above the settling limits, or gyro RMS over 0.10 rad/s in the last half-second |
+| Any powered tick | Missing encoder or one joint's feedback older than 100 ms on a leg or 250 ms on the upper body, missing or stale temperature or torque status (5 s), temperature at or above 80°C, or unexpected loss of torque |
+| IMU and posture | Invalid observations, IMU saturation, an acquisition gap or sample age over 50 ms, or combined torso tilt reaching 0.50 rad (28.65°) |
+| Inference and commands | Invalid policy output, unsafe joint target or step, electrical travel violation, expired submission, or a read/inference/submission cycle over 25 ms |
+| Workers and scheduling | A bus or IMU worker fault, serial I/O failure, invalid sequence, 100 ms command watchdog, stalled controller, failed or full logger, or operator interruption |
+| After motion | Unconfirmed torque release, failed replay, incomplete traces or failed stability and physical checks prevent qualification. They cannot interrupt an earlier walking tick. |
+
+Nominal voltage excursions and slow deliveries at 40 ms are diagnostic.
+The 100 ms encoder limit uses the last successful reply for each servo.
+The command watchdog uses the command's submission time. A successful
+write does not refresh the encoder timestamp.
+
 ### 4. Review the evidence
 
 After verified release, support WR2 and turn motor power off. Logs and the
@@ -208,7 +236,11 @@ Each `results/runtime/rust_walk/walk_*` directory retains the following.
   in mV, limits and timestamp. `minimum_voltage_v` includes observations
   during delivery waits. `progress` distinguishes the 240 walking ticks
   from the 965 total ticks, including the return and final hold. An early
-  stop leaves `complete` false and preserves the initiating fault.
+  stop leaves `complete` false. `errors` contains the initiating fault.
+  `stop_from_walk_ms` measures elapsed time from the first walking tick.
+  `shutdown_errors` lists subsequent problems, including any missing
+  torque-off confirmations. Never start another powered test with
+  unresolved release or bus faults.
 * `traces/capture.json` contains the native-rate IMU stream, calibrated
   torso acceleration, gyro and quaternion, each board's batch and per-joint
   host write completion times, and torque-off verification times. A null

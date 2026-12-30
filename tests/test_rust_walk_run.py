@@ -285,3 +285,15 @@ def test_no_local_confirmation_before_preflight():
         source = (ROOT / "scripts" / script).read_text()
         assert "CHECKED" not in source
         assert "-t 0 && -t 1" in source
+
+
+def test_delivery_countdown_keeps_walk_separate():
+    delivery = (ROOT / "runtime/src/robot/delivery.rs").read_text()
+    walk = (ROOT / "runtime/src/robot/supported.rs").read_text()
+    assert "read_line" not in delivery and "Type ARM" not in delivery
+    assert (
+        delivery.index("self.countdown(&preview)?")
+        < delivery.index(".current_plan(true)")
+        < delivery.index("self.robot.buses.arm(plan.start)?")
+    )
+    assert 'answer.trim() == "WALK"' in walk

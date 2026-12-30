@@ -285,6 +285,26 @@ def minimum_voltage(events, health):
     return min(values, default=None)
 
 
+def faults(events, capture, released):
+    """The Pi stops the control loop before it attempts release."""
+    stopped = next((e for e in events if e["event"] == "fault"), None)
+    errors = [stopped["reason"]] if stopped else []
+    shutdown = [e["reason"] for e in events if e["event"] == "shutdown_fault"]
+    # Older capture files also contain a concatenation of both event messages.
+    if capture["error"] and not errors and not shutdown:
+        errors.append(capture["error"])
+    if capture.get("arm_requested") is False:
+        if not errors:
+            errors.append("Stopped before arming. No walking targets were sent.")
+    elif not released and not any("TORQUE RELEASE UNVERIFIED" in e for e in shutdown):
+        shutdown.append("Torque release unverified. Support WR2 and cut power.")
+    return dict(
+        errors=errors,
+        shutdown_errors=shutdown,
+        stop_time_s=stopped.get("time_s") if stopped else None,
+    )
+
+
 def assess(root):
     traces = root / "traces"
     bundle = PolicyBundle.load(root / "bundle")
@@ -303,9 +323,6 @@ def assess(root):
     ]
     ticks = [e for e in events if e["event"] == "tick"]
     capture = load(traces / "capture.json")
-    errors = [e["reason"] for e in events if e["event"] in ("fault", "shutdown_fault")]
-    if capture["error"] and capture["error"] not in errors:
-        errors.append(capture["error"])
     off = capture["bus"]["verified_off_s"]
     released = (
         capture["release_verified"]
@@ -317,7 +334,7 @@ def assess(root):
         passed=False,
         execution_passed=False,
         release_verified=released,
-        errors=errors,
+        **faults(events, capture, released),
         delivery_warnings=delivery_warnings(events, capture["bus"]["boards"]),
         voltage_warnings=[e for e in events if e["event"] == "voltage_warning"],
         progress=progress(events, ticks),
@@ -325,10 +342,9 @@ def assess(root):
         actor_manifest=MANIFEST,
         sim_reference="Nominal MJX, normal tempo, 20 ms command delay and 20 ms encoder lag",
     )
-    if capture.get("arm_requested") is False:
-        errors.append("Stopped before arming. No walking targets were sent.")
-    elif not released:
-        errors.append("Torque release unverified or trial cancelled before arming")
+    if report["stop_time_s"] is not None and report["progress"]["walk_ticks"]:
+        start = next(t["time_s"] for t in ticks if t["state"] == "walk")
+        report["stop_from_walk_ms"] = 1000 * (report["stop_time_s"] - start)
     rows = timeline(ticks, sim)
     write_csv(root / "timeline.csv", rows)
     report["orientation"] = orientation(rows)
@@ -364,11 +380,12 @@ def assess(root):
             a["quaternion_s"] > max(off) for a in samples
         )
         report["imu_gap_ms"] = timing_ms(np.diff([a["quaternion_s"] for a in samples]))
-    if not report["progress"]["complete"] and not errors:
-        errors.append(
+    if report["errors"] or report["shutdown_errors"]:
+        return report
+    if not report["progress"]["complete"]:
+        report["errors"].append(
             f"Incomplete walking sequence or shutdown ({len(ticks)}/{len(STAGES)} ticks)"
         )
-    if errors:
         return report
     header = events[0]
     require(

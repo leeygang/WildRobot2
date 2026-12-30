@@ -10,6 +10,43 @@ from wr2.actuation.servo_worker import ServoCalibration
 from wr2.tools import assess_rust_walk as walk
 
 
+def test_stop_before_release_is_reported_once():
+    reason = "stale encoder on ID 24"
+    shutdown = "TORQUE RELEASE UNVERIFIED on IDs [20, 21, 22, 23, 24, 25]"
+    events = [
+        {"event": "fault", "reason": reason, "time_s": 91.826318939},
+        {"event": "shutdown_fault", "reason": shutdown},
+    ]
+    capture = dict(
+        arm_requested=True,
+        error=f"trial error Some({reason}), shutdown error {shutdown}",
+    )
+    result = walk.faults(events, capture, False)
+    assert result["errors"] == [reason]
+    assert result["shutdown_errors"] == [shutdown]
+    assert result["stop_time_s"] == events[0]["time_s"]
+
+
+def test_shutdown_failure_is_not_a_motion_stop():
+    shutdown = "TORQUE RELEASE UNVERIFIED on IDs [20]"
+    result = walk.faults(
+        [{"event": "shutdown_fault", "reason": shutdown}],
+        dict(arm_requested=True, error=shutdown),
+        False,
+    )
+    assert result["errors"] == []
+    assert result["stop_time_s"] is None
+    assert result["shutdown_errors"] == [shutdown]
+
+
+def test_no_arming_is_not_a_release_failure():
+    result = walk.faults(
+        [], dict(arm_requested=False, error="cancelled before arming"), False
+    )
+    assert result["errors"] == ["cancelled before arming"]
+    assert result["shutdown_errors"] == []
+
+
 def test_stopped_walk_reports_progress_and_fault_voltage():
     events = [
         {"event": "start"},

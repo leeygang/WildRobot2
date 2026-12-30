@@ -58,7 +58,7 @@ enum Task {
         hardware_config: PathBuf,
         #[arg(long)]
         report: PathBuf,
-        /// Request the fixed, powered stroke. Requires a second confirmation on the fixture.
+        /// Start the fixed, powered stroke after preflight and a cancellable countdown.
         #[arg(long, required = true)]
         armed: bool,
     },

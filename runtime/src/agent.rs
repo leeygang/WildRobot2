@@ -48,10 +48,13 @@ impl Agent<'_> {
                 .event(json!({"event":"fault","time_s":end,"reason":e.to_string()}));
         }
         if let Err(e) = shutdown {
-            let _ = self
-                .log
-                .event(json!({"event":"shutdown_fault","reason":e.to_string()}));
-            anyhow::bail!("trial error {:?}, shutdown error {e:#}", result.err());
+            let _ = self.log.event(
+                json!({"event":"shutdown_fault","time_s":self.now(),"reason":e.to_string()}),
+            );
+            if let Err(fault) = result {
+                anyhow::bail!("Trial stopped: {fault:#}\nShutdown also failed: {e:#}");
+            }
+            anyhow::bail!("Control sequence finished. Shutdown failed: {e:#}");
         }
         if result.is_ok() {
             self.log.event(json!({"event":"complete","time_s":end}))?;
