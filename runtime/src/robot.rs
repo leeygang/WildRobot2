@@ -105,6 +105,7 @@ pub struct Real<'a> {
     buses: Workers,
     startup: Startup,
     walk_ready: bool,
+    imu_fault: Option<String>,
 }
 
 impl<'a> Real<'a> {
@@ -147,6 +148,7 @@ impl<'a> Real<'a> {
             buses,
             startup,
             walk_ready: false,
+            imu_fault: None,
         })
     }
 }
@@ -215,6 +217,8 @@ impl RobotBackend for Real<'_> {
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
         let imu = self.imu.close();
+        // Preserve the acquisition error even when the bus release also failed.
+        self.imu_fault = imu.as_ref().err().map(|e| format!("{e:#}"));
         release?;
         imu?;
         final_delivery
@@ -303,8 +307,10 @@ fn feedback_delay(
             };
             ensure!(
                 (temp as f32) < c.temperature_shutdown_c,
-                "overtemperature ID {}",
-                m.id
+                "overtemperature ID {} ({}), {temp} C at limit {} C or higher",
+                m.id,
+                c.actuator_names[m.index],
+                c.temperature_shutdown_c
             );
             // The separate general runner retains its original qualification contract.
             if d.startup == Startup::RequireOff {
@@ -322,8 +328,10 @@ fn feedback_delay(
             }
             ensure!(
                 torque == u16::from(armed),
-                "unexpected torque on ID {}",
-                m.id
+                "unexpected torque on ID {} ({}), expected {}, observed {torque}",
+                m.id,
+                c.actuator_names[m.index],
+                u16::from(armed)
             );
         }
     }

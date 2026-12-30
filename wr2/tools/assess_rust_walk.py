@@ -254,6 +254,20 @@ def deliveries(ticks, boards, build, c):
     return result, samples
 
 
+def partial_delivery(report, ticks, boards, build, c, root):
+    report["last_completed_sequence"] = {
+        role: batches[-1][0]["sequence"] if batches else None
+        for role, batches in zip(ROLES, boards, strict=True)
+    }
+    common = min(len(ticks), *(len(board) for board in boards))
+    if common:
+        report["delivery"], encoders = deliveries(
+            ticks[:common], [board[:common] for board in boards], build, c
+        )
+        write_csv(root / "encoders.csv", encoders)
+    report["analyzed_delivery_ticks"] = common
+
+
 def progress(events, ticks):
     lifecycle = [
         e["event"]
@@ -286,14 +300,60 @@ def minimum_voltage(events, health):
     return min(values, default=None)
 
 
+def motion_warning(stopped, capture):
+    """Classify the Pi's stop after release. Never treat it as a completed walk."""
+    if not stopped or capture.get("arm_requested") is not True:
+        return None
+    bus_fault = capture.get("bus", {}).get("worker_fault")
+    imu_fault = capture.get("imu_fault")
+    reason = stopped["reason"]
+    if "command watchdog" in reason:
+        kind = "command_watchdog"
+    elif reason.startswith("overtemperature ID "):
+        kind = "overtemperature"
+    elif reason.startswith("unexpected torque on ID "):
+        kind = "torque_loss"
+    elif reason.startswith(("target or slew outside limits", "unsafe servo delta")) or (
+        "outside electrical travel" in reason
+    ):
+        kind = "unsafe_movement"
+    elif reason.startswith("worker fault:"):
+        kind = "bus_worker"
+    elif reason in {
+        "session interrupted",
+        "interrupted before submission",
+        "servo workers stopped",
+        "submission deadline expired or stopped",
+    } and (bus_fault or imu_fault):
+        # A worker can set the shared stop flag before the next snapshot.
+        kind = "bus_worker" if bus_fault else "imu_worker"
+        if "command watchdog" in (bus_fault or ""):
+            kind = "command_watchdog"
+    else:
+        return None
+    return dict(
+        event="walk_warning",
+        kind=kind,
+        time_s=stopped.get("time_s"),
+        reason=reason,
+        bus_fault=bus_fault,
+        imu_fault=imu_fault,
+        motion_inhibited=True,
+    )
+
+
 def faults(events, capture, released):
     """The Pi stops the control loop before it attempts release."""
     stopped = next((e for e in events if e["event"] == "fault"), None)
-    errors = [stopped["reason"]] if stopped else []
+    warning = motion_warning(stopped, capture)
+    walk_warnings = [e for e in events if e["event"] == "walk_warning"]
+    if warning:
+        walk_warnings.append(warning)
+    errors = [stopped["reason"]] if stopped and not warning else []
     shutdown = [e["reason"] for e in events if e["event"] == "shutdown_fault"]
     warnings = []
     # Older capture files also contain a concatenation of both event messages.
-    if capture["error"] and not errors and not shutdown:
+    if capture["error"] and not stopped and not shutdown:
         errors.append(capture["error"])
     if capture.get("arm_requested") is False:
         if not errors:
@@ -308,6 +368,8 @@ def faults(events, capture, released):
             warnings.append("Torque release unverified. Support WR2 and cut power.")
     return dict(
         errors=errors,
+        motion_inhibited=bool(stopped and capture.get("arm_requested")),
+        walk_warnings=walk_warnings,
         shutdown_errors=shutdown,
         shutdown_warnings=warnings,
         stop_time_s=stopped.get("time_s") if stopped else None,
@@ -344,7 +406,6 @@ def assess(root):
         execution_passed=False,
         release_verified=released,
         **faults(events, capture, released),
-        walk_warnings=[e for e in events if e["event"] == "walk_warning"],
         delivery_warnings=delivery_warnings(events, capture["bus"]["boards"]),
         voltage_warnings=[e for e in events if e["event"] == "voltage_warning"],
         progress=progress(events, ticks),
@@ -390,7 +451,18 @@ def assess(root):
             a["quaternion_s"] > max(off) for a in samples
         )
         report["imu_gap_ms"] = timing_ms(np.diff([a["quaternion_s"] for a in samples]))
-    if report["errors"] or report["shutdown_errors"] or not released:
+    if (
+        report["motion_inhibited"]
+        or report["errors"]
+        or report["shutdown_errors"]
+        or not released
+    ):
+        # A partially delivered last tick is common when one worker drops out.
+        # Use only the commands with a completion record on every bus.
+        try:
+            partial_delivery(report, ticks, capture["bus"]["boards"], build, c, root)
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            report["errors"].append(f"Partial delivery analysis failed ({exc})")
         return report
     if not report["progress"]["complete"]:
         report["errors"].append(

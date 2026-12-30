@@ -10,6 +10,56 @@ from wr2.actuation.servo_worker import ServoCalibration
 from wr2.tools import assess_rust_walk as walk
 
 
+@pytest.mark.parametrize(
+    "reason,worker,imu,kind",
+    [
+        ("right_leg command watchdog expired", None, None, "command_watchdog"),
+        ("overtemperature ID 23", None, None, "overtemperature"),
+        ("unexpected torque on ID 24", None, None, "torque_loss"),
+        ("unsafe servo delta for left_hip_pitch", None, None, "unsafe_movement"),
+        (
+            "target or slew outside limits on right_hip_roll",
+            None,
+            None,
+            "unsafe_movement",
+        ),
+        ("session interrupted", "right_leg: serial port closed", None, "bus_worker"),
+        ("servo workers stopped", None, "ICM data-ready stream stalled", "imu_worker"),
+        (
+            "session interrupted",
+            "right_leg: command watchdog expired",
+            None,
+            "command_watchdog",
+        ),
+    ],
+)
+def test_powered_warning_retains_motion_end_and_worker_cause(reason, worker, imu, kind):
+    events = [{"event": "start"}, {"event": "fault", "time_s": 12.3, "reason": reason}]
+    capture = dict(
+        error=reason, arm_requested=True, bus={"worker_fault": worker}, imu_fault=imu
+    )
+    result = walk.faults(events, capture, True)
+    assert result["motion_inhibited"] and result["stop_time_s"] == 12.3
+    assert result["errors"] == []
+    (warning,) = result["walk_warnings"]
+    assert warning["kind"] == kind and warning["reason"] == reason
+    assert warning["bus_fault"] == worker and warning["imu_fault"] == imu
+    assert not walk.progress(events, [{"state": stage} for stage in walk.STAGES])[
+        "complete"
+    ]
+
+
+def test_cancel_and_tilt_are_not_classified_as_worker_warnings():
+    for reason, worker in [
+        ("session interrupted", None),
+        ("torso tilt exceeded", "right_leg: stopped"),
+    ]:
+        events = [{"event": "fault", "reason": reason}]
+        capture = dict(error=reason, arm_requested=True, bus={"worker_fault": worker})
+        result = walk.faults(events, capture, True)
+        assert result["errors"] == [reason] and not result["walk_warnings"]
+
+
 def test_stop_before_release_is_reported_once():
     reason = "stale encoder on ID 24"
     shutdown = "TORQUE RELEASE UNVERIFIED on IDs [20, 21, 22, 23, 24, 25]"
@@ -215,6 +265,20 @@ def test_align_to_completed_writes_and_deduplicate_replies():
     assert samples[0]["error_deg"] == pytest.approx(2.4)
     assert result["left_leg"]["walk_batches_with_writes"] == 2
     assert result["left_leg"]["tick_to_last_write_ms"]["max"] == pytest.approx(5.0)
+
+
+def test_partial_delivery_analysis_uses_only_shared_completions(tmp_path):
+    ticks, boards, build, c = trace()
+    boards[1].pop()
+    report = {}
+    walk.partial_delivery(report, ticks, boards, build, c, tmp_path)
+    assert report["last_completed_sequence"] == dict(
+        left_leg=4, right_leg=3, upper_body=4
+    )
+    assert report["analyzed_delivery_ticks"] == 4
+    assert (tmp_path / "encoders.csv").is_file()
+    with pytest.raises(ValueError, match="Incomplete batch log"):
+        walk.deliveries(ticks, boards, build, c)
 
 
 def test_delayed_delivery_recovers_and_reports_actual_duration():

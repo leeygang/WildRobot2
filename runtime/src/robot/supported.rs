@@ -718,13 +718,24 @@ pub fn run(
                 "\x1b[33mWARNING TORQUE RELEASE UNVERIFIED. Support WR2 and cut power immediately.\x1b[0m"
             );
         }
+        let bus = real.buses.trace();
+        if attempted && let Err(error) = &result {
+            let reason = bus["worker_fault"].as_str().or(real.imu_fault.as_deref());
+            eprintln!(
+                "\x1b[33mWARNING Powered motion ended. {}. Saving diagnostics.\x1b[0m",
+                reason
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| error.to_string())
+            );
+        }
         let file = fs::File::create_new(path.with_file_name("capture.json"))?;
         let mut w = io::BufWriter::new(file);
         serde_json::to_writer(
             &mut w,
             &json!({"actor_manifest":MANIFEST,"time_s":origin.elapsed().as_secs_f64(),
             "error":result.as_ref().err().map(|e|format!("{e:#}")),"arm_requested":attempted,
-            "release_verified":released,"verified_off":off,"bus":real.buses.trace(),"imu":real.imu.take_trace()}),
+            "release_verified":released,"verified_off":off,"bus":bus,
+            "imu_fault":real.imu_fault,"imu":real.imu.take_trace()}),
         )?;
         w.flush()?;
         result.and_then(|_| {

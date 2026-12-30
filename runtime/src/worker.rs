@@ -321,6 +321,7 @@ impl Workers {
     pub fn trace(&self) -> serde_json::Value {
         let h = self.shared.lock();
         serde_json::json!({
+            "worker_fault":h.fault,
             "verified_off_s":h.off_s,
             "boards":std::array::from_fn::<_,3,_>(|b| &h.slots[b].trace)
         })
@@ -894,6 +895,14 @@ mod tests {
         });
         let error = owner(bus, &s, 0, &motors(), 1., 0.07).unwrap_err();
         assert!(error.to_string().contains("watchdog"));
+        let workers = Workers {
+            shared: s,
+            threads: vec![],
+        };
+        assert_eq!(
+            workers.trace()["worker_fault"],
+            format!("left_leg: {error}")
+        );
         assert!(
             e.lock()
                 .unwrap()

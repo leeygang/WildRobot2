@@ -175,6 +175,12 @@ It sends no new targets while waiting. Recovery does not reset the
 For example, a stale encoder discovered 31 ms after submission leaves
 at most 69 ms to recover and submit the next command.
 
+If two tick starts are 100 ms apart, the supported walk warns and continues
+when all three bus workers confirm the last command is still current and
+feedback is fresh. The workers measure the watchdog from submission.
+For instance, a command submitted 12 ms into a 101 ms tick interval is
+89 ms old when the next tick starts.
+
 The 25 ms cycle budget also produces a warning. The Pi can submit a late
 command only while the IMU, encoders and health readings used to compute
 it are valid. The first time the policy limits a requested angle or step
@@ -247,7 +253,14 @@ Each `results/runtime/rust_walk/walk_*` directory retains the following.
   in mV, limits and timestamp. `minimum_voltage_v` includes observations
   during delivery waits. `progress` distinguishes the 240 walking ticks
   from the 965 total ticks, including the return and final hold. An early
-  stop leaves `complete` false. `errors` contains the initiating fault.
+  stop leaves `complete` false. A watchdog expiry, overtemperature, torque
+  loss, unsafe final command or worker failure produces a warning marked
+  `motion_inhibited`. These warnings end powered motion. The Mac continues
+  analysis and the walk stays unqualified. The Pi retains the original
+  fault in `traces/walk.jsonl`. Other failures appear in `errors`.
+  `last_completed_sequence` gives each bus's final completion. On a partial
+  run, `analyzed_delivery_ticks` counts the initial commands completed by
+  every bus and limits the tracking analysis in `encoders.csv`.
   `stop_from_walk_ms` measures elapsed time from the first walking tick.
   `shutdown_warnings` records missing torque-off confirmations separately
   from other `shutdown_errors`. A missing confirmation leaves
@@ -255,7 +268,9 @@ Each `results/runtime/rust_walk/walk_*` directory retains the following.
   ticks finished. Keep WR2 supported and cut power immediately.
 * `traces/capture.json` contains the native-rate IMU stream, calibrated
   torso acceleration, gyro and quaternion, each board's batch and per-joint
-  host write completion times, and torque-off verification times. A null
+  host write completion times, and torque-off verification times.
+  `bus.worker_fault` and `imu_fault` retain worker failures even when the
+  controller first sees an interruption or the release check fails. A null
   write time means no write for that servo in that batch. A write completion
   is host evidence only. The encoders show physical response.
 * `timeline.csv` compares signed pitch by control tick with the reviewed

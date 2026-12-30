@@ -165,22 +165,31 @@ impl Agent<'_> {
         for index in 0..total {
             ensure!(!self.stop.load(Ordering::Acquire), "session interrupted");
             let start = self.now();
+            let interval = previous_start.replace(start).map(|prior| start - prior);
             if self.realtime
-                && let (Some(h), Some(prior)) = (self.hardware, previous_start)
+                && !supported
+                && let (Some(h), Some(dt)) = (self.hardware, interval)
             {
-                ensure!(
-                    start - prior < h.timing.command_timeout_s,
-                    "control loop stalled"
-                );
+                ensure!(dt < h.timing.command_timeout_s, "control loop stalled");
             }
-            previous_start = Some(start);
             let feedback = if supported && self.realtime {
-                monitor.read(
+                let h = self.hardware.context("missing hardware")?;
+                let fresh = monitor.read(
                     || robot.snapshot(),
-                    self.hardware.context("missing hardware")?,
+                    h,
                     &self.policy.c,
                     |e| self.log.event(e),
-                )?
+                )?;
+                // The bus owners check elapsed time since submission. A long
+                // tick interval alone does not mean a command expired.
+                if let Some(dt) = interval
+                    && dt >= h.timing.command_timeout_s
+                {
+                    self.log.event(json!({"event":"walk_warning","kind":"tick_interval",
+                        "time_s":start,"tick":index,"elapsed_s":dt,
+                        "reason":format!("Tick {index} started {:.2} ms after the previous tick. Feedback refreshed.", dt * 1000.)}))?;
+                }
+                fresh
             } else {
                 let feedback = robot.snapshot()?;
                 check_snapshot(
