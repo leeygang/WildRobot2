@@ -115,6 +115,36 @@ def test_stalled_right_bus_does_not_block_upper_body(monkeypatch, capsys, tmp_pa
     assert len(ports[1].sent) == 1
 
 
+def test_write_timeout_saved_before_slow_port_close(monkeypatch, tmp_path):
+    clock = [0.0]
+    rows = []
+
+    class SlowPort(Port):
+        def write(self, data):
+            clock[0] += 0.020
+            raise TimeoutError("Write timeout")
+
+        def __exit__(self, *args):
+            assert rows[-1]["event"] == "port_closing"
+            assert rows[-2]["error"] == "Write timeout"
+            clock[0] += 18
+
+    monkeypatch.setattr(scan, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setitem(
+        sys.modules, "serial", SimpleNamespace(Serial=lambda *a, **k: SlowPort())
+    )
+    roles = ["left_leg", "right_leg", "upper_body"]
+    boards = {r: dict(port=str(tmp_path / r), joints=[r]) for r in roles}
+    motors = {r: dict(id=sid) for r, sid in zip(roles, [10, 20, 1])}
+    assert not scan.probe(dict(boards=boards, motors=motors), emit=rows.append)
+    assert [(r["id"], r["query_ms"]) for r in rows if "id" in r] == [
+        (10, 20),
+        (20, 20),
+        (1, 20),
+    ]
+    assert [r["close_ms"] for r in rows if "close_ms" in r] == [18000] * 3
+
+
 @pytest.fixture
 def pi(tmp_path, monkeypatch):
     root = tmp_path / "pi"

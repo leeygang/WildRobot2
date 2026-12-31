@@ -62,6 +62,10 @@ def print_record(record):
     print(json.dumps(record), flush=True)
 
 
+def elapsed_ms(start):
+    return round(1000 * (time.monotonic() - start), 3)
+
+
 def probe(config, emit=print_record):
     import serial
 
@@ -81,21 +85,39 @@ def probe(config, emit=print_record):
         board = boards[role]
         path = board["port"]
         info = dict(role=role, port=path, device=str(Path(path).resolve()))
-        emit(info)
+        emit(dict(event="port_opening", **info))
+        phase = "open"
+        start = time.monotonic()
         try:
             with serial.Serial(
                 path, 115200, timeout=0.001, write_timeout=0.020, exclusive=True
             ) as port:
+                emit(dict(event="port_open", role=role, open_ms=elapsed_ms(start)))
                 for joint in board["joints"]:
                     sid = config["motors"][joint]["id"]
-                    result = identity(port, sid)
-                    emit(dict(role=role, id=sid, **result))
+                    start = time.monotonic()
+                    try:
+                        result = identity(port, sid)
+                    except OSError as exc:
+                        result = dict(status="io_error", error=str(exc))
+                    emit(dict(role=role, id=sid, query_ms=elapsed_ms(start), **result))
                     all_replied &= result["status"] == "ok"
-                    if result["status"] in ("tx_pending", "tx_stalled", "short_write"):
+                    if result["status"] in (
+                        "tx_pending",
+                        "tx_stalled",
+                        "short_write",
+                        "io_error",
+                    ):
                         break
+                # Persist the query outcome before a potentially slow tty close.
+                phase = "close"
+                emit(dict(event="port_closing", role=role))
+                start = time.monotonic()
+            emit(dict(event="port_closed", role=role, close_ms=elapsed_ms(start)))
         except OSError as exc:
             all_replied = False
-            emit(dict(role=role, status="io_error", error=str(exc)))
+            error = dict(status="io_error", phase=phase, error=str(exc))
+            emit(dict(role=role, elapsed_ms=elapsed_ms(start), **error))
     return all_replied
 
 
@@ -299,7 +321,11 @@ def show(path):
         event = row.get("event")
         if event == "end":
             end = row["status"]
-        elif event in ("wr2", "usb_adapter", "mapping", "skip") or "status" in row:
+        elif (
+            event in ("wr2", "usb_adapter", "mapping", "skip")
+            or "status" in row
+            or (event or "").startswith("port_")
+        ):
             print_record(row)
         elif row.get("error"):
             print(f"{event}  {row['error']}")

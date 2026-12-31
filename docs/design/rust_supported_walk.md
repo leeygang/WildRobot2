@@ -103,10 +103,14 @@ Compare all three adapters in `results/runtime/servo_buses/`. First test
 with motor power off. A USB-powered adapter can drain its output queue even
 with the motors off. Missing servo replies are expected then. Repeat with
 servos powered and WR2 suspended to check for 19 valid replies.
+The probe records open, query and close times separately. If a partial
+report ends at `port_closing`, the probe already recorded the last query
+and has yet to record a completed close.
 
 | Result | Meaning |
 |---|---|
 | `tx_pending` | The driver already reported queued output before the first identity request. The probe skipped the write on that port. |
+| `io_error` | A port operation failed. A write timeout means the host could not complete the request even before waiting for a servo reply. |
 | `tx_stalled` | Linux still reports pending output after 20 ms. Check the adapter, USB lead, power and Pi port. Further requests on that port are skipped. |
 | `no_reply` | The host queue emptied but no bytes arrived within 50 ms. With servo power on, check the shared servo supply, ground, data cable and board. |
 | `invalid_reply` | Bytes arrived but did not contain a valid matching ID frame. |
