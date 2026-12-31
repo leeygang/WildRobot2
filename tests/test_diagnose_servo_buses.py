@@ -403,3 +403,128 @@ def test_transport_rejects_invalid_report_name(tmp_path, monkeypatch):
     )
     with pytest.raises(SystemExit, match="Invalid Pi report name"):
         scan.remote(tmp_path, collect=True)
+
+
+class ReadOnlyPort(Port):
+    def __init__(self, torque=0, silent=False):
+        super().__init__()
+        self.torque = torque
+        self.silent = silent
+
+    def write(self, data):
+        super().write(data)
+        if len(data) == 6:
+            sid, cmd = data[2], data[4]
+            assert cmd in (28, 32)
+            if cmd == 32:
+                self.response = build_packet(sid, cmd, [self.torque])
+            elif not self.silent:
+                self.response = build_packet(sid, cmd, [244, 1])
+        self.in_waiting = len(self.response)
+        return len(data)
+
+
+def test_walk_traffic_uses_only_read_packets_and_same_read_volume(monkeypatch):
+    now = [0.0]
+    pauses = []
+
+    def sleep(delay):
+        pauses.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(
+        scan, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)
+    )
+    ids = list(range(20, 26))
+    for phase in ("reads", "paced", "burst"):
+        pauses.clear()
+        port = ReadOnlyPort()
+        result = scan.traffic_phase(port, ids, phase, ticks=2)
+        assert result["status"] == "complete" and result["read_count"] == 12
+        assert result["misses"] == 0 and result["rate_hz"] == 50
+        assert [p for p in port.sent if len(p) == 6] == [
+            build_packet(i, 28) for i in ids
+        ] * 2
+        wire = b"".join(p for p in port.sent if len(p) == 10)
+        assert wire == build_packet(253, CMD_ID_READ) * (0 if phase == "reads" else 20)
+        assert sum(d == pytest.approx(100 / 115200) for d in pauses) == (
+            12 if phase == "paced" else 0
+        )
+        assert all(len(p) in (6, 10) for p in port.sent)
+
+
+def test_traffic_does_not_retry_a_silent_servo_or_issue_moves():
+    port = ReadOnlyPort(silent=True)
+    result = scan.traffic_phase(port, list(range(20, 26)), "reads", ticks=1)
+    assert result["status"] == "no_reply" and result["id"] == 22
+    assert port.sent == [build_packet(i, 28) for i in range(20, 23)]
+    with pytest.raises(ValueError):
+        scan.read_field(port, 20, 1)
+
+
+def test_walk_traffic_checks_torque_and_requires_unused_id(monkeypatch):
+    port = ReadOnlyPort(torque=1)
+    monkeypatch.setitem(
+        sys.modules, "serial", SimpleNamespace(Serial=lambda *args, **kwargs: port)
+    )
+    config = dict(
+        boards=dict(left_leg=dict(port="/nonexistent/wr2", joints=["j"])),
+        motors=dict(j=dict(id=10)),
+    )
+    rows = []
+    assert not scan.probe(config, rows.append, walk_traffic=True)
+    assert rows[-1]["event"] == "traffic_precheck" and rows[-1]["value"] == 1
+    assert port.sent == [build_packet(10, 32)]
+    config["motors"]["j"]["id"] = 253
+    with pytest.raises(ValueError, match="unassigned"):
+        scan.probe(config, rows.append, walk_traffic=True)
+    assert len(port.sent) == 1
+
+
+def test_traffic_all_buses(monkeypatch):
+    ports = [ReadOnlyPort() for _ in range(3)]
+    opened = iter(ports)
+    monkeypatch.setitem(
+        sys.modules,
+        "serial",
+        SimpleNamespace(Serial=lambda *args, **kwargs: next(opened)),
+    )
+    phase = scan.traffic_phase
+    monkeypatch.setattr(scan, "traffic_phase", lambda *a: phase(*a, ticks=1))
+    roles = ("left_leg", "right_leg", "upper_body")
+    boards = {
+        role: dict(port="/nonexistent/wr2" + role, joints=[role]) for role in roles
+    }
+    motors = {role: dict(id=sid) for role, sid in zip(roles, [10, 20, 1])}
+    rows = []
+    assert scan.probe(
+        dict(boards=boards, motors=motors), rows.append, walk_traffic=True
+    )
+    assert len(rows) == 9 and all(row["read_count"] == 6 for row in rows)
+    assert all(len(p) == 6 for p in ports[-1].sent)
+    assert sum(len(p) == 10 for p in ports[1].sent) == 12
+
+
+def test_walk_traffic_ssh_argument(monkeypatch, tmp_path):
+    def fake_ssh(cmd, **kwargs):
+        assert cmd[-1].endswith(" - --walk-traffic")
+        return SimpleNamespace(returncode=1, stdout=b"")
+
+    monkeypatch.setattr(scan.subprocess, "run", fake_ssh)
+    assert scan.remote(tmp_path, walk_traffic=True) == 1
+
+
+def test_failed_traffic_probe_keeps_post_test_usb_evidence(pi, monkeypatch):
+    def fail(config, emit, *, walk_traffic):
+        assert walk_traffic
+        emit(dict(event="walk_traffic", role="right_leg", status="tx_stalled"))
+        return False
+
+    monkeypatch.setattr(scan, "probe", fail)
+    path, rc = scan.capture(pi, walk_traffic=True)
+    rows = records(path)
+    assert rc == 1 and rows[-1]["status"] == "check_required"
+    assert [r["event"] for r in rows if r.get("phase") == "after"] == [
+        "pi_power",
+        "kernel_usb",
+    ]

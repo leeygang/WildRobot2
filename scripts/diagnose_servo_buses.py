@@ -28,36 +28,56 @@ def send_query(port, request):
 
 
 def identity(port, sid):
-    from wr2.actuation.htd45h import CMD_ID_READ, build_packet, parse_packets
+    from wr2.actuation.htd45h import CMD_ID_READ
+
+    return read_field(port, sid, CMD_ID_READ, 0.050)
+
+
+def read_field(port, sid, command, window=0.008):
+    from wr2.actuation.htd45h import (
+        CMD_ID_READ,
+        CMD_LOAD_OR_UNLOAD_READ,
+        CMD_POS_READ,
+        build_packet,
+        parse_packets,
+    )
+
+    if command not in (CMD_ID_READ, CMD_POS_READ, CMD_LOAD_OR_UNLOAD_READ):
+        raise ValueError("Only ID, position and torque status reads are allowed")
 
     if not 0 <= sid <= 253:
         raise ValueError(f"Invalid unicast ID {sid}")
     port.reset_input_buffer()
-    result = send_query(port, build_packet(sid, CMD_ID_READ))
+    result = send_query(port, build_packet(sid, command))
     if isinstance(result, dict):
         return result
     sent, start = result
     tx_ms = round((sent - start) * 1000, 3)
     data = bytearray()
     # Observe late replies separately from the runtime's 8 ms receive window.
-    while time.monotonic() - sent < 0.050:
+    while time.monotonic() - sent < window:
         chunk = port.read(port.in_waiting or 1)
         if not chunk:
             continue
         data.extend(chunk)
         received = time.monotonic()
         for packet in parse_packets(data):
-            if (packet.servo_id, packet.command, packet.params) == (
-                sid,
-                CMD_ID_READ,
-                (sid,),
-            ):
-                delay = received - sent
-                return dict(
-                    status="ok" if delay < 0.008 else "late",
-                    tx_ms=tx_ms,
-                    reply_ms=round(delay * 1000, 3),
-                )
+            if (packet.servo_id, packet.command) != (sid, command):
+                continue
+            if len(packet.params) != (2 if command == CMD_POS_READ else 1):
+                continue
+            value = int.from_bytes(bytes(packet.params), "little")
+            if command == CMD_ID_READ and value != sid:
+                continue
+            if command == CMD_POS_READ and value > 1000:
+                continue
+            delay = received - sent
+            return dict(
+                status="ok" if delay < 0.008 else "late",
+                tx_ms=tx_ms,
+                reply_ms=round(delay * 1000, 3),
+                **({} if command == CMD_ID_READ else {"value": value}),
+            )
     return dict(
         status="invalid_reply" if data else "no_reply",
         tx_ms=tx_ms,
@@ -111,11 +131,130 @@ def usb_load_test(port):
     )
 
 
-def probe(config, emit=print_record, *, usb_load=False):
+def traffic_phase(port, ids, phase, *, ticks=240):
+    """Compare identical encoder sweeps with and without leg-sized USB bursts."""
+    from wr2.actuation.htd45h import CMD_ID_READ, CMD_POS_READ, build_packet
+
+    # Six 10-byte USB writes, but the UART stream decodes only as ten ID reads.
+    # ID 253 must be unassigned so these reads should never elicit a reply.
+    burst = build_packet(253, CMD_ID_READ) * 10 if phase != "reads" else b""
+    durations, first_replies, misses = [], [], []
+    consecutive = over = reads = 0
+    started = time.monotonic()
+    for tick in range(ticks):
+        start = time.monotonic()
+        for offset in range(0, len(burst), 10):
+            sent = send_query(port, burst[offset : offset + 10])
+            if isinstance(sent, dict):
+                return dict(tick=tick, offset=offset, **sent)
+            if phase == "paced":
+                # A 10-byte 8N1 transfer needs 100 serial bit times.
+                remaining = sent[1] + 100 / 115200 - time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining)
+        durations.append(elapsed_ms(start))
+        for i in range(6):
+            sid = ids[(tick * 6 + i) % len(ids)]
+            reply = read_field(port, sid, CMD_POS_READ)
+            reads += 1
+            if reply["status"] == "ok":
+                consecutive = 0
+                if not i:
+                    first_replies.append(reply["reply_ms"])
+            else:
+                consecutive += 1
+                if (
+                    reply["status"] not in ("late", "no_reply", "invalid_reply")
+                    or consecutive >= 3
+                ):
+                    return dict(tick=tick, id=sid, consecutive=consecutive, **reply)
+                misses.append(dict(tick=tick, id=sid, **reply))
+            if i < 5:
+                time.sleep(0.0005)
+        remaining = start + 0.020 - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+        else:
+            over += 1
+    return dict(
+        status="complete",
+        read_count=reads,
+        misses=len(misses),
+        first_misses=misses[:5],
+        rate_hz=round(ticks / (time.monotonic() - started), 2),
+        over_20ms=over,
+        burst_median_ms=statistics.median(durations) if burst else None,
+        first_reply_median_ms=statistics.median(first_replies)
+        if first_replies
+        else None,
+    )
+
+
+def walk_traffic_test(config, emit):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+    import serial
+    from wr2.actuation.htd45h import CMD_LOAD_OR_UNLOAD_READ
+
+    ports = {}
+    complete = True
+    with ExitStack() as stack:
+        for role in ("left_leg", "right_leg", "upper_body"):
+            board = config["boards"][role]
+            ids = [config["motors"][j]["id"] for j in board["joints"]]
+            port = stack.enter_context(
+                serial.Serial(
+                    board["port"],
+                    115200,
+                    timeout=0.001,
+                    write_timeout=0.020,
+                    exclusive=True,
+                )
+            )
+            ports[role] = (port, ids)
+            for sid in ids:
+                reply = read_field(port, sid, CMD_LOAD_OR_UNLOAD_READ)
+                if reply.get("value") != 0 or reply["status"] != "ok":
+                    emit(
+                        dict(
+                            event="traffic_precheck",
+                            role=role,
+                            id=sid,
+                            reason="Torque off unconfirmed",
+                            **reply,
+                        )
+                    )
+                    return False
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for phase in ("reads", "paced", "burst"):
+                tasks = {
+                    pool.submit(
+                        traffic_phase,
+                        port,
+                        ids,
+                        "reads" if role == "upper_body" else phase,
+                    ): role
+                    for role, (port, ids) in ports.items()
+                }
+                for task, role in tasks.items():
+                    try:
+                        result = task.result()
+                    except OSError as exc:
+                        result = dict(status="io_error", error=str(exc))
+                    emit(dict(event="walk_traffic", role=role, phase=phase, **result))
+                    complete &= result["status"] == "complete"
+                if not complete:
+                    break
+    return complete
+
+
+def probe(config, emit=print_record, *, usb_load=False, walk_traffic=False):
     import serial
 
     boards = config["boards"]
-    if usb_load and any(m["id"] == 253 for m in config["motors"].values()):
+    if (usb_load or walk_traffic) and any(
+        m["id"] == 253 for m in config["motors"].values()
+    ):
         raise ValueError("USB load probe requires unassigned ID 253")
     # Avoid competing with an existing session, even on the two healthy ports.
     for board in boards.values():
@@ -127,6 +266,8 @@ def probe(config, emit=print_record, *, usb_load=False):
             raise SystemExit(
                 f"Busy or inaccessible port {path}. Stop other controllers first."
             )
+    if walk_traffic:
+        return walk_traffic_test(config, emit)
     all_replied = True
     for role in ("left_leg", "right_leg", "upper_body"):
         board = boards[role]
@@ -252,7 +393,9 @@ def usb_adapters():
         yield row
 
 
-def capture(root, *, host_only=False, sudo_journal=False, usb_load=False):
+def capture(
+    root, *, host_only=False, sudo_journal=False, usb_load=False, walk_traffic=False
+):
     """Keep the snapshot even when a busy or stalled port prevents a scan."""
     output = root / REPORTS
     output.mkdir(parents=True, exist_ok=True)
@@ -272,6 +415,7 @@ def capture(root, *, host_only=False, sudo_journal=False, usb_load=False):
                 kernel=platform.release(),
                 host_only=host_only,
                 usb_load=usb_load,
+                walk_traffic=walk_traffic,
             )
         )
         print(f"Pi report {path}", file=sys.stderr, flush=True)
@@ -335,6 +479,22 @@ def capture(root, *, host_only=False, sudo_journal=False, usb_load=False):
                         **processes,
                     )
                 )
+            elif walk_traffic:
+                try:
+                    status = (
+                        "traffic_complete"
+                        if probe(config, emit, walk_traffic=True)
+                        else "check_required"
+                    )
+                finally:
+                    emit(
+                        dict(
+                            event="pi_power",
+                            phase="after",
+                            **command("vcgencmd", "get_throttled"),
+                        )
+                    )
+                    emit(dict(event="kernel_usb", phase="after", **command(*journal)))
             elif usb_load:
                 status = (
                     "usb_load_complete"
@@ -356,7 +516,9 @@ def capture(root, *, host_only=False, sudo_journal=False, usb_load=False):
         emit(
             dict(event="end", status=status, utc=datetime.now(timezone.utc).isoformat())
         )
-    return path, int(status not in ("ok", "host_only", "usb_load_complete"))
+    return path, int(
+        status not in ("ok", "host_only", "usb_load_complete", "traffic_complete")
+    )
 
 
 def latest(output):
@@ -431,17 +593,17 @@ def show(path):
         print(f"\033[33m{text}\033[0m" if sys.stdout.isatty() else text)
 
 
-def remote(root, *, collect=False, host_only=False, usb_load=False):
+def remote(root, *, collect=False, host_only=False, usb_load=False, walk_traffic=False):
     # Stream this exact script so locally committed changes need no Pi git pull.
-    mode = (
-        "--collect"
-        if collect
-        else "--host-only"
-        if host_only
-        else "--usb-load"
-        if usb_load
-        else ""
-    )
+    mode = ""
+    if collect:
+        mode = "--collect"
+    elif host_only:
+        mode = "--host-only"
+    elif usb_load:
+        mode = "--usb-load"
+    elif walk_traffic:
+        mode = "--walk-traffic"
     cmd = [
         "ssh",
         "-T",
@@ -504,6 +666,11 @@ def main():
         help="servo power OFF, USB transmit timing only, 4.8 s per adapter using unicast ID reads",
     )
     probes.add_argument(
+        "--walk-traffic",
+        action="store_true",
+        help="compare stationary reads and leg-sized bursts. Servo power ON, torque OFF",
+    )
+    probes.add_argument(
         "--host-only",
         action="store_true",
         help="inspect Linux without opening servo ports",
@@ -514,11 +681,16 @@ def main():
         help="on the Pi only, use sudo for the filtered kernel log",
     )
     args = parser.parse_args()
-    if args.collect and (args.host_only or args.usb_load):
+    if args.collect and (args.host_only or args.usb_load or args.walk_traffic):
         parser.error("--collect retrieves an existing report")
     if args.sudo_journal and not args.local:
         parser.error("--sudo-journal requires --local")
     streamed = sys.argv[0] == "-"
+    if args.walk_traffic and not streamed:
+        print(
+            "Stationary reads only. Support WR2, stop controllers. Servo power ON, torque OFF. About 15 seconds.",
+            flush=True,
+        )
     if args.usb_load and not streamed:
         print(
             "USB transmit test only. Keep servo power OFF and Pi power ON. About 15 seconds.",
@@ -528,7 +700,11 @@ def main():
     sys.path.insert(0, str(root))
     if not streamed and not args.local:
         return remote(
-            root, collect=args.collect, host_only=args.host_only, usb_load=args.usb_load
+            root,
+            collect=args.collect,
+            host_only=args.host_only,
+            usb_load=args.usb_load,
+            walk_traffic=args.walk_traffic,
         )
     if args.collect:
         path, code = latest(root / REPORTS), 0
@@ -538,6 +714,7 @@ def main():
             host_only=args.host_only,
             sudo_journal=args.sudo_journal,
             usb_load=args.usb_load,
+            walk_traffic=args.walk_traffic,
         )
     if streamed:
         sys.stdout.buffer.write(path.read_bytes())

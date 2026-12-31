@@ -152,6 +152,40 @@ and has yet to record a completed close.
 | `late` | A valid reply arrived outside the Rust 8 ms receive window. |
 | `ok` | The ID replied within the receive window. This does not test behavior under motor load. |
 
+### Checking for excessive traffic during walking
+
+With WR2 supported and stationary, servo power on, torque off and all
+other controllers stopped, run this from the Mac.
+
+```bash
+python3 scripts/diagnose_servo_buses.py --walk-traffic
+```
+
+The probe reads torque status on all configured servos before adding
+traffic. It sends no movement, torque or configuration commands. The
+three boards run concurrently. Each phase schedules 240 cycles at a
+target of 50 Hz, polling six real positions per board per cycle. The
+upper body stays on reads alone. Compare the two legs across phases.
+
+| Phase | Extra traffic before position reads |
+|---|---|
+| `reads` | None |
+| `paced` | Six 10-byte transfers with at least 0.868 ms per transfer, the wire time at 115200 baud using 8N1 |
+| `burst` | The same six transfers, proceeding as soon as the USB driver reports each queue drained |
+
+Each 60-byte stream contains ten valid ID reads to unused address 253.
+The host splits the stream into 10-byte writes to match the walking
+packet sizes. The probe tests timing and real replies without actuator
+current from commanded motion. It cannot reproduce servo processing of
+position targets, the Rust scheduler or mechanical load.
+
+Compare `misses`, `first_reply_median_ms`, `over_20ms` and `rate_hz`.
+The 8 ms receive window starts after each position query drains.
+`traffic_complete` records completion, including any isolated misses.
+A blocked write or three consecutive missed replies ends that board’s
+phase and prevents the next phase. A failed torque check leaves the
+load test unstarted.
+
 ### Isolating USB transmit traffic
 
 Keep the Pi and its USB adapters powered, with the servo supply off. Stop
