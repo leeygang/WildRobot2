@@ -50,16 +50,21 @@ scan leaves `arm_requested` false. The report keeps the last scan's
 
 ### Initial hold before zeroing
 
-The first hold uses the measured pose clipped to the model's joint
-limits. A bent knee already within those limits can start far from
-zero. If the nearest legal hold would move a servo more than five
-encoder units (1.2°), the Pi reports the joint, ID, measured position,
-hold target and permitted range before it queues any torque enable.
-Support the robot, switch off servo power and gently bring that joint
-inside its normal range. Never force a joint against its stop.
+When the operator confirms `WALK`, the Pi checks fresh encoder feedback
+against each servo's installed travel limits. The initial hold uses
+the measured encoder positions exactly. A starting position outside the
+model range is normal and silent. During the first five seconds, each
+target moves toward calibrated zero in encoder units. For example, ID 23
+starting at 542 holds 542, passes through 534 halfway and finishes at 525.
+This does not require manually aligning the knee before startup.
 
-The start record in `walk.jsonl` includes the raw `initial_position_units`
-in the first 19 actuator slots. In `capture.json`, `arm_requested` becomes
+Only this path to zero can use positions outside the model range. The
+servo travel, freshness and speed checks still apply. Normal model limits
+apply during the zero hold, standing ramp, walk and return.
+
+The start record in `walk.jsonl` includes the measured `initial_position_units`
+and the `zero_start_units` used for the 250-tick trajectory. The Mac
+checks both against the actual arming request. In `capture.json`, `arm_requested` becomes
 true when the bus workers receive the initial hold, including partial
 arming failures. When false, there is no post-motion release to verify.
 
@@ -425,7 +430,7 @@ on each tick. Bus workers enforce their own deadlines during transfers.
 
 | Phase | What prevents progress |
 |---|---|
-| Before torque enable | Failed deployment, missing calibration, invalid device ID or mode, unsafe travel, unverified initial torque-off, missing live feedback, a correction over five units, or cancellation at `WALK` |
+| Before torque enable | Failed deployment, missing calibration, invalid device ID or mode, unsafe travel, unverified initial torque-off, missing live feedback, or cancellation at `WALK` |
 | Zero and standing holds | Fewer than three fresh replies per joint, position errors above the settling limits, or gyro RMS over 0.10 rad/s in the last half-second |
 | Any powered tick | Missing or invalid encoder, missing or stale temperature or torque status (5 s), temperature at or above 80°C, or unexpected loss of torque |
 | IMU and posture | Invalid observations, IMU saturation, a gap over 50 ms in raw ICM acquisition that invalidates the orientation estimate, or combined torso tilt reaching 0.50 rad (28.65°) |

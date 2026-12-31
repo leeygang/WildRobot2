@@ -112,7 +112,19 @@ impl Agent<'_> {
         );
         let initial = self.ready(robot)?;
         let measured = initial.observation.joint_position_rad;
-        let start_pose = std::array::from_fn(|i| measured[i].clamp(c.lower_rad[i], c.upper_rad[i]));
+        let zero = if supported {
+            Some(supported::ZeroRamp::from_snapshot(
+                self.hardware.context("missing hardware")?,
+                c,
+                &initial,
+            )?)
+        } else {
+            None
+        };
+        let start_pose = match &zero {
+            Some(ramp) => ramp.point(0).0,
+            None => std::array::from_fn(|i| measured[i].clamp(c.lower_rad[i], c.upper_rad[i])),
+        };
         let ramp = (2. * c.normalization_scale / PERIOD).ceil() as usize;
         let hold = (5. * c.normalization_scale / PERIOD).ceil() as usize;
         let prep = if supported {
@@ -142,27 +154,23 @@ impl Agent<'_> {
             "supported_walk":supported,"physical":self.realtime,
             "control_period_s":PERIOD,"actuator_names":c.actuator_names,
             "tempo_divisor":self.policy.tempo,"max_steps":self.steps,
+            "zero_start_units":zero.as_ref().map(|r| r.point(0).1),
             "initial_position_units":initial.hardware.map(|d| d.servos.map(|s| s.position)),
             "model_sha256":c.model_sha256,"preview":preview,"standing_target":self.home,"initial_target":start_pose,"total_ticks":total}),
         )?;
         if !read_only {
-            if supported && let Some(d) = initial.hardware {
-                supported::check_initial_hold(
-                    self.hardware.context("missing hardware")?,
+            let hold = match &zero {
+                Some(ramp) => ramp.command(0, &initial, initial.observation_time_s),
+                None => validate_command(
                     c,
-                    &d,
+                    self.hardware,
+                    &initial,
+                    measured,
                     start_pose,
-                )?;
-            }
-            let hold = validate_command(
-                c,
-                self.hardware,
-                &initial,
-                measured,
-                start_pose,
-                initial.observation_time_s,
-                false,
-            )?;
+                    initial.observation_time_s,
+                    false,
+                )?,
+            };
             ensure!(
                 !self.stop.load(Ordering::Acquire),
                 "cancelled before arming"
@@ -219,7 +227,13 @@ impl Agent<'_> {
             if supported && self.realtime {
                 stability.check(index, &feedback, self.hardware.context("missing hardware")?)?;
             }
-            let (state, target, output) = if supported && index < prep {
+            let homing = zero
+                .as_ref()
+                .filter(|_| index < supported::ZERO_TICKS)
+                .map(|r| r.command(index + 1, &feedback, start));
+            let (state, target, output) = if let Some(cmd) = &homing {
+                ("zero", cmd.target(), None)
+            } else if supported && index < prep {
                 let (stage, q) = supported::prepare(&self.policy.c, start_pose, self.home, index);
                 (stage, q, None)
             } else if index < prep || stand {
@@ -258,15 +272,18 @@ impl Agent<'_> {
             let mut sequence = None;
             let mut target_units = None;
             if !read_only {
-                let cmd = validate_command(
-                    &self.policy.c,
-                    self.hardware,
-                    &feedback,
-                    previous,
-                    target,
-                    start,
-                    supported,
-                )?;
+                let cmd = match homing {
+                    Some(cmd) => cmd,
+                    None => validate_command(
+                        &self.policy.c,
+                        self.hardware,
+                        &feedback,
+                        previous,
+                        target,
+                        start,
+                        supported,
+                    )?,
+                };
                 if supported
                     && self.realtime
                     && let Some(out) = &output

@@ -589,3 +589,37 @@ def test_same_cached_position_cannot_grant_a_second_write():
         walk.verify_encoder_check(
             check, batch, writes[1], 1.001, 0.02, 10, 510, 0.02, used
         )
+
+
+def test_zero_ramp_uses_measured_position_before_applying_model_bounds():
+    knee = ServoCalibration("right_knee_pitch", 23, -1, 525)
+    resolution = 0.0041887902
+    c = SimpleNamespace(actuator_names=[knee.name], command_resolution_rad=resolution)
+    build = SimpleNamespace(boards={"right_leg": [knee]})
+    initial = [542] + [500] * 18
+    header = dict(
+        zero_start_units=initial,
+        initial_position_units=initial.copy(),
+        initial_target=[knee.radians(542, resolution)],
+    )
+    ticks = []
+    for n in range(1, 251):
+        value = 542 - round(17 * n / 250)
+        ticks.append(
+            dict(
+                state="zero",
+                target_units=[value],
+                target_rad=[knee.radians(value, resolution)],
+            )
+        )
+    assert ticks[0]["target_units"] == [542]
+    assert ticks[124]["target_units"] == [534]
+    assert ticks[-1]["target_units"] == [525]
+    walk.verify_zero_ramp(header, ticks, initial, build, c)
+    wrong = [525] + [500] * 18
+    with pytest.raises(ValueError, match="Initial hold"):
+        walk.verify_zero_ramp(header, ticks, wrong, build, c)
+    # An immediate jump to the modeled endpoint must fail replay.
+    ticks[0]["target_units"][0] = 525
+    with pytest.raises(ValueError, match="Wrong zero ramp"):
+        walk.verify_zero_ramp(header, ticks, initial, build, c)

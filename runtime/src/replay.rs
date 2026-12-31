@@ -75,6 +75,21 @@ fn jsonl(path: &Path, c: Contract, model: &[u8]) -> Result<()> {
         .cloned()
         .map(serde_json::from_value)
         .transpose()?;
+    // Legacy recordings used model-clipped preparation targets.
+    let zero = if bounded && !header["zero_start_units"].is_null() {
+        let raw: Units = serde_json::from_value(header["zero_start_units"].clone())?;
+        if header["physical"] == true {
+            ensure!(
+                header["initial_position_units"] == header["zero_start_units"],
+                "initial hold differs from measured encoders"
+            );
+        }
+        let ramp = supported::ZeroRamp::new(hw.as_ref().context("missing hardware")?, &w.c, raw)?;
+        compare(&header, "initial_target", &ramp.point(0).0)?;
+        Some(ramp)
+    } else {
+        None
+    };
     let mut returns = 0usize;
     let mut standing = 0usize;
     let mut count: usize = 0;
@@ -98,7 +113,15 @@ fn jsonl(path: &Path, c: Contract, model: &[u8]) -> Result<()> {
                         "unexpected actor use at {index}"
                     );
                 }
-                if tick.get("actor_input").is_some() {
+                let homing = zero
+                    .as_ref()
+                    .filter(|_| index < supported::ZERO_TICKS)
+                    .map(|r| r.point(index + 1));
+                if let Some((q, _)) = homing {
+                    compare(&tick, "target_rad", &q)
+                        .with_context(|| format!("zero ramp tick {index}"))?;
+                    previous = Some(q);
+                } else if tick.get("actor_input").is_some() {
                     if count == 0
                         && let Some(initial) = previous
                     {
@@ -144,8 +167,12 @@ fn jsonl(path: &Path, c: Contract, model: &[u8]) -> Result<()> {
                     } else {
                         previous.context("missing target")?
                     };
+                    let units = match homing {
+                        Some((_, units)) => units,
+                        None => h.units(target)?,
+                    };
                     ensure!(
-                        tick["target_units"] == serde_json::json!(h.units(target)?),
+                        tick["target_units"] == serde_json::json!(units),
                         "integer target mismatch at tick {index}"
                     );
                 }

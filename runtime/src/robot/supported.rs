@@ -2,7 +2,7 @@
 use super::{Mock, Real, RobotBackend, Snapshot};
 use crate::{
     agent::{Agent, Mode},
-    config::{Contract, Hardware, Joints, LEGS, PERIOD, ROLES, digest},
+    config::{Contract, Hardware, Joints, LEGS, PERIOD, ROLES, Units, digest},
     imu::SpiConfig,
     policy::Walk,
     telemetry::Log,
@@ -170,29 +170,90 @@ pub fn prepare(c: &Contract, start: Joints, home: Joints, index: usize) -> (&'st
     (expected(index, c).0, c.quantize(q.map(|x| x * t)))
 }
 
-pub fn check_initial_hold(
-    h: &Hardware,
-    c: &Contract,
-    d: &super::Diagnostics,
-    target: Joints,
-) -> Result<()> {
-    let units = h.units(target)?;
-    for m in h.buses.iter().flatten() {
-        let i = m.index;
-        let measured = d.servos[i].position.context("missing initial encoder")?;
-        let delta = measured.abs_diff(units[i]);
-        ensure!(
-            delta <= 5,
-            "{} (ID {}) measured {measured}, initial hold {}, correction {delta} units ({:.2} deg), limit 5. Supported command range {}–{} units. Reposition with servo power off.",
-            c.actuator_names[i],
-            m.id,
-            units[i],
-            (delta as f64 * c.command_resolution_rad).to_degrees(),
-            m.low,
-            m.high
-        );
+pub const ZERO_TICKS: usize = 250;
+
+/// The only allowed path outside the model is from the sampled pose toward
+/// calibrated zero. Interpolate in encoder units so arming never jumps to a limit.
+pub struct ZeroRamp<'a> {
+    hardware: &'a Hardware,
+    initial: Units,
+    zero: Units,
+    step: u16,
+}
+
+impl<'a> ZeroRamp<'a> {
+    pub fn from_snapshot(h: &'a Hardware, c: &Contract, snapshot: &Snapshot) -> Result<Self> {
+        let mut initial = [0; 19];
+        if let Some(d) = &snapshot.hardware {
+            for m in h.buses.iter().flatten() {
+                let f = d.servos[m.index];
+                let raw = f.position.context("missing initial encoder")?;
+                let [lo, hi] = f.travel_units.context("missing installed servo limits")?;
+                ensure!(
+                    (lo..=hi).contains(&raw) && lo <= m.low && m.high <= hi && hi <= 1000,
+                    "ID {} measured {raw} outside verified servo travel {lo}–{hi}",
+                    m.id
+                );
+                initial[m.index] = raw;
+            }
+        } else {
+            // Dry runs use the mock's in-range pose.
+            initial = h.units(snapshot.observation.joint_position_rad)?;
+        }
+        Self::new(h, c, initial)
     }
-    Ok(())
+
+    pub fn new(h: &'a Hardware, c: &Contract, initial: Units) -> Result<Self> {
+        let zero = h.units([0.; 21])?;
+        let step = (c.max_target_step_rad / c.command_resolution_rad).round() as u16;
+        for m in h.buses.iter().flatten() {
+            let i = m.index;
+            ensure!(
+                initial[i] <= 1000 && zero[i] == m.zero.round_ties_even() as u16,
+                "invalid electrical start or calibrated zero on ID {}",
+                m.id
+            );
+            let max_delta = initial[i].abs_diff(zero[i]).div_ceil(ZERO_TICKS as u16);
+            ensure!(
+                max_delta as f64 * c.command_resolution_rad <= c.max_target_step_rad + 1e-7,
+                "zero ramp exceeds slew limit on ID {}",
+                m.id
+            );
+        }
+        Ok(Self {
+            hardware: h,
+            initial,
+            zero,
+            step,
+        })
+    }
+
+    // Step 0 holds the live position. Steps 1..=250 move monotonically to zero.
+    pub fn point(&self, step: usize) -> (Joints, Units) {
+        let n = step.min(ZERO_TICKS);
+        let mut target = [0.; 21];
+        let units: Units = std::array::from_fn(|i| {
+            let weighted = self.initial[i] as usize * (ZERO_TICKS - n) + self.zero[i] as usize * n;
+            ((weighted + ZERO_TICKS / 2) / ZERO_TICKS) as u16
+        });
+        for m in self.hardware.buses.iter().flatten() {
+            target[m.index] = m.radians(units[m.index]);
+        }
+        (target, units)
+    }
+
+    pub fn command(&self, step: usize, snapshot: &Snapshot, start: f64) -> super::ValidatedCommand {
+        let (target, units) = self.point(step);
+        super::timed_command(
+            Some(self.hardware),
+            snapshot,
+            target,
+            Some(units),
+            start,
+            step > 0,
+            self.step,
+        )
+    }
 }
 
 // Check the last half second of each hold, before advancing to the next motion.
@@ -262,27 +323,52 @@ mod tests {
     use crate::worker::Delivery;
 
     #[test]
-    fn initial_hold_checks_measured_units_against_nearest_legal_target() -> Result<()> {
-        let (c, mut h, s) = setup();
+    fn measured_zero_ramp_preserves_the_real_knee_at_arming() -> Result<()> {
+        let (c, mut h, mut s) = setup();
         let knee = &mut h.buses[1][3];
         knee.id = 23;
         knee.zero = 525.;
         knee.high = 525;
         knee.low = 150;
         knee.scale = -c.command_resolution_rad;
-        let mut d = s.hardware.unwrap();
-        d.servos[16].position = Some(530);
-        check_initial_hold(&h, &c, &d, [0.; 21])?;
-        d.servos[16].position = Some(531);
-        let error = check_initial_hold(&h, &c, &d, [0.; 21]).unwrap_err();
-        assert!(error.to_string().contains(
-            "right_knee_pitch (ID 23) measured 531, initial hold 525, correction 6 units"
-        ));
-        // A bent knee already in range can be held far from zero.
-        let mut target = [0.; 21];
-        d.servos[16].position = Some(480);
-        target[16] = h.buses[1][3].radians(480);
-        check_initial_hold(&h, &c, &d, target)
+        for f in &mut s.hardware.as_mut().unwrap().servos {
+            f.travel_units = Some([0, 1000]);
+        }
+        s.hardware.as_mut().unwrap().servos[16].position = Some(542);
+        let ramp = ZeroRamp::from_snapshot(&h, &c, &s)?;
+        let hold = ramp.command(0, &s, 10.);
+        assert_eq!(hold.units().unwrap()[16], 542);
+        assert!(hold.target()[16] < 0.);
+        assert!(hold.walk.is_none());
+        assert!(ramp.command(1, &s, 10.).walk.is_some());
+        assert_eq!(ramp.point(125).1[16], 534);
+        assert_eq!(ramp.point(ZERO_TICKS).1[16], 525);
+        assert!(
+            super::super::validate_command(&c, Some(&h), &s, [0.; 21], hold.target(), 10., true)
+                .is_err()
+        );
+        s.hardware.as_mut().unwrap().servos[16].travel_units = Some([0, 530]);
+        assert!(ZeroRamp::from_snapshot(&h, &c, &s).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn both_sides_of_model_limits_home_without_overshoot() -> Result<()> {
+        let (c, h, _) = setup();
+        for start in [0, 1, 300, 500, 800, 999, 1000] {
+            let ramp = ZeroRamp::new(&h, &c, [start; 19])?;
+            let mut previous = start;
+            for n in 0..=ZERO_TICKS {
+                let units = ramp.point(n).1;
+                assert_eq!(units, [units[0]; 19]);
+                assert!((previous.min(500)..=previous.max(500)).contains(&units[0]));
+                assert!(previous.abs_diff(units[0]) <= 2);
+                previous = units[0];
+            }
+            assert_eq!(previous, 500);
+        }
+        assert!(ZeroRamp::new(&h, &c, [1001; 19]).is_err());
+        Ok(())
     }
 
     #[test]

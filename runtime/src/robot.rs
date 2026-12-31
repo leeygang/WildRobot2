@@ -40,6 +40,9 @@ pub struct ValidatedCommand {
 }
 
 impl ValidatedCommand {
+    pub fn target(&self) -> Joints {
+        self.target
+    }
     pub fn units(&self) -> Option<Units> {
         self.units
     }
@@ -375,8 +378,6 @@ pub fn validate_command(
     start: f64,
     supported: bool,
 ) -> Result<ValidatedCommand> {
-    let mut expires = start + PERIOD + 0.005;
-    let mut walk = None;
     for i in 0..21 {
         ensure!(
             (c.lower_rad[i]..=c.upper_rad[i]).contains(&target[i])
@@ -386,6 +387,45 @@ pub fn validate_command(
         );
     }
     let units = if let Some(build) = h {
+        let u = build.units(target)?;
+        let prev = build.units(previous)?;
+        for i in 0..19 {
+            ensure!(
+                u[i].abs_diff(prev[i]) as f64 * c.command_resolution_rad
+                    <= c.max_target_step_rad + 1e-7,
+                "unsafe servo delta for {}",
+                c.actuator_names[i]
+            );
+        }
+        Some(u)
+    } else {
+        None
+    };
+    Ok(timed_command(
+        h,
+        snapshot,
+        target,
+        units,
+        start,
+        supported,
+        (c.max_target_step_rad / c.command_resolution_rad).round() as u16,
+    ))
+}
+
+// Both normal joint targets and the encoder-space zero ramp use the same
+// sensor freshness, command watchdog and per-bus dispatch limits.
+fn timed_command(
+    h: Option<&Hardware>,
+    snapshot: &Snapshot,
+    target: Joints,
+    units: Option<Units>,
+    start: f64,
+    supported: bool,
+    step: u16,
+) -> ValidatedCommand {
+    let mut expires = start + PERIOD + 0.005;
+    let mut walk = None;
+    if let Some(build) = h {
         if let Some(d) = snapshot.hardware {
             let t = &build.timing;
             let imu_expiry = d.imu.gyro_s.min(d.imu.quaternion_s) + t.max_imu_age_s.min(0.05);
@@ -407,32 +447,19 @@ pub fn validate_command(
                 walk = Some(WalkLimits {
                     fresh_until,
                     expires,
-                    step: (c.max_target_step_rad / c.command_resolution_rad).round() as u16,
+                    step,
                 });
             } else {
                 expires = (start + PERIOD + t.max_cycle_overrun_s).min(imu_expiry);
             }
         }
-        let u = build.units(target)?;
-        let prev = build.units(previous)?;
-        for i in 0..19 {
-            ensure!(
-                u[i].abs_diff(prev[i]) as f64 * c.command_resolution_rad
-                    <= c.max_target_step_rad + 1e-7,
-                "unsafe servo delta for {}",
-                c.actuator_names[i]
-            );
-        }
-        Some(u)
-    } else {
-        None
-    };
-    Ok(ValidatedCommand {
+    }
+    ValidatedCommand {
         target,
         units,
         expires,
         walk,
-    })
+    }
 }
 
 /// Guarded output for the attended walking profile, shared with trace replay.

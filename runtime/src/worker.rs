@@ -27,6 +27,8 @@ pub struct Feedback {
     pub max_read_s: f64,
     pub writes: u64,
     pub health: [Option<u16>; 3],
+    #[serde(skip)]
+    pub travel_units: Option<[u16; 2]>,
     pub voltage_limits_mv: Option<[u16; 2]>,
     pub health_s: [f64; 3],
     pub health_misses: [u32; 3],
@@ -474,9 +476,8 @@ impl Workers {
                         &h.buses[b],
                         &workers.shared.stop,
                         |motor| {
-                            let limits = bus
-                                .preflight(motor)?
-                                .filter(|[low, high]| *low > 0 && low < high);
+                            let (travel, voltage) = bus.preflight(motor)?;
+                            let limits = voltage.filter(|[low, high]| *low > 0 && low < high);
                             if !limits.is_some_and(|[low, high]| low <= 9600 && high >= 12600) {
                                 ensure!(
                                     startup.attended(),
@@ -488,7 +489,11 @@ impl Workers {
                                     motor.id
                                 );
                             }
-                            workers.shared.lock().readings[motor.index].voltage_limits_mv = limits;
+                            {
+                                let mut hub = workers.shared.lock();
+                                hub.readings[motor.index].travel_units = Some(travel);
+                                hub.readings[motor.index].voltage_limits_mv = limits;
+                            }
                             if startup_loaded(bus, motor, startup)? {
                                 loaded[b].push(*motor);
                             }

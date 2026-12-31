@@ -329,7 +329,7 @@ mod device {
             self.read_reply(id, cmd, event)
         }
 
-        pub fn preflight(&mut self, m: &Motor) -> Result<Option<[u16; 2]>> {
+        pub fn preflight(&mut self, m: &Motor) -> Result<([u16; 2], Option<[u16; 2]>)> {
             let id = m.id;
             let mut query = |cmd| {
                 startup_read(|| self.query(id, cmd))?.with_context(|| match cmd {
@@ -356,7 +356,10 @@ mod device {
                 "position outside installed travel on {id}"
             );
             // Register 23 is read only. Never change the servo's protection settings.
-            Ok(self.query(id, 23)?.map(|v| [v as u16, (v >> 16) as u16]))
+            Ok((
+                [lo, hi],
+                self.query(id, 23)?.map(|v| [v as u16, (v >> 16) as u16]),
+            ))
         }
         fn query(&mut self, id: u8, cmd: u8) -> Result<Option<u32>> {
             self.transfer(id, cmd, None)

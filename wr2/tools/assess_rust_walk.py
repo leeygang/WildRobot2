@@ -18,7 +18,8 @@ from wr2.tools.walk_usb import usb_report
 
 MANIFEST = "4143e5c257d71d5eb2cead121e084be8be8232c415547a6efc4870ff378637d8"
 REFERENCE = "5e76b89e2f076ac753a0a582f779354b3e2962751c2d1ffd26e5939fcb894b97"
-PREP = ["zero"] * 250 + ["zero_hold"] * 50 + ["prepare"] * 150 + ["stand"] * 150
+ZERO_TICKS = 250
+PREP = ["zero"] * ZERO_TICKS + ["zero_hold"] * 50 + ["prepare"] * 150 + ["stand"] * 150
 STAGES = PREP + [stage for stage, _ in qualify_walk.schedule()]
 
 
@@ -92,7 +93,45 @@ def orientation(rows):
     return result
 
 
-def verify_commands(ticks, bundle, build):
+def verify_zero_ramp(header, ticks, initial, build, c):
+    """Reconstruct the integer path independently of model-clipped policy targets."""
+    raw = header["zero_start_units"]
+    require(
+        raw == header["initial_position_units"] == initial
+        and len(raw) == 19
+        and all(type(u) is int and 0 <= u <= 1000 for u in raw),
+        "Initial hold does not match the measured pose",
+    )
+    for motors in build.boards.values():
+        for m in motors:
+            j = c.actuator_names.index(m.name)
+            start = raw[j]
+            zero = m.units(0, c.command_resolution_rad)
+            require(
+                abs(
+                    header["initial_target"][j]
+                    - m.radians(start, c.command_resolution_rad)
+                )
+                < 1e-6,
+                f"Initial angle mismatch for {m.name}",
+            )
+            for n, t in enumerate(ticks[:ZERO_TICKS], 1):
+                expected = (
+                    start * (ZERO_TICKS - n) + zero * n + ZERO_TICKS // 2
+                ) // ZERO_TICKS
+                require(
+                    t["state"] == "zero"
+                    and t["target_units"][j] == expected
+                    and abs(
+                        t["target_rad"][j]
+                        - m.radians(expected, c.command_resolution_rad)
+                    )
+                    < 1e-6,
+                    f"Wrong zero ramp for {m.name} at tick {n - 1}",
+                )
+
+
+def verify_commands(ticks, bundle, build, *, measured_zero=False):
     """Re-evaluate recorded ONNX inputs on the Mac and check the electrical targets."""
     c = bundle.contract
     actor = OnnxPolicy(bundle)
@@ -110,6 +149,8 @@ def verify_commands(ticks, bundle, build):
             error = float(np.max(np.abs(action - t["action"])))
             require(error <= 2e-5, f"ONNX mismatch at tick {t['index']}")
             peak = max(peak, error)
+        if measured_zero and t["state"] == "zero":
+            continue  # Already checked against the exact measured-to-zero trajectory.
         for motors in build.boards.values():
             for m in motors:
                 j = c.actuator_names.index(m.name)
@@ -686,8 +727,13 @@ def assess(root):
         "Unexpected phase order",
     )
     report["preflight"] = recorded_preflight(traces, c, build)
-    report["max_action_replay_error"] = verify_commands(ticks, bundle, build)
-    if dispatch["skipped"] is not None:
+    measured_zero = header.get("zero_start_units") is not None
+    if measured_zero:
+        verify_zero_ramp(header, ticks, dispatch["initial"], build, c)
+    report["max_action_replay_error"] = verify_commands(
+        ticks, bundle, build, measured_zero=measured_zero
+    )
+    if not measured_zero and dispatch["skipped"] is not None:
         for motors in build.boards.values():
             for m in motors:
                 j = c.actuator_names.index(m.name)
