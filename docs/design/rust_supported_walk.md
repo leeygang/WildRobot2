@@ -161,8 +161,16 @@ other controllers stopped, run this from the Mac.
 python3 scripts/diagnose_servo_buses.py --walk-traffic
 ```
 
-The probe reads torque status on all configured servos before adding
-traffic. It sends no movement, torque or configuration commands. The
+Before adding traffic the probe checks torque status across all three
+boards. A missing or late status reply triggers one unicast ID check.
+If that ID answers, the probe reads torque once more. The precheck
+listens for 50 ms to identify late replies but requires a fresh torque-off
+response within 8 ms. A blocked transmit skips further requests on
+that port. Each board's `traffic_coverage` lists confirmed and unconfirmed
+IDs. An unconfirmed ID means the probe could not establish torque off.
+Check the recorded `identity` and `torque_retry` results when present.
+
+The probe sends no movement, torque or configuration commands. The
 three boards run concurrently. Each phase schedules 240 cycles at a
 target of 50 Hz, polling six real positions per board per cycle. The
 upper body stays on reads alone. Compare the two legs across phases.

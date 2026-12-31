@@ -472,8 +472,8 @@ def test_walk_traffic_checks_torque_and_requires_unused_id(monkeypatch):
         motors=dict(j=dict(id=10)),
     )
     rows = []
-    assert not scan.probe(config, rows.append, walk_traffic=True)
-    assert rows[-1]["event"] == "traffic_precheck" and rows[-1]["value"] == 1
+    assert not scan.traffic_precheck(port, "left_leg", [10], rows.append)
+    assert rows[0]["event"] == "traffic_precheck" and rows[0]["value"] == 1
     assert port.sent == [build_packet(10, 32)]
     config["motors"]["j"]["id"] = 253
     with pytest.raises(ValueError, match="unassigned"):
@@ -500,7 +500,8 @@ def test_traffic_all_buses(monkeypatch):
     assert scan.probe(
         dict(boards=boards, motors=motors), rows.append, walk_traffic=True
     )
-    assert len(rows) == 9 and all(row["read_count"] == 6 for row in rows)
+    assert [row["torque_off"] for row in rows[:3]] == [[10], [20], [1]]
+    assert len(rows[3:]) == 9 and all(row["read_count"] == 6 for row in rows[3:])
     assert all(len(p) == 6 for p in ports[-1].sent)
     assert sum(len(p) == 10 for p in ports[1].sent) == 12
 
@@ -528,3 +529,72 @@ def test_failed_traffic_probe_keeps_post_test_usb_evidence(pi, monkeypatch):
         "pi_power",
         "kernel_usb",
     ]
+
+
+def test_silent_first_right_id_still_checks_other_joints_and_upper_body(monkeypatch):
+    ports = iter([ReadOnlyPort() for _ in range(3)])
+    monkeypatch.setitem(
+        sys.modules, "serial", SimpleNamespace(Serial=lambda *a, **kw: next(ports))
+    )
+    checked = []
+
+    def read(port, sid, cmd, window):
+        checked.append((sid, cmd))
+        assert window == 0.050
+        return dict(status="no_reply") if sid == 20 else dict(status="ok", value=0)
+
+    monkeypatch.setattr(scan, "read_field", read)
+    config = dict(
+        boards={
+            r: dict(port="/nonexistent/" + r, joints=ids)
+            for r, ids in [
+                ("left_leg", [10]),
+                ("right_leg", [20, 21]),
+                ("upper_body", [1]),
+            ]
+        },
+        motors={i: dict(id=i) for i in [1, 10, 20, 21]},
+    )
+    rows = []
+    assert not scan.probe(config, rows.append, walk_traffic=True)
+    assert checked == [(10, 32), (20, 32), (20, 14), (21, 32), (1, 32)]
+    assert [
+        row["unconfirmed"] for row in rows if row["event"] == "traffic_coverage"
+    ] == [[], [20], []]
+    assert rows[-1]["event"] == "skip" and not any(
+        row["event"] == "walk_traffic" for row in rows
+    )
+
+
+@pytest.mark.parametrize(
+    "retry,ready",
+    [
+        (dict(status="ok", value=0), True),
+        (dict(status="late", value=0), False),
+        (dict(status="ok", value=1), False),
+        (dict(status="no_reply"), False),
+    ],
+)
+def test_missed_torque_requires_fresh_off_even_when_identity_replies(
+    monkeypatch, retry, ready
+):
+    calls = []
+    replies = iter([dict(status="no_reply"), dict(status="ok"), retry])
+
+    def read(port, sid, cmd, window):
+        calls.append(cmd)
+        return next(replies)
+
+    monkeypatch.setattr(scan, "read_field", read)
+    rows = []
+    assert scan.traffic_precheck(None, "right_leg", [20], rows.append) is ready
+    assert calls == [32, 14, 32]
+    assert rows[0]["torque_retry"] == retry
+
+
+def test_blocked_output_skips_rest_of_port():
+    port = Port(pending=640)
+    rows = []
+    assert not scan.traffic_precheck(port, "right_leg", [20, 21], rows.append)
+    assert port.sent == [build_packet(20, 32)]
+    assert rows[-1]["unconfirmed"] == [20, 21]

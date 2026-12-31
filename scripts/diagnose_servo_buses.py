@@ -190,11 +190,63 @@ def traffic_phase(port, ids, phase, *, ticks=240):
     )
 
 
+def traffic_precheck(port, role, ids, emit):
+    """A single quiet survey before the timed phases. Never queue behind a stalled write."""
+    from wr2.actuation.htd45h import CMD_LOAD_OR_UNLOAD_READ
+
+    verified = []
+    for sid in ids:
+        reply = read_field(port, sid, CMD_LOAD_OR_UNLOAD_READ, 0.050)
+        if reply["status"] == "ok" and reply["value"] == 0:
+            verified.append(sid)
+            continue
+        row = dict(event="traffic_precheck", role=role, id=sid, **reply)
+        if reply.get("value") != 1 and reply["status"] in (
+            "no_reply",
+            "invalid_reply",
+            "late",
+        ):
+            # An independent ID lookup distinguishes a silent bus from a
+            # missed status read. Only a responsive ID earns a single retry.
+            check = row["identity"] = identity(port, sid)
+            if check["status"] in ("ok", "late"):
+                reply = row["torque_retry"] = read_field(
+                    port, sid, CMD_LOAD_OR_UNLOAD_READ, 0.050
+                )
+            else:
+                reply = check
+        if reply["status"] == "ok" and reply["value"] == 0:
+            verified.append(sid)
+            emit(dict(row, reason="Fresh torque OFF confirmed on recheck."))
+        elif reply.get("value") == 1:
+            emit(dict(row, reason="Servo reports torque ON. No load test started."))
+        elif reply["status"] in ("tx_pending", "tx_stalled", "short_write"):
+            emit(
+                dict(
+                    row,
+                    reason="Transmit failed. Skipping further requests on this port.",
+                )
+            )
+            break
+        else:
+            emit(dict(row, reason="Torque unknown. No load test started."))
+    missing = [sid for sid in ids if sid not in verified]
+    emit(
+        dict(
+            event="traffic_coverage",
+            role=role,
+            status="incomplete" if missing else "verified",
+            torque_off=verified,
+            unconfirmed=missing,
+        )
+    )
+    return not missing
+
+
 def walk_traffic_test(config, emit):
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import ExitStack
     import serial
-    from wr2.actuation.htd45h import CMD_LOAD_OR_UNLOAD_READ
 
     ports = {}
     complete = True
@@ -202,29 +254,37 @@ def walk_traffic_test(config, emit):
         for role in ("left_leg", "right_leg", "upper_body"):
             board = config["boards"][role]
             ids = [config["motors"][j]["id"] for j in board["joints"]]
-            port = stack.enter_context(
-                serial.Serial(
-                    board["port"],
-                    115200,
-                    timeout=0.001,
-                    write_timeout=0.020,
-                    exclusive=True,
+            try:
+                port = stack.enter_context(
+                    serial.Serial(
+                        board["port"],
+                        115200,
+                        timeout=0.001,
+                        write_timeout=0.020,
+                        exclusive=True,
+                    )
+                )
+                ports[role] = (port, ids)
+                if not traffic_precheck(port, role, ids, emit):
+                    complete = False
+            except OSError as exc:
+                emit(
+                    dict(
+                        event="traffic_precheck",
+                        role=role,
+                        status="io_error",
+                        error=str(exc),
+                    )
+                )
+                complete = False
+        if not complete:
+            emit(
+                dict(
+                    event="skip",
+                    reason="No traffic phases ran. See torque checks above.",
                 )
             )
-            ports[role] = (port, ids)
-            for sid in ids:
-                reply = read_field(port, sid, CMD_LOAD_OR_UNLOAD_READ)
-                if reply.get("value") != 0 or reply["status"] != "ok":
-                    emit(
-                        dict(
-                            event="traffic_precheck",
-                            role=role,
-                            id=sid,
-                            reason="Torque off unconfirmed",
-                            **reply,
-                        )
-                    )
-                    return False
+            return False
         with ThreadPoolExecutor(max_workers=3) as pool:
             for phase in ("reads", "paced", "burst"):
                 tasks = {
