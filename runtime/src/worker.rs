@@ -575,6 +575,11 @@ impl Workers {
         ensure!(!s.stopped(), "servo workers stopped");
         Ok((h.readings, std::array::from_fn(|i| h.slots[i].completed)))
     }
+    // Latched when the initial hold is queued, including partial arm failures.
+    pub fn arm_requested(&self) -> bool {
+        self.shared.lock().initial_units.is_some()
+    }
+
     pub fn arm(&self, units: Units) -> Result<()> {
         self.require_ready()?;
         let s = &self.shared;
@@ -1528,7 +1533,9 @@ mod tests {
                 owner(dev, &state, b, &group, 1., 0.07)
             }));
         }
+        assert!(!w.arm_requested());
         w.arm([500; 19])?;
+        assert!(w.arm_requested());
         let mut limits = walk_limits();
         limits.fresh_until[0] = 0.;
         w.submit([527; 19], 10., Some(limits))?;
@@ -1536,6 +1543,7 @@ mod tests {
         w.submit([554; 19], 10., Some(walk_limits()))?;
         w.drain()?;
         w.close()?;
+        assert!(w.arm_requested());
         let h = w.shared.lock();
         for b in [0, 1] {
             let first = &h.slots[b].trace[0];
@@ -1670,6 +1678,7 @@ mod tests {
                 };
                 assert!(diagnostic.snapshot().is_ok());
                 assert!(diagnostic.arm([500; 19]).is_err());
+                assert!(!diagnostic.arm_requested());
                 assert!(
                     diagnostic
                         .shared

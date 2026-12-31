@@ -489,8 +489,26 @@ def motion_warning(stopped, capture):
 def faults(events, capture, released):
     """The Pi stops the control loop before it attempts release."""
     stopped = next((e for e in events if e["event"] == "fault"), None)
+    # Older launchers set arm_requested before checking the initial pose.
+    # initial_units is latched before even a partial arming command is queued.
+    bus = capture.get("bus", {})
+    if (
+        stopped
+        and stopped["reason"].startswith("initial correction exceeds five units on ")
+        and "initial_units" in bus
+        and bus["initial_units"] is None
+        and bus.get("boards") == [[], [], []]
+        and not any(e["event"] == "tick" for e in events)
+    ):
+        capture = dict(capture, arm_requested=False)
+    unarmed = capture.get("arm_requested") is False
     warning = motion_warning(stopped, capture)
-    walk_warnings = [e for e in events if e["event"] == "walk_warning"]
+    walk_warnings = [
+        e
+        for e in events
+        if e["event"] == "walk_warning"
+        and not (unarmed and e.get("kind") == "release_pending")
+    ]
     if warning:
         walk_warnings.append(warning)
     errors = [stopped["reason"]] if stopped and not warning else []
@@ -499,7 +517,7 @@ def faults(events, capture, released):
     # Older capture files also contain a concatenation of both event messages.
     if capture["error"] and not stopped and not shutdown:
         errors.append(capture["error"])
-    if capture.get("arm_requested") is False:
+    if unarmed:
         if not errors:
             errors.append("Stopped before arming. No walking targets were sent.")
     elif not released:
@@ -520,7 +538,7 @@ def faults(events, capture, released):
             if capture.get("arm_requested") is False
             else None
         ),
-        motion_stop_reason=stopped["reason"] if stopped else None,
+        motion_stop_reason=stopped["reason"] if stopped and not unarmed else None,
         motion_inhibited=bool(stopped and capture.get("arm_requested")),
         walk_warnings=walk_warnings,
         shutdown_errors=shutdown,

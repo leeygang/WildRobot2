@@ -48,6 +48,21 @@ scan leaves `arm_requested` false. The report keeps the last scan's
 `startup_findings` even if closing the ports also times out. The separate
 `--delivery` command still runs the suspended fixture test when requested.
 
+### Initial hold before zeroing
+
+The first hold uses the measured pose clipped to the model's joint
+limits. A bent knee already within those limits can start far from
+zero. If the nearest legal hold would move a servo more than five
+encoder units (1.2°), the Pi reports the joint, ID, measured position,
+hold target and permitted range before it queues any torque enable.
+Support the robot, switch off servo power and gently bring that joint
+inside its normal range. Never force a joint against its stop.
+
+The start record in `walk.jsonl` includes the raw `initial_position_units`
+in the first 19 actuator slots. In `capture.json`, `arm_requested` becomes
+true when the bus workers receive the initial hold, including partial
+arming failures. When false, there is no post-motion release to verify.
+
 ## Reviewing a USB stall
 
 Each `--run` or `--walk` collects USB evidence automatically. Open

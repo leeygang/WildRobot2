@@ -47,6 +47,7 @@ impl ValidatedCommand {
 
 pub trait RobotBackend {
     fn snapshot(&mut self) -> Result<Snapshot>;
+    fn arm_requested(&self) -> bool;
     fn arm(&mut self, hold: ValidatedCommand) -> Result<()>;
     fn submit(&mut self, command: ValidatedCommand) -> Result<Option<u64>>;
     fn close(&mut self, drain: bool) -> Result<()>;
@@ -74,6 +75,9 @@ impl Mock {
     }
 }
 impl RobotBackend for Mock {
+    fn arm_requested(&self) -> bool {
+        self.armed
+    }
     fn snapshot(&mut self) -> Result<Snapshot> {
         Ok(self.current)
     }
@@ -155,6 +159,9 @@ impl<'a> Real<'a> {
 }
 
 impl RobotBackend for Real<'_> {
+    fn arm_requested(&self) -> bool {
+        self.buses.arm_requested()
+    }
     fn snapshot(&mut self) -> Result<Snapshot> {
         let (servos, delivery) = self.buses.snapshot()?;
         let imu = self.imu.sample()?;

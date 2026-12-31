@@ -136,6 +136,28 @@ def test_no_arming_is_not_a_release_failure():
     assert result["shutdown_warnings"] == []
 
 
+def test_rejected_initial_hold_was_never_armed():
+    reason = "initial correction exceeds five units on right_knee_pitch"
+    events = [
+        dict(event="start"),
+        dict(event="walk_warning", kind="release_pending"),
+        dict(event="fault", reason=reason),
+        dict(event="disabled"),
+    ]
+    bus = dict(initial_units=None, boards=[[], [], []])
+    capture = dict(arm_requested=True, error=reason, bus=bus)
+    result = walk.faults(events, capture, False)
+    assert result["errors"] == [reason]
+    assert result["arm_requested"] is False
+    assert result["motion_stop_reason"] is None
+    assert not result["shutdown_warnings"] and not result["walk_warnings"]
+    # No completed ticks alone cannot rule out partial torque enable.
+    bus["initial_units"] = [500] * 19
+    assert walk.faults(events, capture, False)["shutdown_warnings"]
+    del bus["initial_units"]
+    assert walk.faults(events, capture, False)["shutdown_warnings"]
+
+
 def test_startup_report_keeps_scan_and_cleanup_evidence():
     capture = dict(
         arm_requested=False,

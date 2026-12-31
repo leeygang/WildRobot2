@@ -170,6 +170,31 @@ pub fn prepare(c: &Contract, start: Joints, home: Joints, index: usize) -> (&'st
     (expected(index, c).0, c.quantize(q.map(|x| x * t)))
 }
 
+pub fn check_initial_hold(
+    h: &Hardware,
+    c: &Contract,
+    d: &super::Diagnostics,
+    target: Joints,
+) -> Result<()> {
+    let units = h.units(target)?;
+    for m in h.buses.iter().flatten() {
+        let i = m.index;
+        let measured = d.servos[i].position.context("missing initial encoder")?;
+        let delta = measured.abs_diff(units[i]);
+        ensure!(
+            delta <= 5,
+            "{} (ID {}) measured {measured}, initial hold {}, correction {delta} units ({:.2} deg), limit 5. Supported command range {}–{} units. Reposition with servo power off.",
+            c.actuator_names[i],
+            m.id,
+            units[i],
+            (delta as f64 * c.command_resolution_rad).to_degrees(),
+            m.low,
+            m.high
+        );
+    }
+    Ok(())
+}
+
 // Check the last half second of each hold, before advancing to the next motion.
 #[derive(Default)]
 pub struct Stationary {
@@ -235,6 +260,30 @@ mod tests {
     use super::*;
     use crate::robot::{check_snapshot, safety_tests::setup};
     use crate::worker::Delivery;
+
+    #[test]
+    fn initial_hold_checks_measured_units_against_nearest_legal_target() -> Result<()> {
+        let (c, mut h, s) = setup();
+        let knee = &mut h.buses[1][3];
+        knee.id = 23;
+        knee.zero = 525.;
+        knee.high = 525;
+        knee.low = 150;
+        knee.scale = -c.command_resolution_rad;
+        let mut d = s.hardware.unwrap();
+        d.servos[16].position = Some(530);
+        check_initial_hold(&h, &c, &d, [0.; 21])?;
+        d.servos[16].position = Some(531);
+        let error = check_initial_hold(&h, &c, &d, [0.; 21]).unwrap_err();
+        assert!(error.to_string().contains(
+            "right_knee_pitch (ID 23) measured 531, initial hold 525, correction 6 units"
+        ));
+        // A bent knee already in range can be held far from zero.
+        let mut target = [0.; 21];
+        d.servos[16].position = Some(480);
+        target[16] = h.buses[1][3].radians(480);
+        check_initial_hold(&h, &c, &d, target)
+    }
 
     #[test]
     fn one_late_joint_per_bus_does_not_pause_the_actor() -> Result<()> {
@@ -506,7 +555,6 @@ pub fn run(
             stop.clone(),
             super::Startup::Attended,
         )?;
-        let mut attempted = false;
         let mut result = (|| -> Result<()> {
             real.buses.require_ready()?;
             agent
@@ -515,15 +563,18 @@ pub fn run(
             real.imu.record();
             real.buses.begin_supported_walk(TOTAL, log.event_sink());
             real.walk_ready = true;
-            attempted = true;
             agent.run(&mut real)
         })();
-        if !attempted && let Err(cleanup) = real.close(false) {
+        // Agent::run always closes the backend, even on a rejected initial hold.
+        if !real.walk_ready
+            && let Err(cleanup) = real.close(false)
+        {
             result = Err(match result {
                 Err(cause) => anyhow::anyhow!("{cause:#}\nCleanup: {cleanup:#}"),
                 Ok(()) => cleanup,
             });
         }
+        let attempted = real.arm_requested();
         let off = real.buses.verified_off();
         let released = attempted && off.iter().all(|v| *v);
         if !attempted {

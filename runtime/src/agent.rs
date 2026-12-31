@@ -44,10 +44,12 @@ impl Agent<'_> {
             // Request release first. A stalled USB driver may delay close() for
             // seconds, so alert the operator before waiting for the workers.
             self.stop.store(true, Ordering::Release);
-            let _ = self.log.event(json!({
-                "event":"walk_warning", "kind":"release_pending", "time_s":end,
-                "reason":"Trial stopped. Support WR2 and cut servo power. Torque release is not yet confirmed."
-            }));
+            if robot.arm_requested() {
+                let _ = self.log.event(json!({
+                    "event":"walk_warning", "kind":"release_pending", "time_s":end,
+                    "reason":"Trial stopped. Support WR2 and cut servo power. Torque release is not yet confirmed."
+                }));
+            }
         }
         let shutdown = robot.close(result.is_ok() && !read_only);
         if let Err(e) = &result {
@@ -140,9 +142,18 @@ impl Agent<'_> {
             "supported_walk":supported,"physical":self.realtime,
             "control_period_s":PERIOD,"actuator_names":c.actuator_names,
             "tempo_divisor":self.policy.tempo,"max_steps":self.steps,
+            "initial_position_units":initial.hardware.map(|d| d.servos.map(|s| s.position)),
             "model_sha256":c.model_sha256,"preview":preview,"standing_target":self.home,"initial_target":start_pose,"total_ticks":total}),
         )?;
         if !read_only {
+            if supported && let Some(d) = initial.hardware {
+                supported::check_initial_hold(
+                    self.hardware.context("missing hardware")?,
+                    c,
+                    &d,
+                    start_pose,
+                )?;
+            }
             let hold = validate_command(
                 c,
                 self.hardware,
@@ -152,16 +163,6 @@ impl Agent<'_> {
                 initial.observation_time_s,
                 false,
             )?;
-            if supported && let Some(d) = initial.hardware {
-                let units = hold.units().context("missing hold units")?;
-                for (i, f) in d.servos.iter().enumerate() {
-                    ensure!(
-                        f.position.is_some_and(|u| u.abs_diff(units[i]) <= 5),
-                        "initial correction exceeds five units on {}",
-                        c.actuator_names[i]
-                    );
-                }
-            }
             ensure!(
                 !self.stop.load(Ordering::Acquire),
                 "cancelled before arming"
