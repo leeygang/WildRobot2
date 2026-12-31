@@ -6,7 +6,7 @@ pub const POSITION: u8 = 28;
 pub const REPLY_WINDOW: std::time::Duration = std::time::Duration::from_millis(8);
 pub const HEALTH: [u8; 3] = [26, 27, 32]; // temperature, voltage in mV, torque enabled
 
-// One read-only retry for a transient startup miss before rebuilding the buses.
+// One read-only retry for a transient startup miss before a full rescan.
 pub fn startup_read<T>(mut read: impl FnMut() -> Result<Option<T>>) -> Result<Option<T>> {
     match read() {
         Ok(None) => read(),
@@ -215,6 +215,15 @@ mod device {
             Ok(self.query(id, 23)?.map(|v| [v as u16, (v >> 16) as u16]))
         }
         fn query(&mut self, id: u8, cmd: u8) -> Result<Option<u32>> {
+            if cmd == ID_READ {
+                // A previous request may still be queued in the USB driver.
+                // Do not stack more probes behind it during a rescan.
+                let pending = self.port.bytes_to_write()?;
+                ensure!(
+                    pending == 0,
+                    "USB output still pending ({pending}). Skipped identity request for ID {id}"
+                );
+            }
             self.port.clear(ClearBuffer::Input)?;
             self.write(id, cmd, &[])?;
             let deadline = Instant::now() + REPLY_WINDOW;

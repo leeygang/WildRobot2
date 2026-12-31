@@ -380,6 +380,37 @@ fn scan_bus(
     Ok(findings)
 }
 
+// Retry the walk's read-only survey on the same descriptors. Starting pollers and
+// joining them between attempts can block in tty close before the first retry.
+#[cfg(any(target_os = "linux", test))]
+fn scan_startup(
+    startup: Startup,
+    stop: &AtomicBool,
+    mut probe: impl FnMut() -> Result<Vec<String>>,
+) -> Result<Vec<String>> {
+    ensure!(!stop.load(Ordering::Acquire), "startup interrupted");
+    let mut issues = probe()?;
+    if startup != Startup::Attended || issues.is_empty() {
+        return Ok(issues);
+    }
+    for issue in &issues {
+        eprintln!("\x1b[33mWARNING {issue}. Rechecking before motion.\x1b[0m");
+    }
+    for attempt in 1..=4 {
+        if attempt > 1 {
+            thread::sleep(Duration::from_millis(250));
+        }
+        ensure!(!stop.load(Ordering::Acquire), "startup interrupted");
+        println!("[init] Live servo scan {attempt}/4 on open ports.");
+        issues = probe()?;
+        if issues.is_empty() {
+            println!("[init] All 19 servos verified. Continuing with fresh feedback.");
+            break;
+        }
+    }
+    Ok(issues)
+}
+
 impl Workers {
     #[cfg(not(target_os = "linux"))]
     pub fn open(_: &Hardware, _: Instant, _: Arc<AtomicBool>, _: Startup) -> Result<Self> {
@@ -429,30 +460,41 @@ impl Workers {
         // Validate every installed device before issuing any startup releases.
         let mut loaded: [Vec<Motor>; 3] = Default::default();
         if startup != Startup::ReadOnly {
-            for (b, bus) in ports.iter_mut().enumerate() {
-                let findings = scan_bus(ROLES[b], &h.buses[b], &workers.shared.stop, |motor| {
-                    let limits = bus
-                        .preflight(motor)?
-                        .filter(|[low, high]| *low > 0 && low < high);
-                    if !limits.is_some_and(|[low, high]| low <= 9600 && high >= 12600) {
-                        ensure!(
-                            startup.attended(),
-                            "EEPROM voltage limits incompatible with ID {}",
-                            motor.id
-                        );
-                        eprintln!(
-                            "\x1b[33mWARNING ID {} EEPROM voltage limits in mV: {limits:?}. Diagnostic only.\x1b[0m",
-                            motor.id
-                        );
-                    }
-                    workers.shared.lock().readings[motor.index].voltage_limits_mv = limits;
-                    if startup_loaded(bus, motor, startup)? {
-                        loaded[b].push(*motor);
-                    }
-                    Ok(())
-                })?;
-                workers.startup_findings.extend(findings);
-            }
+            workers.startup_findings = scan_startup(startup, &workers.shared.stop, || {
+                let mut issues = Vec::new();
+                // A previous scan's torque state must never trigger a later release.
+                loaded.iter_mut().for_each(Vec::clear);
+                for (b, bus) in ports.iter_mut().enumerate() {
+                    let findings = scan_bus(
+                        ROLES[b],
+                        &h.buses[b],
+                        &workers.shared.stop,
+                        |motor| {
+                            let limits = bus
+                                .preflight(motor)?
+                                .filter(|[low, high]| *low > 0 && low < high);
+                            if !limits.is_some_and(|[low, high]| low <= 9600 && high >= 12600) {
+                                ensure!(
+                                    startup.attended(),
+                                    "EEPROM voltage limits incompatible with ID {}",
+                                    motor.id
+                                );
+                                eprintln!(
+                                    "\x1b[33mWARNING ID {} EEPROM voltage limits in mV: {limits:?}. Diagnostic only.\x1b[0m",
+                                    motor.id
+                                );
+                            }
+                            workers.shared.lock().readings[motor.index].voltage_limits_mv = limits;
+                            if startup_loaded(bus, motor, startup)? {
+                                loaded[b].push(*motor);
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    issues.extend(findings);
+                }
+                Ok(issues)
+            })?;
             if !workers.startup_findings.is_empty() {
                 ensure!(
                     startup.attended(),
@@ -469,6 +511,20 @@ impl Workers {
             ensure!(!workers.shared.stopped(), "startup interrupted");
             if workers.startup_findings.is_empty() {
                 release_initial(&mut bus, &loaded[b], role)?;
+            } else if startup == Startup::Attended {
+                // All rescans finished. No further requests on a failed walk.
+                // Close each descriptor under the diagnostic shutdown bound.
+                workers
+                    .threads
+                    .push(
+                        thread::Builder::new()
+                            .name(role.to_string())
+                            .spawn(move || {
+                                drop(bus);
+                                Ok(())
+                            })?,
+                    );
+                continue;
             }
             let s = workers.shared.clone();
             if startup == Startup::Attended {
@@ -487,34 +543,25 @@ impl Workers {
         Ok(workers)
     }
 
-    pub fn recheck_before_motion(&mut self, h: &Hardware, stop: &Arc<AtomicBool>) -> Result<()> {
-        if self.startup_findings.is_empty() {
-            return Ok(());
-        }
-        let origin = self.shared.origin;
-        // No commands have been sent on this connection. Discard its caches.
-        for attempt in 1..=4 {
-            println!("[init] Closing diagnostic bus workers before live scan {attempt}/4.");
-            self.close()?;
-            if attempt > 1 {
-                thread::sleep(Duration::from_millis(250));
-            }
-            ensure!(!stop.load(Ordering::Acquire), "startup interrupted");
-            println!("[init] Live servo scan {attempt}/4 before motion.");
-            *self = Self::open(h, origin, stop.clone(), Startup::Attended)?;
-            if self.startup_findings.is_empty() {
-                println!("[init] All 19 servos verified. Continuing with fresh feedback.");
-                return Ok(());
-            }
-            eprintln!(
-                "\x1b[33mWARNING Live check: {}.\x1b[0m",
-                self.startup_findings.join(", ")
-            );
-        }
-        anyhow::bail!(
+    pub fn require_ready(&self) -> Result<()> {
+        ensure!(
+            self.startup_findings.is_empty(),
             "Cannot arm with unresolved live feedback. No movement sent. {}",
             self.startup_findings.join(", ")
-        )
+        );
+        Ok(())
+    }
+
+    // The standalone fixture can run its diagnostic recording with incomplete
+    // hardware. Its readers must be fully closed before opening a live session.
+    pub fn recheck_before_motion(&mut self, h: &Hardware, stop: &Arc<AtomicBool>) -> Result<()> {
+        if !self.startup_findings.is_empty() {
+            let origin = self.shared.origin;
+            self.close()?;
+            ensure!(!stop.load(Ordering::Acquire), "startup interrupted");
+            *self = Self::open(h, origin, stop.clone(), Startup::Attended)?;
+        }
+        self.require_ready()
     }
 
     pub fn snapshot(&self) -> Result<([Feedback; 19], [Option<Delivery>; 3])> {
@@ -525,10 +572,7 @@ impl Workers {
         Ok((h.readings, std::array::from_fn(|i| h.slots[i].completed)))
     }
     pub fn arm(&self, units: Units) -> Result<()> {
-        ensure!(
-            self.startup_findings.is_empty(),
-            "diagnostic connection cannot arm"
-        );
+        self.require_ready()?;
         let s = &self.shared;
         {
             let mut h = s.lock();
@@ -727,7 +771,7 @@ impl Workers {
                     }
                     self.threads.clear();
                     anyhow::bail!(
-                        "Diagnostic USB workers still blocked after 1 s: {pending:?}. No rescan or arming. Check the adapters with motor power off."
+                        "Diagnostic USB port cleanup still blocked after 1 s: {pending:?}. No arming. Check the adapters with motor power off."
                     );
                 }
                 thread::sleep(Duration::from_millis(1));
@@ -1498,6 +1542,66 @@ mod tests {
             assert_eq!(h.slots[b].trace[1].0.sent_units[i], Some(527));
         }
         assert_eq!(h.slots[2].trace[1].0.sent_units[4], Some(554));
+        Ok(())
+    }
+
+    #[test]
+    fn walk_rechecks_a_miss_before_starting_workers() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let mut scans = 0;
+        let findings = scan_startup(Startup::Attended, &stop, || {
+            scans += 1;
+            Ok(if scans == 1 {
+                vec!["left_leg ID 10: USB output still pending".into()]
+            } else {
+                vec![]
+            })
+        })?;
+        assert_eq!(scans, 2);
+        assert!(findings.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_walk_uses_all_rescans_and_keeps_last_findings() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let mut scans = 0;
+        let findings = scan_startup(Startup::Attended, &stop, || {
+            scans += 1;
+            Ok(ROLES
+                .iter()
+                .map(|role| format!("{role} stalled on scan {scans}"))
+                .collect())
+        })?;
+        assert_eq!(scans, 5);
+        assert_eq!(findings.len(), 3);
+        assert!(findings.iter().all(|s| s.ends_with("scan 5")));
+        let workers = Workers {
+            shared: shared(),
+            threads: vec![],
+            startup_findings: findings,
+        };
+        assert!(workers.arm([500; 19]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn scan_respects_fixture_mode_and_operator_cancellation() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let mut scans = 0;
+        let probe = || {
+            scans += 1;
+            Ok(vec!["no reply".into()])
+        };
+        assert_eq!(scan_startup(Startup::Fixture, &stop, probe)?.len(), 1);
+        assert_eq!(scans, 1);
+        let result = scan_startup(Startup::Attended, &stop, || {
+            scans += 1;
+            stop.store(true, Ordering::Release);
+            Ok(vec!["no reply".into()])
+        });
+        assert!(result.is_err());
+        assert_eq!(scans, 2);
         Ok(())
     }
 

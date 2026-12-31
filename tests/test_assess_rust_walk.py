@@ -136,6 +136,22 @@ def test_no_arming_is_not_a_release_failure():
     assert result["shutdown_warnings"] == []
 
 
+def test_startup_report_keeps_scan_and_cleanup_evidence():
+    capture = dict(
+        arm_requested=False,
+        error="Diagnostic USB port cleanup still blocked after 1 s",
+        bus={"worker_fault": "left_leg: no frame bytes accepted"},
+        startup_findings=["left_leg ID 10: USB output still pending"],
+    )
+    result = walk.faults([], capture, False)
+    assert result["arm_requested"] is False
+    assert result["startup_findings"] == capture["startup_findings"]
+    assert result["startup_worker_fault"] == capture["bus"]["worker_fault"]
+    assert result["errors"] == [capture["error"]]
+    assert result["motion_stop_reason"] is None
+    assert not result["shutdown_warnings"]
+
+
 def test_stopped_walk_reports_progress_and_fault_voltage():
     events = [
         {"event": "start"},

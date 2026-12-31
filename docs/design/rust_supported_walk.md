@@ -40,8 +40,12 @@ bash scripts/qualify_rust_walk.sh --run
 
 The walk has no fixture stroke, delivery-report dependency, 30-second
 diagnostic recording or power cycle. The live checks use current hardware
-feedback. A missing reply triggers a fresh scan with up to three retries
-before motion. A failed live check prevents arming. The separate
+feedback. If the first survey fails, the Pi checks all three open ports up
+to four more times before starting any polling workers. It skips identity
+requests while earlier output is pending. One complete scan must pass
+before the Pi can release residual torque or start motion. An unresolved
+scan leaves `arm_requested` false. The report keeps the last scan's
+`startup_findings` even if closing the ports also times out. The separate
 `--delivery` command still runs the suspended fixture test when requested.
 
 ## Isolating a silent servo bus
@@ -102,6 +106,7 @@ servos powered and WR2 suspended to check for 19 valid replies.
 
 | Result | Meaning |
 |---|---|
+| `tx_pending` | The driver already reported queued output before the first identity request. The probe skipped the write on that port. |
 | `tx_stalled` | Linux still reports pending output after 20 ms. Check the adapter, USB lead, power and Pi port. Further requests on that port are skipped. |
 | `no_reply` | The host queue emptied but no bytes arrived within 50 ms. With servo power on, check the shared servo supply, ground, data cable and board. |
 | `invalid_reply` | Bytes arrived but did not contain a valid matching ID frame. |

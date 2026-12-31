@@ -512,6 +512,13 @@ def faults(events, capture, released):
             warnings.append("Torque release unverified. Support WR2 and cut power.")
     return dict(
         errors=errors,
+        arm_requested=capture.get("arm_requested"),
+        startup_findings=capture.get("startup_findings", []),
+        startup_worker_fault=(
+            capture.get("bus", {}).get("worker_fault")
+            if capture.get("arm_requested") is False
+            else None
+        ),
         motion_stop_reason=stopped["reason"] if stopped else None,
         motion_inhibited=bool(stopped and capture.get("arm_requested")),
         walk_warnings=walk_warnings,

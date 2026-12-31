@@ -254,4 +254,6 @@ def test_delivery_countdown_keeps_walk_separate():
     )
     assert walk.index('answer.trim() != "WALK"') < walk.index("Real::connect(")
     assert "walk_preflight" not in walk and "delivery.json" not in walk
-    assert walk.index("recheck_before_motion") < walk.index("real.walk_ready = true")
+    assert walk.index("real.buses.require_ready()?") < walk.index(
+        "real.walk_ready = true"
+    )

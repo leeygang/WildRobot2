@@ -13,7 +13,8 @@ from wr2.actuation.htd45h import CMD_ID_READ, build_packet
 class Port:
     def __init__(self, response=b"", pending=0):
         self.response = response
-        self.out_waiting = pending
+        self.pending_after_write = pending
+        self.out_waiting = 0
         self.in_waiting = len(response)
         self.sent = []
 
@@ -22,6 +23,7 @@ class Port:
 
     def write(self, data):
         self.sent.append(data)
+        self.out_waiting = self.pending_after_write
         return len(data)
 
     def read(self, size):
@@ -52,6 +54,13 @@ def test_id_only_and_bounded_output(response, pending, expected):
     with pytest.raises(ValueError):
         scan.identity(port, 254)
     assert len(port.sent) == 1
+
+
+def test_existing_usb_backlog_skips_identity_write():
+    port = Port()
+    port.out_waiting = 640
+    assert scan.identity(port, 10) == dict(status="tx_pending", pending=640)
+    assert port.sent == []
 
 
 def test_late_valid_reply(monkeypatch):

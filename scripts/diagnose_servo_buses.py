@@ -17,6 +17,8 @@ def identity(port, sid):
 
     if not 0 <= sid <= 253:
         raise ValueError(f"Invalid unicast ID {sid}")
+    if pending := port.out_waiting:
+        return dict(status="tx_pending", pending=pending)
     port.reset_input_buffer()
     request = build_packet(sid, CMD_ID_READ)
     start = time.monotonic()
@@ -89,7 +91,7 @@ def probe(config, emit=print_record):
                     result = identity(port, sid)
                     emit(dict(role=role, id=sid, **result))
                     all_replied &= result["status"] == "ok"
-                    if result["status"] in ("tx_stalled", "short_write"):
+                    if result["status"] in ("tx_pending", "tx_stalled", "short_write"):
                         break
         except OSError as exc:
             all_replied = False

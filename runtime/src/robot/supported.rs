@@ -503,11 +503,8 @@ pub fn run(
             super::Startup::Attended,
         )?;
         let mut attempted = false;
-        let result = (|| -> Result<()> {
-            for finding in &real.buses.startup_findings {
-                eprintln!("\x1b[33mWARNING {finding}. Rechecking before motion.\x1b[0m");
-            }
-            real.buses.recheck_before_motion(&h, &stop)?;
+        let mut result = (|| -> Result<()> {
+            real.buses.require_ready()?;
             agent
                 .ready(&mut real)
                 .context("live check after WALK, before torque enable")?;
@@ -517,8 +514,11 @@ pub fn run(
             attempted = true;
             agent.run(&mut real)
         })();
-        if !attempted {
-            real.close(false)?;
+        if !attempted && let Err(cleanup) = real.close(false) {
+            result = Err(match result {
+                Err(cause) => anyhow::anyhow!("{cause:#}\nCleanup: {cleanup:#}"),
+                Ok(()) => cleanup,
+            });
         }
         let off = real.buses.verified_off();
         let released = attempted && off.iter().all(|v| *v);
@@ -547,6 +547,7 @@ pub fn run(
             &mut w,
             &json!({"actor_manifest":MANIFEST,"time_s":origin.elapsed().as_secs_f64(),
             "error":result.as_ref().err().map(|e|format!("{e:#}")),"arm_requested":attempted,
+            "startup_findings":real.buses.startup_findings,
             "release_verified":released,"verified_off":off,"bus":bus,"dropped_warnings":log.dropped_warnings(),
             "imu_fault":real.imu_fault,"imu_read_misses":real.imu.read_misses(),"imu":real.imu.take_trace()}),
         )?;
