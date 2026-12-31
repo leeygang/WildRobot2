@@ -63,6 +63,45 @@ def test_existing_usb_backlog_skips_identity_write():
     assert port.sent == []
 
 
+def test_usb_load_is_exactly_240_bursts_of_unicast_id_reads(monkeypatch):
+    now = [0.0]
+
+    def sleep(delay):
+        now[0] += delay
+
+    monkeypatch.setattr(
+        scan, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)
+    )
+    port = Port()
+    result = scan.usb_load_test(port)
+    assert result["status"] == "usb_load_complete"
+    assert port.sent == [build_packet(253, CMD_ID_READ)] * 2400
+    assert result["bytes_per_burst"] == 60
+    assert result["rate_hz"] == 50
+    assert now[0] == pytest.approx(4.8)
+
+
+def test_usb_load_refuses_assigned_id_and_stops_on_stall(monkeypatch):
+    monkeypatch.setitem(sys.modules, "serial", SimpleNamespace())
+    with pytest.raises(ValueError, match="unassigned"):
+        scan.probe({"boards": {}, "motors": {"test": {"id": 253}}}, usb_load=True)
+    assert scan.usb_load_test(Port(b"unexpected"))["status"] == "unexpected_input"
+    port = Port(pending=640)
+    assert scan.usb_load_test(port) == dict(
+        status="tx_stalled", pending=640, tick=0, frame=0
+    )
+    assert len(port.sent) == 1
+
+
+def test_usb_load_streams_only_explicit_flag(monkeypatch, tmp_path):
+    def ssh(cmd, **kwargs):
+        assert cmd[-1].endswith(" - --usb-load")
+        return SimpleNamespace(returncode=1, stdout=b"")
+
+    monkeypatch.setattr(scan.subprocess, "run", ssh)
+    assert scan.remote(tmp_path, usb_load=True) == 1
+
+
 def test_late_valid_reply(monkeypatch):
     port = Port(build_packet(20, CMD_ID_READ, [20]))
     times = iter([0, 0.001, 0.001, 0.015])

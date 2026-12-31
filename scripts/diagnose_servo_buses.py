@@ -7,20 +7,15 @@ import os
 from pathlib import Path
 import platform
 import re
+import statistics
 import subprocess
 import sys
 import time
 
 
-def identity(port, sid):
-    from wr2.actuation.htd45h import CMD_ID_READ, build_packet, parse_packets
-
-    if not 0 <= sid <= 253:
-        raise ValueError(f"Invalid unicast ID {sid}")
+def send_query(port, request):
     if pending := port.out_waiting:
         return dict(status="tx_pending", pending=pending)
-    port.reset_input_buffer()
-    request = build_packet(sid, CMD_ID_READ)
     start = time.monotonic()
     if port.write(request) != len(request):
         return dict(status="short_write")
@@ -29,7 +24,19 @@ def identity(port, sid):
         if time.monotonic() - start >= 0.020:
             return dict(status="tx_stalled", pending=pending)
         time.sleep(0.0001)
-    sent = time.monotonic()
+    return time.monotonic(), start
+
+
+def identity(port, sid):
+    from wr2.actuation.htd45h import CMD_ID_READ, build_packet, parse_packets
+
+    if not 0 <= sid <= 253:
+        raise ValueError(f"Invalid unicast ID {sid}")
+    port.reset_input_buffer()
+    result = send_query(port, build_packet(sid, CMD_ID_READ))
+    if isinstance(result, dict):
+        return result
+    sent, start = result
     tx_ms = round((sent - start) * 1000, 3)
     data = bytearray()
     # Observe late replies separately from the runtime's 8 ms receive window.
@@ -66,10 +73,50 @@ def elapsed_ms(start):
     return round(1000 * (time.monotonic() - start), 3)
 
 
-def probe(config, emit=print_record):
+def usb_load_test(port):
+    """Match a 60-byte leg update using ten unicast ID reads, with no motors moving."""
+    from wr2.actuation.htd45h import CMD_ID_READ, build_packet
+
+    request = build_packet(253, CMD_ID_READ)
+    transactions = []
+    bursts = []
+    started = time.monotonic()
+    for tick in range(240):
+        start = time.monotonic()
+        for frame in range(10):
+            try:
+                if port.in_waiting:
+                    return dict(status="unexpected_input", tick=tick, frame=frame)
+                result = send_query(port, request)
+            except OSError as exc:
+                result = dict(status="io_error", error=str(exc))
+            if isinstance(result, dict):
+                return dict(tick=tick, frame=frame, **result)
+            sent, begin = result
+            transactions.append(round(1000 * (sent - begin), 3))
+        bursts.append(elapsed_ms(start))
+        # Do not catch up missed periods by flooding the next interval.
+        time.sleep(max(0, 0.020 - (time.monotonic() - start)))
+    return dict(
+        status="usb_load_complete",
+        frames=len(transactions),
+        bytes_per_burst=10 * len(request),
+        rate_hz=round(len(bursts) / (time.monotonic() - started), 2),
+        tx_median_ms=statistics.median(transactions),
+        tx_max_ms=max(transactions),
+        burst_median_ms=statistics.median(bursts),
+        burst_max_ms=max(bursts),
+        worst_tick=bursts.index(max(bursts)),
+        over_20ms=sum(ms > 20 for ms in bursts),
+    )
+
+
+def probe(config, emit=print_record, *, usb_load=False):
     import serial
 
     boards = config["boards"]
+    if usb_load and any(m["id"] == 253 for m in config["motors"].values()):
+        raise ValueError("USB load probe requires unassigned ID 253")
     # Avoid competing with an existing session, even on the two healthy ports.
     for board in boards.values():
         path = board["port"]
@@ -93,22 +140,31 @@ def probe(config, emit=print_record):
                 path, 115200, timeout=0.001, write_timeout=0.020, exclusive=True
             ) as port:
                 emit(dict(event="port_open", role=role, open_ms=elapsed_ms(start)))
-                for joint in board["joints"]:
-                    sid = config["motors"][joint]["id"]
-                    start = time.monotonic()
-                    try:
-                        result = identity(port, sid)
-                    except OSError as exc:
-                        result = dict(status="io_error", error=str(exc))
-                    emit(dict(role=role, id=sid, query_ms=elapsed_ms(start), **result))
-                    all_replied &= result["status"] == "ok"
-                    if result["status"] in (
-                        "tx_pending",
-                        "tx_stalled",
-                        "short_write",
-                        "io_error",
-                    ):
-                        break
+                if usb_load:
+                    result = usb_load_test(port)
+                    emit(dict(event="usb_load", role=role, **result))
+                    all_replied &= result["status"] == "usb_load_complete"
+                else:
+                    for joint in board["joints"]:
+                        sid = config["motors"][joint]["id"]
+                        start = time.monotonic()
+                        try:
+                            result = identity(port, sid)
+                        except OSError as exc:
+                            result = dict(status="io_error", error=str(exc))
+                        emit(
+                            dict(
+                                role=role, id=sid, query_ms=elapsed_ms(start), **result
+                            )
+                        )
+                        all_replied &= result["status"] == "ok"
+                        if result["status"] in (
+                            "tx_pending",
+                            "tx_stalled",
+                            "short_write",
+                            "io_error",
+                        ):
+                            break
                 # Persist the query outcome before a potentially slow tty close.
                 phase = "close"
                 emit(dict(event="port_closing", role=role))
@@ -196,7 +252,7 @@ def usb_adapters():
         yield row
 
 
-def capture(root, *, host_only=False, sudo_journal=False):
+def capture(root, *, host_only=False, sudo_journal=False, usb_load=False):
     """Keep the snapshot even when a busy or stalled port prevents a scan."""
     output = root / REPORTS
     output.mkdir(parents=True, exist_ok=True)
@@ -215,6 +271,7 @@ def capture(root, *, host_only=False, sudo_journal=False):
                 host=platform.node(),
                 kernel=platform.release(),
                 host_only=host_only,
+                usb_load=usb_load,
             )
         )
         print(f"Pi report {path}", file=sys.stderr, flush=True)
@@ -278,6 +335,12 @@ def capture(root, *, host_only=False, sudo_journal=False):
                         **processes,
                     )
                 )
+            elif usb_load:
+                status = (
+                    "usb_load_complete"
+                    if probe(config, emit, usb_load=True)
+                    else "check_required"
+                )
             else:
                 status = "ok" if probe(config, emit) else "check_required"
         except (
@@ -293,7 +356,7 @@ def capture(root, *, host_only=False, sudo_journal=False):
         emit(
             dict(event="end", status=status, utc=datetime.now(timezone.utc).isoformat())
         )
-    return path, int(status not in ("ok", "host_only"))
+    return path, int(status not in ("ok", "host_only", "usb_load_complete"))
 
 
 def latest(output):
@@ -368,9 +431,17 @@ def show(path):
         print(f"\033[33m{text}\033[0m" if sys.stdout.isatty() else text)
 
 
-def remote(root, *, collect=False, host_only=False):
+def remote(root, *, collect=False, host_only=False, usb_load=False):
     # Stream this exact script so locally committed changes need no Pi git pull.
-    mode = "--collect" if collect else "--host-only" if host_only else ""
+    mode = (
+        "--collect"
+        if collect
+        else "--host-only"
+        if host_only
+        else "--usb-load"
+        if usb_load
+        else ""
+    )
     cmd = [
         "ssh",
         "-T",
@@ -426,7 +497,13 @@ def main():
         action="store_true",
         help="copy the latest saved Pi report without a new scan",
     )
-    parser.add_argument(
+    probes = parser.add_mutually_exclusive_group()
+    probes.add_argument(
+        "--usb-load",
+        action="store_true",
+        help="servo power OFF, USB transmit timing only, 4.8 s per adapter using unicast ID reads",
+    )
+    probes.add_argument(
         "--host-only",
         action="store_true",
         help="inspect Linux without opening servo ports",
@@ -437,20 +514,30 @@ def main():
         help="on the Pi only, use sudo for the filtered kernel log",
     )
     args = parser.parse_args()
-    if args.collect and args.host_only:
+    if args.collect and (args.host_only or args.usb_load):
         parser.error("--collect retrieves an existing report")
     if args.sudo_journal and not args.local:
         parser.error("--sudo-journal requires --local")
     streamed = sys.argv[0] == "-"
+    if args.usb_load and not streamed:
+        print(
+            "USB transmit test only. Keep servo power OFF and Pi power ON. About 15 seconds.",
+            flush=True,
+        )
     root = Path.cwd() if streamed else Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(root))
     if not streamed and not args.local:
-        return remote(root, collect=args.collect, host_only=args.host_only)
+        return remote(
+            root, collect=args.collect, host_only=args.host_only, usb_load=args.usb_load
+        )
     if args.collect:
         path, code = latest(root / REPORTS), 0
     else:
         path, code = capture(
-            root, host_only=args.host_only, sudo_journal=args.sudo_journal
+            root,
+            host_only=args.host_only,
+            sudo_journal=args.sudo_journal,
+            usb_load=args.usb_load,
         )
     if streamed:
         sys.stdout.buffer.write(path.read_bytes())

@@ -152,6 +152,29 @@ and has yet to record a completed close.
 | `late` | A valid reply arrived outside the Rust 8 ms receive window. |
 | `ok` | The ID replied within the receive window. This does not test behavior under motor load. |
 
+### Isolating USB transmit traffic
+
+Keep the Pi and its USB adapters powered, with the servo supply off. Stop
+other controllers, then run this from the Mac.
+
+```bash
+python3 scripts/diagnose_servo_buses.py --usb-load
+```
+
+Each board gets 240 bursts at a target of 50 Hz, one board at a time.
+Ten six-byte ID reads to unused unicast address 253 match the 60 bytes of
+six leg movement frames. This isolates transmit traffic from actuator
+current. It does not reproduce the command contents, concurrent buses,
+servo replies or physical movement. The probe rejects a configured ID
+253 and stops probing a port on unexpected input or a stalled transfer.
+
+Compare `burst_max_ms`, `over_20ms` and `rate_hz` across boards.
+`usb_load_complete` means all bursts were sent. Servo response still
+requires the ordinary powered ID scan. Linux [CDC ACM](https://github.com/raspberrypi/linux/blob/rpi-6.18.y/drivers/usb/class/cdc-acm.c#L913-L925)
+reports occupied buffer capacity for pending output. A value of 640 can
+represent a single short frame. Compare how long the counter stays
+nonzero and whether the port subsequently accepts new writes.
+
 With motor power off, swap just the Pi USB sockets for the left and right
 adapters. Keep the adapters connected to their own servo buses. WR2 follows
 the USB serial numbers. If the failure moves with the socket, investigate
