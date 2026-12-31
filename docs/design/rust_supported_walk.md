@@ -145,6 +145,21 @@ If the report shows a journal permission error, append `--sudo-journal`
 to that Pi command. Only the filtered kernel log command uses sudo.
 Missing tools and restricted reads are recorded alongside available data.
 
+To check torque after a trial with an unconfirmed release, keep the robot
+supported and clear of people. Stop other controllers first. If the servo
+buses are still powered and reachable, run this from the Mac.
+
+```bash
+python3 scripts/diagnose_servo_buses.py --torque-only
+```
+
+The probe reads torque status and can query an ID to verify a missed
+reply. It sends no motion or torque commands and runs no load phases.
+Each board lists `torque_off`, `torque_on` and `unknown` IDs.
+`torque_off_confirmed` requires all 19 servos to report off. It applies
+only to the new scan. It cannot establish the time of release or change
+the original walking result. Treat unknown joints as potentially powered.
+
 With the robot supported and other controllers stopped, run this from
 the Mac to include unicast servo identity queries. It leaves torque
 unchanged. On the Pi use `--local` without `--host-only`. If WR2 is running

@@ -194,7 +194,7 @@ def traffic_precheck(port, role, ids, emit):
     """A single quiet survey before the timed phases. Never queue behind a stalled write."""
     from wr2.actuation.htd45h import CMD_LOAD_OR_UNLOAD_READ
 
-    verified = []
+    verified, on = [], []
     for sid in ids:
         reply = read_field(port, sid, CMD_LOAD_OR_UNLOAD_READ, 0.050)
         if reply["status"] == "ok" and reply["value"] == 0:
@@ -219,6 +219,7 @@ def traffic_precheck(port, role, ids, emit):
             verified.append(sid)
             emit(dict(row, reason="Fresh torque OFF confirmed on recheck."))
         elif reply.get("value") == 1:
+            on.append(sid)
             emit(dict(row, reason="Servo reports torque ON. No load test started."))
         elif reply["status"] in ("tx_pending", "tx_stalled", "short_write"):
             emit(
@@ -237,13 +238,15 @@ def traffic_precheck(port, role, ids, emit):
             role=role,
             status="incomplete" if missing else "verified",
             torque_off=verified,
+            torque_on=on,
+            unknown=[sid for sid in missing if sid not in on],
             unconfirmed=missing,
         )
     )
     return not missing
 
 
-def walk_traffic_test(config, emit):
+def walk_traffic_test(config, emit, *, torque_only=False):
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import ExitStack
     import serial
@@ -277,6 +280,8 @@ def walk_traffic_test(config, emit):
                     )
                 )
                 complete = False
+        if torque_only:
+            return complete
         if not complete:
             emit(
                 dict(
@@ -308,7 +313,9 @@ def walk_traffic_test(config, emit):
     return complete
 
 
-def probe(config, emit=print_record, *, usb_load=False, walk_traffic=False):
+def probe(
+    config, emit=print_record, *, usb_load=False, walk_traffic=False, torque_only=False
+):
     import serial
 
     boards = config["boards"]
@@ -326,6 +333,15 @@ def probe(config, emit=print_record, *, usb_load=False, walk_traffic=False):
             raise SystemExit(
                 f"Busy or inaccessible port {path}. Stop other controllers first."
             )
+    if torque_only:
+        # A missing assignment must never be reported as all 19 servos off.
+        for role, expected in (("left_leg", 6), ("right_leg", 6), ("upper_body", 7)):
+            if len(boards[role]["joints"]) != expected:
+                raise ValueError(f"Expected {expected} servo assignments on {role}")
+        ids = [config["motors"][j]["id"] for b in boards.values() for j in b["joints"]]
+        if len(set(ids)) != 19 or len(ids) != 19:
+            raise ValueError("Expected 19 distinct servo IDs")
+        return walk_traffic_test(config, emit, torque_only=True)
     if walk_traffic:
         return walk_traffic_test(config, emit)
     all_replied = True
@@ -454,7 +470,13 @@ def usb_adapters():
 
 
 def capture(
-    root, *, host_only=False, sudo_journal=False, usb_load=False, walk_traffic=False
+    root,
+    *,
+    host_only=False,
+    sudo_journal=False,
+    usb_load=False,
+    walk_traffic=False,
+    torque_only=False,
 ):
     """Keep the snapshot even when a busy or stalled port prevents a scan."""
     output = root / REPORTS
@@ -476,6 +498,7 @@ def capture(
                 host_only=host_only,
                 usb_load=usb_load,
                 walk_traffic=walk_traffic,
+                torque_only=torque_only,
             )
         )
         print(f"Pi report {path}", file=sys.stderr, flush=True)
@@ -539,6 +562,12 @@ def capture(
                         **processes,
                     )
                 )
+            elif torque_only:
+                status = (
+                    "torque_off_confirmed"
+                    if probe(config, emit, torque_only=True)
+                    else "check_required"
+                )
             elif walk_traffic:
                 try:
                     status = (
@@ -577,7 +606,14 @@ def capture(
             dict(event="end", status=status, utc=datetime.now(timezone.utc).isoformat())
         )
     return path, int(
-        status not in ("ok", "host_only", "usb_load_complete", "traffic_complete")
+        status
+        not in (
+            "ok",
+            "host_only",
+            "usb_load_complete",
+            "traffic_complete",
+            "torque_off_confirmed",
+        )
     )
 
 
@@ -653,7 +689,15 @@ def show(path):
         print(f"\033[33m{text}\033[0m" if sys.stdout.isatty() else text)
 
 
-def remote(root, *, collect=False, host_only=False, usb_load=False, walk_traffic=False):
+def remote(
+    root,
+    *,
+    collect=False,
+    host_only=False,
+    usb_load=False,
+    walk_traffic=False,
+    torque_only=False,
+):
     # Stream this exact script so locally committed changes need no Pi git pull.
     mode = ""
     if collect:
@@ -662,6 +706,8 @@ def remote(root, *, collect=False, host_only=False, usb_load=False, walk_traffic
         mode = "--host-only"
     elif usb_load:
         mode = "--usb-load"
+    elif torque_only:
+        mode = "--torque-only"
     elif walk_traffic:
         mode = "--walk-traffic"
     cmd = [
@@ -726,6 +772,11 @@ def main():
         help="servo power OFF, USB transmit timing only, 4.8 s per adapter using unicast ID reads",
     )
     probes.add_argument(
+        "--torque-only",
+        action="store_true",
+        help="read current torque state on all 19 servos, without running traffic or sending movement or torque commands",
+    )
+    probes.add_argument(
         "--walk-traffic",
         action="store_true",
         help="compare stationary reads and leg-sized bursts. Servo power ON, torque OFF",
@@ -741,7 +792,9 @@ def main():
         help="on the Pi only, use sudo for the filtered kernel log",
     )
     args = parser.parse_args()
-    if args.collect and (args.host_only or args.usb_load or args.walk_traffic):
+    if args.collect and (
+        args.host_only or args.usb_load or args.walk_traffic or args.torque_only
+    ):
         parser.error("--collect retrieves an existing report")
     if args.sudo_journal and not args.local:
         parser.error("--sudo-journal requires --local")
@@ -765,6 +818,7 @@ def main():
             host_only=args.host_only,
             usb_load=args.usb_load,
             walk_traffic=args.walk_traffic,
+            torque_only=args.torque_only,
         )
     if args.collect:
         path, code = latest(root / REPORTS), 0
@@ -775,6 +829,7 @@ def main():
             sudo_journal=args.sudo_journal,
             usb_load=args.usb_load,
             walk_traffic=args.walk_traffic,
+            torque_only=args.torque_only,
         )
     if streamed:
         sys.stdout.buffer.write(path.read_bytes())

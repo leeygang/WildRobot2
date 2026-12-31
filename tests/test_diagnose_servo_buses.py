@@ -598,3 +598,43 @@ def test_blocked_output_skips_rest_of_port():
     assert not scan.traffic_precheck(port, "right_leg", [20, 21], rows.append)
     assert port.sent == [build_packet(20, 32)]
     assert rows[-1]["unconfirmed"] == [20, 21]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_torque_only_never_starts_traffic(monkeypatch, enabled):
+    roles = ("left_leg", "right_leg", "upper_body")
+    groups = [list(range(10, 16)), list(range(20, 26)), [1, 30, 31, 32, 40, 41, 42]]
+    ports = [ReadOnlyPort(), ReadOnlyPort(torque=int(enabled)), ReadOnlyPort()]
+    opened = iter(ports)
+    monkeypatch.setitem(
+        sys.modules, "serial", SimpleNamespace(Serial=lambda *a, **kw: next(opened))
+    )
+    monkeypatch.setattr(
+        scan, "traffic_phase", lambda *a: pytest.fail("unexpected traffic")
+    )
+    config = dict(
+        boards={
+            r: dict(joints=ids, port="/missing/" + r) for r, ids in zip(roles, groups)
+        },
+        motors={sid: dict(id=sid) for ids in groups for sid in ids},
+    )
+    rows = []
+    assert scan.probe(config, rows.append, torque_only=True) is not enabled
+    right = next(
+        row
+        for row in rows
+        if row["event"] == "traffic_coverage" and row["role"] == "right_leg"
+    )
+    assert right["torque_on"] == (groups[1] if enabled else [])
+    assert right["unknown"] == []
+    for port, ids in zip(ports, groups):
+        assert port.sent == [build_packet(i, 32) for i in ids]
+
+
+def test_torque_only_streams_dedicated_mode(monkeypatch, tmp_path):
+    def fake(cmd, **kwargs):
+        assert cmd[-1].endswith(" - --torque-only")
+        return SimpleNamespace(returncode=1, stdout=b"")
+
+    monkeypatch.setattr(scan.subprocess, "run", fake)
+    assert scan.remote(tmp_path, torque_only=True) == 1
