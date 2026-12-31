@@ -165,6 +165,54 @@ def records(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
+def test_ok_scan_shows_earlier_pi_power_and_usb_faults(tmp_path, capsys):
+    report = tmp_path / "scan.jsonl"
+    rows = [
+        dict(event="pi_power", output="throttled=0x50000"),
+        dict(
+            event="kernel_usb",
+            output=(
+                "2026-12-31T02:15:36+00:00 wrdev kernel: usb 1-1.3: USB disconnect, device number 4\n"
+                "2026-12-31T02:15:34+00:00 wrdev kernel: hwmon hwmon1: Undervoltage detected!"
+            ),
+        ),
+        dict(event="usb_adapter", socket="1-1.3", device="/dev/ttyACM1"),
+        dict(event="mapping", role="right_leg", device="/dev/ttyACM1"),
+        dict(event="end", status="ok"),
+    ]
+    report.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    scan.show(report)
+    output = capsys.readouterr().out
+    assert "Diagnostic status  ok" in output
+    assert "WARNING" in output and "0x50000" in output
+    assert "Earlier undervoltage since boot" in output
+    assert "Earlier throttling since boot" in output
+    assert "Active undervoltage" not in output
+    assert "02:15:34" in output and "Undervoltage detected" in output
+    assert "02:15:36" in output and "USB disconnect" in output and "right_leg" in output
+
+
+def test_standalone_probe_keeps_raw_flags_on_older_pi(tmp_path, capsys, monkeypatch):
+    monkeypatch.setitem(sys.modules, "wr2.tools.pi_os", SimpleNamespace())
+    report = tmp_path / "scan.jsonl"
+    report.write_text(json.dumps(dict(event="pi_power", output="throttled=0x50000")))
+    scan.show(report)
+    assert "0x50000  Use --collect" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("flags,warning", [("0x0", False), ("0x10001", True)])
+def test_host_only_flags_distinguish_active_from_earlier(
+    tmp_path, capsys, flags, warning
+):
+    report = tmp_path / "scan.jsonl"
+    report.write_text(json.dumps(dict(event="pi_power", output=f"throttled={flags}")))
+    scan.show(report)
+    output = capsys.readouterr().out
+    assert ("Active undervoltage" in output) == warning
+    assert "Earlier undervoltage" not in output
+    assert ("WARNING" in output) == warning
+
+
 def test_host_only_records_unmapped_adapter_and_raw_serial(pi, monkeypatch):
     tty, links = pi / "tty", pi / "by-id"
     monkeypatch.setattr(scan, "TTY", tty)

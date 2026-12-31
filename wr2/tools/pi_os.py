@@ -33,14 +33,19 @@ def _throttling(warnings):
     except (OSError, ValueError, subprocess.SubprocessError):
         warnings.append("Could not read vcgencmd get_throttled")
         return None
+    warnings.extend(throttle_warnings(flags))
+    return hex(flags)
+
+
+def throttle_warnings(flags):
+    """Decode a live or recorded Raspberry Pi get_throttled bitmask."""
     for bit, name in enumerate(
         ("undervoltage", "ARM frequency cap", "throttling", "soft temperature limit")
     ):
         if flags & (1 << bit):
-            warnings.append(f"Active {name}")
+            yield f"Active {name}"
         elif flags & (1 << (bit + 16)):
-            warnings.append(f"Earlier {name} since boot")
-    return hex(flags)
+            yield f"Earlier {name} since boot"
 
 
 def _device(path, hint, errors):

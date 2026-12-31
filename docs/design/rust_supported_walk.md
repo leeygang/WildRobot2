@@ -62,6 +62,11 @@ The Mac streams the current script to `wrdev.local` over SSH. No Pi
 checkout update or Rust build is needed. The Pi records WR2 thread
 waits, blocked serial drains, adapter mappings, port owners, USB topology,
 Pi throttling flags and recent USB and power events from the kernel journal.
+An `ok` ID scan can follow a brief USB disconnect. Check the warnings
+below the status line for active and earlier [Pi power flags](https://www.raspberrypi.com/documentation/computers/os.html#vcgencmd)
+and timestamped kernel events. Earlier flags persist until reboot. Compare
+event times with servo power-on and the start of motion. A socket label
+shows which bus uses it at scan time, since adapters can change sockets.
 A worker in `tty_wait_until_sent` is waiting for the host to transmit data.
 The USB adapter can still appear in `/dev/serial/by-id` in this state.
 Cancel the launcher and wait for the old controller to exit. Keep motor

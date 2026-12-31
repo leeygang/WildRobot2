@@ -313,12 +313,24 @@ def latest(output):
 def show(path):
     print(f"Report saved to {path}")
     end = None
+    sockets = {}
+    roles = {}
+    power = ""
+    journal = ""
     for line in path.read_text().splitlines():
         try:
             row = json.loads(line)
         except json.JSONDecodeError:
             break
         event = row.get("event")
+        if event == "usb_adapter":
+            sockets[row["socket"]] = row["device"]
+        elif event == "mapping":
+            roles[row["device"]] = row["role"]
+        elif event == "pi_power":
+            power = row.get("output", "")
+        elif event == "kernel_usb":
+            journal = row.get("output", "")
         if event == "end":
             end = row["status"]
         elif (
@@ -330,6 +342,30 @@ def show(path):
         elif row.get("error"):
             print(f"{event}  {row['error']}")
     print(f"Diagnostic status  {end or 'incomplete'}")
+    # An adapter can reconnect and answer every query after a supply dip.
+    warnings = []
+    if match := re.fullmatch(r"throttled=(0x[0-9a-fA-F]+)", power):
+        flags = int(match[1], 16)
+        try:
+            from wr2.tools.pi_os import throttle_warnings
+        except ImportError:
+            # --local also supports copying only this script to an older Pi.
+            if flags:
+                warnings.append(f"Pi {power}  Use --collect on the Mac to decode.")
+        else:
+            warnings.extend(
+                f"Pi {power}  {message}" for message in throttle_warnings(flags)
+            )
+    for line in sorted(journal.splitlines()):
+        if re.search(r"under.?voltage detected|over.?current", line, re.I):
+            warnings.append(f"Kernel history  {line}")
+        elif match := re.search(r"usb ([\d.-]+): USB disconnect", line):
+            role = roles.get(sockets.get(match[1]))
+            suffix = f" (socket currently used by {role})" if role else ""
+            warnings.append(f"Kernel history  {line}{suffix}")
+    for message in warnings:
+        text = f"WARNING {message}"
+        print(f"\033[33m{text}\033[0m" if sys.stdout.isatty() else text)
 
 
 def remote(root, *, collect=False, host_only=False):
@@ -407,12 +443,12 @@ def main():
         parser.error("--sudo-journal requires --local")
     streamed = sys.argv[0] == "-"
     root = Path.cwd() if streamed else Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root))
     if not streamed and not args.local:
         return remote(root, collect=args.collect, host_only=args.host_only)
     if args.collect:
         path, code = latest(root / REPORTS), 0
     else:
-        sys.path.insert(0, str(root))
         path, code = capture(
             root, host_only=args.host_only, sudo_journal=args.sudo_journal
         )
