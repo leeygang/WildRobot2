@@ -14,6 +14,7 @@ from wr2.sim.real_world import HardwareBuild
 from wr2.tools import qualify_walk
 from wr2.tools.assess_rust_delivery import ROLES, check_samples, require
 from wr2.tools.compare_runtime import timing_ms
+from wr2.tools.walk_usb import usb_report
 
 MANIFEST = "4143e5c257d71d5eb2cead121e084be8be8232c415547a6efc4870ff378637d8"
 REFERENCE = "5e76b89e2f076ac753a0a582f779354b3e2962751c2d1ffd26e5939fcb894b97"
@@ -724,6 +725,11 @@ def main():
         result = assess(args.root)
     except (OSError, KeyError, TypeError, ValueError, IndexError) as exc:
         result = dict(passed=False, execution_passed=False, errors=[str(exc)])
+    try:
+        if usb := usb_report(args.root):
+            result["usb"] = usb
+    except (OSError, KeyError, TypeError, ValueError, IndexError) as exc:
+        result["usb"] = {"diagnostics": [f"USB evidence incomplete ({exc})"]}
     save(args.root / "summary.json", result)
     print(json.dumps(result, indent=2, allow_nan=False))
     if args.review:

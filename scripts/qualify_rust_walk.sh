@@ -100,6 +100,15 @@ cp session/standing_pose.json "$run/"
 cmp "$HOME/projects/WildRobot2/wr2/descriptions/wr2/motors.yml" "$run/motors.yml"
 echo "$pose_sha  $run/standing_pose.json" | sha256sum -c -
 sha256sum runtime/target/release/wr2 "$run/motors.yml" "$run/standing_pose.json" > "$run/hashes"
+usb_snapshot() {
+    timeout -k 1s 6s "$py" - "$run" "$1" <<'USB_PY' || echo "WARNING USB $1 snapshot unavailable." >&2
+PI
+cat scripts/walk_usb_snapshot.py
+cat <<'PI'
+USB_PY
+}
+usb_snapshot before
+trap 'usb_snapshot after' EXIT
 "$py" - "$run" <<'PY'
 import os, subprocess, sys, yaml
 from pathlib import Path
@@ -111,6 +120,8 @@ PY
 export ORT_DYLIB_PATH="$PWD/onnxruntime/capi/libonnxruntime.so.1.23.2"
 bin=runtime/target/release/wr2
 "$bin" supported-walk --armed --bundle bundle --hardware-config "$run/motors.yml" --log "$run/walk.jsonl"
+trap - EXIT
+usb_snapshot after
 "$bin" replay --bundle bundle --session "$run/walk.jsonl" > "$run/replay.txt"
 cat "$run/replay.txt"
 PI

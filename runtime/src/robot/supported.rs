@@ -17,7 +17,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MANIFEST: &str = "4143e5c257d71d5eb2cead121e084be8be8232c415547a6efc4870ff378637d8";
@@ -482,6 +482,10 @@ pub fn run(
     }
     let log = Log::open(path, armed.then_some(&h))?;
     let origin = Instant::now();
+    let origin_unix_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|t| t.as_secs_f64());
     let mut agent = Agent {
         policy,
         command,
@@ -546,6 +550,7 @@ pub fn run(
         serde_json::to_writer(
             &mut w,
             &json!({"actor_manifest":MANIFEST,"time_s":origin.elapsed().as_secs_f64(),
+            "origin_unix_s":origin_unix_s,
             "error":result.as_ref().err().map(|e|format!("{e:#}")),"arm_requested":attempted,
             "startup_findings":real.buses.startup_findings,
             "release_verified":released,"verified_off":off,"bus":bus,"dropped_warnings":log.dropped_warnings(),

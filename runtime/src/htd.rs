@@ -140,6 +140,84 @@ fn wait_for_tx(
     }
 }
 
+// One private, bounded buffer per port. The owner publishes it before tty close.
+// Record anomalies only. Successful traffic supplies the preceding good timestamps.
+#[derive(Default, serde::Serialize)]
+pub struct UsbTrace {
+    transactions: u64,
+    last_drain_s: Option<f64>,
+    last_reply_s: Option<f64>,
+    dropped: u64,
+    events: std::collections::VecDeque<UsbEvent>,
+}
+
+#[derive(Default, serde::Serialize)]
+struct UsbEvent {
+    start_s: f64,
+    id: u8,
+    command: u8,
+    outcome: &'static str,
+    frame_bytes: usize,
+    accepted: Option<usize>,
+    write_offset_us: u64,
+    write_us: Option<u64>,
+    tx_us: Option<u64>,
+    peak_pending: u32,
+    last_pending: Option<u32>,
+    rx_bytes: usize,
+    elapsed_us: u64,
+    previous_drain_s: Option<f64>,
+    previous_reply_s: Option<f64>,
+    os_error: Option<i32>,
+    error: Option<String>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl UsbTrace {
+    const LIMIT: usize = 256;
+
+    fn record(&mut self, mut event: UsbEvent, result: &Result<Option<u32>>) {
+        self.transactions += 1;
+        event.previous_drain_s = self.last_drain_s;
+        event.previous_reply_s = self.last_reply_s;
+        if let Some(tx) = event.tx_us {
+            self.last_drain_s = Some(event.start_s + (event.write_offset_us + tx) as f64 / 1e6);
+        }
+        if matches!(result, Ok(Some(_))) {
+            self.last_reply_s = Some(event.start_s + event.elapsed_us as f64 / 1e6);
+        }
+        match result {
+            Err(error) => {
+                event.os_error = error
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error);
+                if error.is::<Unsent>() {
+                    event.accepted = Some(0);
+                }
+                event.error = Some(format!("{error:#}"));
+            }
+            Ok(None) if event.outcome == "read" => {
+                event.outcome = if event.rx_bytes == 0 {
+                    "no_reply"
+                } else {
+                    "invalid_reply"
+                };
+            }
+            Ok(_) if event.elapsed_us >= (crate::config::PERIOD * 1e6) as u64 => {
+                event.outcome = "slow_success";
+            }
+            Ok(_) => return,
+        }
+        if self.events.len() == Self::LIMIT {
+            self.events.pop_front();
+            self.dropped += 1;
+        }
+        self.events.push_back(event);
+    }
+}
+
+pub type UsbReport = std::sync::Arc<std::sync::OnceLock<UsbTrace>>;
+
 #[cfg(target_os = "linux")]
 pub use device::Htd;
 
@@ -154,6 +232,14 @@ mod device {
     pub struct Htd {
         port: Box<dyn SerialPort>,
         check_tx: Option<Box<CheckTx>>,
+        recording: Option<(Instant, UsbReport, UsbTrace)>,
+    }
+    impl Drop for Htd {
+        fn drop(&mut self) {
+            if let Some((_, report, trace)) = self.recording.take() {
+                let _ = report.set(trace);
+            }
+        }
     }
     impl Htd {
         pub fn open(port: &str) -> Result<Self> {
@@ -162,27 +248,85 @@ mod device {
                     .timeout(Duration::from_millis(1))
                     .open()?,
                 check_tx: None,
+                recording: None,
             })
+        }
+        pub fn record_usb(&mut self, origin: Instant, report: UsbReport) {
+            let mut trace = UsbTrace::default();
+            trace.events.reserve(UsbTrace::LIMIT);
+            self.recording = Some((origin, report, trace));
         }
         pub fn monitor_tx(&mut self, check: impl Fn(TxDelay, bool) -> Result<()> + Send + 'static) {
             self.check_tx = Some(Box::new(check));
         }
-        fn write(&mut self, id: u8, cmd: u8, params: &[u8]) -> Result<()> {
-            ensure!(id <= 253, "broadcast writes are forbidden");
-            let (buf, n) = frame(id, cmd, params);
+        fn transfer(&mut self, id: u8, cmd: u8, params: Option<&[u8]>) -> Result<Option<u32>> {
             let start = Instant::now();
-            ensure!(
-                written_bytes(self.port.write(&buf[..n]))? == n,
-                "short HTD frame on ID {id}"
-            );
+            let mut event = UsbEvent {
+                id,
+                command: cmd,
+                outcome: "queue_check",
+                ..Default::default()
+            };
+            let result = self.exchange(id, cmd, params, start, &mut event);
+            if let Some((origin, _, trace)) = &mut self.recording {
+                event.start_s = start.duration_since(*origin).as_secs_f64();
+                event.elapsed_us = start.elapsed().as_micros() as u64;
+                trace.record(event, &result);
+            }
+            result
+        }
+
+        fn exchange(
+            &mut self,
+            id: u8,
+            cmd: u8,
+            params: Option<&[u8]>,
+            begin: Instant,
+            event: &mut UsbEvent,
+        ) -> Result<Option<u32>> {
+            ensure!(id <= 253, "broadcast writes are forbidden");
+            let (buf, n) = frame(id, cmd, params.unwrap_or_default());
+            event.frame_bytes = n;
+            if cmd == ID_READ {
+                let pending = self.port.bytes_to_write()?;
+                event.last_pending = Some(pending);
+                event.peak_pending = pending;
+                ensure!(
+                    pending == 0,
+                    "USB output still pending ({pending}). Skipped identity request for ID {id}"
+                );
+            }
+            if params.is_none() {
+                event.outcome = "clear_input";
+                self.port.clear(ClearBuffer::Input)?;
+            }
+            event.outcome = "write";
+            let start = Instant::now();
+            event.write_offset_us = start.duration_since(begin).as_micros() as u64;
+            let written = self.port.write(&buf[..n]);
+            event.write_us = Some(start.elapsed().as_micros() as u64);
+            event.accepted = written.as_ref().ok().copied();
+            ensure!(written_bytes(written)? == n, "short HTD frame on ID {id}");
+            event.outcome = "drain";
             wait_for_tx(
                 id,
                 cmd,
                 start,
-                || Ok(self.port.bytes_to_write()?),
+                || {
+                    let pending = self.port.bytes_to_write()?;
+                    event.peak_pending = event.peak_pending.max(pending);
+                    event.last_pending = Some(pending);
+                    Ok(pending)
+                },
                 self.check_tx.as_deref(),
             )
-            .with_context(|| self.port.name().unwrap_or_else(|| "HTD serial port".into()))
+            .with_context(|| self.port.name().unwrap_or_else(|| "HTD serial port".into()))?;
+            event.tx_us = Some(start.elapsed().as_micros() as u64);
+            if params.is_some() {
+                return Ok(None);
+            }
+            event.outcome = "read";
+            self.read_reply(id, cmd, event)
         }
 
         pub fn preflight(&mut self, m: &Motor) -> Result<Option<[u16; 2]>> {
@@ -215,24 +359,19 @@ mod device {
             Ok(self.query(id, 23)?.map(|v| [v as u16, (v >> 16) as u16]))
         }
         fn query(&mut self, id: u8, cmd: u8) -> Result<Option<u32>> {
-            if cmd == ID_READ {
-                // A previous request may still be queued in the USB driver.
-                // Do not stack more probes behind it during a rescan.
-                let pending = self.port.bytes_to_write()?;
-                ensure!(
-                    pending == 0,
-                    "USB output still pending ({pending}). Skipped identity request for ID {id}"
-                );
-            }
-            self.port.clear(ClearBuffer::Input)?;
-            self.write(id, cmd, &[])?;
+            self.transfer(id, cmd, None)
+        }
+        fn read_reply(&mut self, id: u8, cmd: u8, event: &mut UsbEvent) -> Result<Option<u32>> {
             let deadline = Instant::now() + REPLY_WINDOW;
             let mut buf = [0; 128];
             let mut used = 0;
             while Instant::now() < deadline {
                 match self.port.read(&mut buf[used..]) {
                     Ok(0) => bail!("serial port closed"),
-                    Ok(n) => used += n,
+                    Ok(n) => {
+                        used += n;
+                        event.rx_bytes += n;
+                    }
                     Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted) => {
                         continue;
                     }
@@ -260,10 +399,10 @@ mod device {
         fn move_to(&mut self, id: u8, units: u16) -> Result<()> {
             ensure!(units <= 1000, "invalid HTD position");
             let [lo, hi] = units.to_le_bytes();
-            self.write(id, 1, &[lo, hi, 20, 0])
+            self.transfer(id, 1, Some(&[lo, hi, 20, 0])).map(|_| ())
         }
         fn torque(&mut self, id: u8, enable: bool) -> Result<()> {
-            self.write(id, 31, &[u8::from(enable)])
+            self.transfer(id, 31, Some(&[u8::from(enable)])).map(|_| ())
         }
     }
 }
@@ -272,6 +411,80 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn usb_trace_separates_stalled_drain_and_missing_reply() {
+        let mut trace = UsbTrace::default();
+        trace.record(
+            UsbEvent {
+                start_s: 1.,
+                outcome: "read",
+                write_offset_us: 10,
+                tx_us: Some(90),
+                elapsed_us: 1500,
+                ..Default::default()
+            },
+            &Ok(Some(500)),
+        );
+        assert!(trace.events.is_empty());
+        trace.record(
+            UsbEvent {
+                start_s: 2.,
+                id: 10,
+                command: POSITION,
+                outcome: "drain",
+                accepted: Some(6),
+                last_pending: Some(640),
+                ..Default::default()
+            },
+            &Err(anyhow::anyhow!("watchdog")),
+        );
+        trace.record(
+            UsbEvent {
+                start_s: 3.,
+                outcome: "read",
+                tx_us: Some(120),
+                ..Default::default()
+            },
+            &Ok(None),
+        );
+        trace.record(
+            UsbEvent {
+                outcome: "read",
+                rx_bytes: 3,
+                ..Default::default()
+            },
+            &Ok(None),
+        );
+        assert_eq!(trace.transactions, 4);
+        assert_eq!(trace.events[0].error.as_deref(), Some("watchdog"));
+        assert_eq!(trace.events[0].last_pending, Some(640));
+        assert_eq!(trace.events[1].outcome, "no_reply");
+        assert_eq!(trace.events[1].previous_drain_s, Some(1.0001));
+        assert_eq!(trace.events[2].outcome, "invalid_reply");
+        assert_eq!(trace.events[2].previous_reply_s, Some(1.0015));
+    }
+
+    #[test]
+    fn late_successes_are_bounded_and_counted() {
+        let mut trace = UsbTrace::default();
+        for n in 0..=UsbTrace::LIMIT {
+            trace.record(
+                UsbEvent {
+                    start_s: n as f64,
+                    elapsed_us: 21000,
+                    outcome: "drain",
+                    tx_us: Some(21000),
+                    ..Default::default()
+                },
+                &Ok(None),
+            );
+        }
+        assert_eq!(trace.events.len(), UsbTrace::LIMIT);
+        assert_eq!(trace.events[0].start_s, 1.);
+        assert_eq!(trace.events[0].outcome, "slow_success");
+        assert_eq!(trace.dropped, 1);
+    }
 
     #[test]
     fn startup_recovers_one_missing_reply_without_reopening_the_port() -> Result<()> {

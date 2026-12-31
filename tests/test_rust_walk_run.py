@@ -135,6 +135,8 @@ scp() { :; }
         "5e76b89e2f076ac753a0a582f779354b3e2962751c2d1ffd26e5939fcb894b97", reference
     )
     write(tmp_path / "scripts/qualify_rust_walk.sh", source)
+    monitor = Path("scripts/walk_usb_snapshot.py")
+    write(tmp_path / monitor, (ROOT / monitor).read_text())
 
     def invoke(fail="", mode="--run"):
         master, slave = pty.openpty()

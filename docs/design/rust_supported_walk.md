@@ -48,6 +48,36 @@ scan leaves `arm_requested` false. The report keeps the last scan's
 `startup_findings` even if closing the ports also times out. The separate
 `--delivery` command still runs the suspended fixture test when requested.
 
+## Reviewing a USB stall
+
+Each `--run` or `--walk` collects USB evidence automatically. Open
+`results/runtime/rust_walk/walk_*/summary.json` on the Mac and look for
+`usb`. Compare the Pi's power flags before and after the test. A previous
+undervoltage flag can persist for the whole boot. Check the timestamped
+kernel entries for a new event. A USB device number change can reveal a
+reconnect even when the serial number and tty name stayed the same.
+
+`usb_timeline.jsonl` orders serial anomalies, queue warnings and kernel
+messages by seconds from the Pi runtime start after `WALK`. The stage and
+tick refer to the last tick started when the event began. A journal
+timestamp is approximate. The Mac leaves kernel events unaligned when it
+detects a clock jump. The last power dip or disconnect before launch is
+kept separately in `usb.before_launch`.
+
+| Serial outcome | What to check |
+|---|---|
+| `write` | Compare accepted bytes with frame size and check the OS error. |
+| `queue_check`, `drain` | Check the driver's last and peak queue counts, previous drain time and USB disconnects. A queued count can exceed the frame size. |
+| `no_reply`, `invalid_reply` | The queue drained. Check whether any bytes came back and when this bus last received a valid reply. |
+| `slow_success` | The transaction completed after at least one control period. Compare write time with total transmit and transaction times. |
+
+The Pi snapshots in `traces/usb_before.json` and `usb_after.json` read
+host state without opening servo ports. `usb_kernel.jsonl` retains up to
+200 matching journal entries. Rust keeps the latest 256 anomalies per
+bus in memory and reports overwritten counts in `capture.json`. A killed
+or permanently blocked process may leave only partial evidence. Use the
+host-only check below while it is still visible.
+
 ## Isolating a silent servo bus
 
 If the run stalls, support WR2 and cut motor power. From a second Mac

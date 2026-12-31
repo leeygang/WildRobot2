@@ -245,6 +245,7 @@ impl Slot {
 
 #[derive(Default)]
 struct Hub {
+    usb: [crate::htd::UsbReport; 3],
     readings: [Feedback; 19],
     initial_units: Option<Units>,
     released: [bool; 19],
@@ -436,8 +437,11 @@ impl Workers {
         };
         let mut ports = Vec::new();
         for (b, role) in ROLES.iter().enumerate() {
-            let bus =
+            let mut bus =
                 crate::htd::Htd::open(&h.ports[b]).with_context(|| format!("opening {role}"))?;
+            if startup == Startup::Attended {
+                bus.record_usb(origin, workers.shared.lock().usb[b].clone());
+            }
             ports.push(bus);
         }
         // Only the standalone fixture allows time to turn on the supply.
@@ -658,6 +662,7 @@ impl Workers {
         let h = self.shared.lock();
         serde_json::json!({
             "worker_fault":h.fault,
+            "usb":std::array::from_fn::<_,3,_>(|b| h.usb[b].get()),
             "initial_units":h.initial_units,
             "skipped":std::array::from_fn::<_,3,_>(|b| &h.slots[b].skipped),
             "verified_off_s":h.off_s,
