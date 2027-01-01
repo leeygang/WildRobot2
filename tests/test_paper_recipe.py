@@ -1182,6 +1182,28 @@ def test_walk_stop_selection_rejects_marching_at_rest_and_preserves_xy_ranking()
     assert summary["eligible"] and summary["selection_failures"] == []
     assert summary["selection_error_m_s"] == pytest.approx(0.03)
     assert summary["episodes"] == 17 * 128
+    challenge = dict(
+        episodes=128,
+        recovered_count=113,
+        completed_count=116,
+        nonfinite_count=0,
+        force_n=5.75,
+    )
+    paired = dict(
+        report,
+        recovery=challenge,
+        control=dict(challenge, recovered_count=128, completed_count=128, force_n=0.0),
+    )
+    recovery = selection_summary(paired, "paper_recovery")
+    assert recovery["eligible"] and recovery["recovered_count"] == 113
+    assert recovery["control_success_count"] == 128
+    assert not selection_summary(report, "paper_recovery")["eligible"]
+    assert not selection_summary(
+        dict(paired, control=dict(challenge, episodes=127)), "paper_recovery"
+    )["eligible"]
+    assert not selection_summary(
+        dict(paired, recovery=dict(challenge, nonfinite_count=1)), "paper_recovery"
+    )["eligible"]
     restart_case = next(c for c in conditions if c["name"] == "forward_006_transitions")
     restart_case["groups"]["restart_1s"]["reference_velocity_x_m_s"]["mean"] = -0.01
     restart_case["groups"]["restart_1s"]["episode_count"] = 127

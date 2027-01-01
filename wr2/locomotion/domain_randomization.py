@@ -26,6 +26,10 @@ def make_domain_randomizer(
     def domain_randomize(
         system: base.System, rng: jax.Array
     ) -> tuple[base.System, base.System]:
+        vary_com = config.torso_com_x_offset_m != (0.0, 0.0)
+        if vary_com:
+            torso = system.mj_model.body("torso").id
+
         @partial(jax.vmap)
         def randomize_one(key: jax.Array):
             keys = jax.random.split(key, 5)
@@ -103,6 +107,23 @@ def make_domain_randomizer(
             "link.inertia.mass": link_mass,
             "link.inertia.i": link_inertia,
         }
+        if vary_com:
+            # Local forward axis. Translate the inertial frame at fixed central
+            # inertia, preserving every other random draw for paired controls.
+            offsets = jax.vmap(
+                lambda key: jax.random.uniform(
+                    jax.random.fold_in(key, 51),
+                    (),
+                    minval=config.torso_com_x_offset_m[0],
+                    maxval=config.torso_com_x_offset_m[1],
+                )
+            )(rng)
+            positions = jp.broadcast_to(
+                system.body_ipos, (rng.shape[0], *system.body_ipos.shape)
+            )
+            positions = positions.at[:, torso, 0].add(offsets)
+            replacements["body_ipos"] = positions
+            replacements["link.inertia.transform.pos"] = positions[:, 1:]
         # Match TB's host-side preparation. MJX consumes these constants in
         # constraint rows; changing mass/inertia/armature alone leaves them stale.
         model = copy.copy(system.mj_model)
@@ -113,7 +134,11 @@ def make_domain_randomizer(
         )
         constants = {name: [] for name in constant_fields}
         samples = jax.device_get((body_mass, body_inertia, dof_armature))
-        for mass, inertia, armature in zip(*samples, strict=True):
+        if vary_com:
+            centers = jax.device_get(positions)
+        for i, (mass, inertia, armature) in enumerate(zip(*samples, strict=True)):
+            if vary_com:
+                model.body_ipos[:] = centers[i]
             model.body_mass[:] = mass
             model.body_inertia[:] = inertia
             model.dof_armature[:] = armature

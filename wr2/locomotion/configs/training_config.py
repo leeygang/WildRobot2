@@ -65,6 +65,7 @@ class PaperRewardWeights:
     motor_torque: float
     energy: float
     survival: float
+    recovery: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,7 @@ class DynamicsRandomization:
     brake_torque_scale: tuple[float, float]
     passive_active_ratio_scale: tuple[float, float]
     initial_torso_yaw_rad: tuple[float, float] = (0.0, 0.0)
+    torso_com_x_offset_m: tuple[float, float] = (0.0, 0.0)
 
 
 @dataclass(frozen=True)
@@ -173,6 +175,10 @@ class WalkingEnvConfig:
     critic_landing_state: bool = False
     walking_torso_pitch_rad: float = 0.0
     zero_phase_at_rest: bool = False
+    nominal_mass_kg: float = 0.0
+    recovery_force_n: float = 0.0
+    recovery_ramp_steps: int = 0
+    max_encoder_age_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -345,6 +351,7 @@ def load_training_config(
 
     random_raw = {
         "initial_torso_yaw_rad": [0.0, 0.0],
+        "torso_com_x_offset_m": [0.0, 0.0],
         **_mapping(root["domain_randomization"], "domain_randomization"),
     }
     random_fields = {field.name for field in fields(DynamicsRandomization)}
@@ -361,6 +368,7 @@ def load_training_config(
         "initial_torso_roll_rad",
         "initial_torso_pitch_rad",
         "initial_torso_yaw_rad",
+        "torso_com_x_offset_m",
         "backlash_rad",
     }
     for name in random_fields - {"enabled"} - signed_or_zero_ranges:
@@ -400,7 +408,7 @@ def load_training_config(
         env_fields
         - integer_fields
         - boolean_fields
-        - {"active_groups", "recipe", "push_interval_steps"}
+        - {"active_groups", "recipe", "push_interval_steps", "recovery_ramp_steps"}
         - range_fields
         - vector_fields
     )
@@ -435,6 +443,7 @@ def load_training_config(
     environment = WalkingEnvConfig(
         recipe=recipe,
         push_interval_steps=int(env_raw["push_interval_steps"]),
+        recovery_ramp_steps=int(env_raw["recovery_ramp_steps"]),
         heading_observation=_bool(
             env_raw["heading_observation"], "environment.heading_observation"
         ),
@@ -498,6 +507,17 @@ def load_training_config(
         raise ValueError("push intervals and velocities must be non-negative")
     if isinstance(env_raw["push_interval_steps"], bool) or environment.push_interval_steps != float(env_raw["push_interval_steps"]):
         raise ValueError("environment.push_interval_steps must be an integer")
+    if environment.nominal_mass_kg < 0 or not 0 <= environment.max_encoder_age_s <= 0.02:
+        raise ValueError("Expected nonnegative nominal mass and encoder age within one 20 ms tick")
+    if type(env_raw["recovery_ramp_steps"]) is not int or environment.recovery_ramp_steps < 0:
+        raise ValueError("recovery_ramp_steps must be a nonnegative integer")
+    if environment.recovery_force_n < 0 or (recipe == "tb_paper" and rewards.recovery < 0):
+        raise ValueError("Recovery force and reward must be nonnegative")
+    if environment.recovery_force_n and (
+        recipe != "tb_paper" or environment.push_interval_steps < 80
+        or environment.push_linear_velocity_m_s or environment.push_angular_velocity_rad_s
+    ):
+        raise ValueError("Recovery requires tb_paper, at least 80 ticks per pulse window and no velocity pushes")
     if zmp_reference.method not in {"periodic_lipm", "tb_preview"}:
         raise ValueError("environment.zmp_reference.method must be periodic_lipm or tb_preview")
     if recipe == "tb_paper" and (zmp_reference.method != "tb_preview" or environment.active_groups != ("leg",)):
@@ -740,15 +760,20 @@ def load_training_config(
             )
         ),
     )
-    paper_metrics = {"paper_xy_error", "paper_reference_xy_error", "paper_walk_stop"}
+    paper_metrics = {"paper_xy_error", "paper_reference_xy_error", "paper_walk_stop", "paper_recovery"}
     if checkpoints.selection_metric not in {"acquisition", "walking_score", *paper_metrics}:
         raise ValueError(
-            "checkpoints.selection_metric must be acquisition, walking_score, paper_xy_error, paper_reference_xy_error or paper_walk_stop"
+            "checkpoints.selection_metric must be acquisition, walking_score, paper_xy_error, paper_reference_xy_error, paper_walk_stop or paper_recovery"
         )
     if (recipe == "tb_paper") != (checkpoints.selection_metric in paper_metrics):
         raise ValueError("Paper selection metrics must be paired with the paper recipe")
-    if checkpoints.selection_metric == "paper_walk_stop" and not environment.reference_frame_xy_tracking:
+    if checkpoints.selection_metric in {"paper_walk_stop", "paper_recovery"} and not environment.reference_frame_xy_tracking:
         raise ValueError("paper_walk_stop requires reference-frame XY tracking")
+    if checkpoints.selection_metric == "paper_recovery" and not (
+        environment.recovery_force_n and randomization.enabled and ppo.evaluation_randomization
+        and checkpoints.save_every_evaluation and checkpoints.keep_best
+    ):
+        raise ValueError("paper_recovery requires force training, randomized training and evaluation, and checkpoint retention")
     if checkpoints.qualification_goal is not None and (
         ppo.backend != "rsl_rl" or environment.episode_length != 1000
         or not ppo.evaluation_randomization or not environment.randomization.enabled

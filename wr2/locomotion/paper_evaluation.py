@@ -12,6 +12,7 @@ import jax.numpy as jp
 import numpy as np
 from brax.envs.wrappers.training import DomainRandomizationVmapWrapper
 
+from wr2.locomotion import recovery
 from wr2.locomotion.walking_env import (
     _inverse_rotate_vector, actor_phase_at_command, heading_quaternion, torso_euler, torso_heading,
 )
@@ -187,7 +188,7 @@ class PaperEvaluator:
         selection_metric="paper_xy_error",
     ):
         env = copy.copy(env)
-        self.conditions = WALK_STOP_CONDITIONS if selection_metric == "paper_walk_stop" else CONDITIONS
+        self.conditions = WALK_STOP_CONDITIONS if selection_metric in {"paper_walk_stop", "paper_recovery"} else CONDITIONS
         self.zero_phase_at_rest = env.config.zero_phase_at_rest
         self.scale = env.config.normalization_scale
         self.schedule_scale = 1.0 if engineering_horizon else self.scale
@@ -195,6 +196,13 @@ class PaperEvaluator:
         self.num_envs, self.seed = num_envs, seed
         self.randomized = randomization_fn is not None
         self.noisy = env.add_observation_noise
+        # Preserve clean walk/stop comparisons. Recovery uses a separate
+        # matched force trial. The historical velocity-push suite stays intact.
+        self.recovery_force = None
+        if selection_metric == "paper_recovery" and pushes is None and self.randomized:
+            self.recovery_force = 6.5 if seed == 22102 else 5.75
+        if env.config.recovery_force_n:
+            env.config = replace(env.config, recovery_force_n=0.0)
         if pushes is True:
             if not self.randomized:
                 raise ValueError("Physical-push benchmark requires randomized evaluation")
@@ -235,6 +243,18 @@ class PaperEvaluator:
         self.root = env._root_link_index
         self.com_height = env.zmp_reference_diagnostics.com_height_m
         self._run = jax.jit(self._rollout)
+        if self.recovery_force is not None:
+            self._challenge = jax.jit(
+                lambda params, force_n: recovery.challenge(
+                    self.env,
+                    self.make_policy(params[:2], deterministic=True),
+                    self.reset_keys,
+                    self.key,
+                    self.root,
+                    self.scale,
+                    force_n,
+                )
+            )
 
     def _rollout(self, params, target, transitions):
         policy = self.make_policy(params[:2], deterministic=True)
@@ -361,7 +381,14 @@ class PaperEvaluator:
                     },
                 }
             )
+        extra = {}
+        if self.recovery_force is not None:
+            for name, force in (("control", 0.0), ("recovery", self.recovery_force)):
+                extra[name] = recovery.challenge_summary(
+                    jax.device_get(self._challenge(params, force)), self.scale, force
+                )
         return {
+            **extra,
             "schema_version": 6,
             "zero_phase_at_rest": self.zero_phase_at_rest,
             "restart_1s_rule": "first 50 ticks of the second moving segment, complete windows only",
@@ -462,8 +489,8 @@ def selection_summary(report, metric="paper_xy_error"):
     episodes = sum(c["episodes"] for c in conditions)
     falls = sum(c["fall_count"] for c in conditions)
     nonfinite = sum(c["nonfinite_count"] for c in conditions)
-    walk_stop = metric == "paper_walk_stop"
-    if metric not in {"paper_xy_error", "paper_reference_xy_error", "paper_walk_stop"}:
+    walk_stop = metric in {"paper_walk_stop", "paper_recovery"}
+    if metric not in {"paper_xy_error", "paper_reference_xy_error", "paper_walk_stop", "paper_recovery"}:
         raise ValueError(f"Unknown Paper selection metric: {metric}")
 
     def average(name):
@@ -486,6 +513,26 @@ def selection_summary(report, metric="paper_xy_error"):
         else {}
     )
     complete = len(conditions) == len(WALK_STOP_CONDITIONS if walk_stop else CONDITIONS)
+    if metric == "paper_recovery":
+        challenge = report.get("recovery")
+        control = report.get("control")
+        if report.get("physical_pushes_enabled"):
+            checks["selection_failures"].append("velocity-push benchmark is diagnostic only")
+        elif challenge is None or control is None:
+            checks["selection_failures"].append("missing paired recovery challenge")
+        else:
+            checks.update(
+                recovery_force_n=challenge["force_n"],
+                recovered_count=challenge["recovered_count"],
+                control_success_count=control["recovered_count"],
+                recovery_episodes=challenge["episodes"],
+                recovery_completed_count=challenge["completed_count"],
+                recovery_nonfinite_count=challenge["nonfinite_count"] + control["nonfinite_count"],
+            )
+            if checks["recovery_nonfinite_count"] or not conditions or any(
+                challenge["episodes"] != condition["episodes"] for condition in conditions
+            ) or control["episodes"] != challenge["episodes"]:
+                checks["selection_failures"].append("incomplete or nonfinite recovery challenge")
     eligible = (
         complete
         and episodes > 0
@@ -517,3 +564,8 @@ def selection_summary(report, metric="paper_xy_error"):
         "tracking_scope": "ten_fixed_nonzero_conditions_per_episode",
         "eligible": eligible,
     }
+
+
+def checkpoint_rank(summary):
+    """Lower is better. Only eligible candidates reach this comparison."""
+    return (-summary.get("recovered_count", 0), summary["selection_error_m_s"])

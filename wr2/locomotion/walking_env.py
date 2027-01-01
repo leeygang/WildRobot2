@@ -13,10 +13,11 @@ from brax.io import mjcf
 from mujoco.mjx._src import support as mjx_support
 
 from wr2.locomotion.configs import WalkingEnvConfig, load_training_config
+from wr2.locomotion import recovery
 from wr2.locomotion.paper_rewards import paper_reward_terms, qualified_air_time_step
 from wr2.reference.paper_walk import PaperWalkReference
 from wr2.reference.walk_zmp import WR2ZMPReference, periodic_foot_reference
-from wr2.sim.robot import RobotDescription
+from wr2.sim.robot import RobotDescription, scale_model_mass
 from wr2.sim.standing_pose import grounded_qpos
 
 
@@ -330,6 +331,7 @@ class WR2WalkingEnv(PipelineEnv):
                 f"Missing {scene_path}; run python -m wr2.tools.post_process"
             )
         mj_model = mujoco.MjModel.from_xml_path(str(scene_path))
+        scale_model_mass(mj_model, self.config.nominal_mass_kg)
         mj_model.opt.iterations = self.config.solver_iterations
         key_id = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_KEY, "walk_home")
         if key_id < 0:
@@ -491,6 +493,14 @@ class WR2WalkingEnv(PipelineEnv):
             self._home_ctrl = self._default_qpos[self._joint_qpos_indices]
             self._zmp_reference.set_standing_pose(standing, self._home_ctrl)
 
+        self._reset_corners = None
+        dr = self.config.randomization
+        if self._paper_recipe and not self.config.reset_joint_noise_rad and any(
+            dr.initial_torso_roll_rad + dr.initial_torso_pitch_rad
+        ):
+            self._reset_corners = recovery.sole_corners_in_torso(
+                mj_model, np.asarray(self._default_qpos)
+            )
         self._action_center = self._home_ctrl
         if self.config.model_home_hip_pitch_action_center:
             hips = jp.asarray([
@@ -1013,6 +1023,10 @@ class WR2WalkingEnv(PipelineEnv):
                 qpos = qpos.at[3:7].set(_quaternion_multiply(
                     jp.asarray([jp.cos(yaw / 2), 0.0, 0.0, jp.sin(yaw / 2)]), qpos[3:7]
                 ))
+            if self._reset_corners is not None:
+                # Changing pitch about the torso otherwise drives the toes into the floor.
+                up = _inverse_rotate_vector(qpos[3:7], jp.array([0., 0., 1.]))
+                qpos = qpos.at[2].set(-jp.min(self._reset_corners @ up))
         qvel = jax.random.uniform(
             velocity_rng,
             (self.sys.nv,),
@@ -1265,6 +1279,9 @@ class WR2WalkingEnv(PipelineEnv):
                     "pending_air_time": jp.zeros(2),
                     "stance_steps": jp.zeros(2, dtype=jp.int32),
                 }
+        if self.config.recovery_force_n and randomization.enabled:
+            info["recovery"] = recovery.initial_recovery()
+            metrics["recovery_force_n_per_step"] = zero
         return State(pipeline_state, observation, zero, zero, metrics, info)
 
     def _controller_torque(
@@ -1360,7 +1377,21 @@ class WR2WalkingEnv(PipelineEnv):
         target = jp.clip(target, self._ctrl_lower, self._ctrl_upper)
         source = state.pipeline_state
         push_linear, push_angular = jp.zeros(3), jp.zeros(3)
-        if self._paper_recipe and self.config.randomization.enabled and self.config.push_interval_steps:
+        recovery_state = None
+        if self.config.recovery_force_n and self.config.randomization.enabled:
+            clock, force, recovering = recovery.disturbance(
+                self.config, state.info, jax.random.fold_in(rng, 71)
+            )
+            # Set on every tick, including zero force. mjx.step preserves the
+            # applied wrench across all four integration substeps.
+            source = source.replace(xfrc_applied=source.xfrc_applied.at[
+                self._root_link_index + 1, :2
+            ].set(force))
+            push_linear = push_linear.at[:2].set(
+                force * self.robot.control_period_s / jp.sum(self.sys.body_mass)
+            )
+            recovery_state = (clock, force, recovering)
+        elif self._paper_recipe and self.config.randomization.enabled and self.config.push_interval_steps:
             rng, push_lin_rng, push_ang_rng = jax.random.split(rng, 3)
             push_mask = jp.mod(state.info["step_count"], self.config.push_interval_steps) == 0
             push_linear = jax.random.uniform(
@@ -1381,7 +1412,7 @@ class WR2WalkingEnv(PipelineEnv):
                 state, action, applied_action, pipeline_state, target, rng,
                 observation_rng, command_rng, push_linear, push_angular,
                 unconstrained_target, desired_target, quantized_unclipped,
-                quantized_target, target_delta, limited_delta,
+                quantized_target, target_delta, limited_delta, recovery_state,
             )
         torso_quat, angular_velocity, linear_velocity, projected_gravity = (
             self._kinematic_observation(pipeline_state)
@@ -1737,7 +1768,7 @@ class WR2WalkingEnv(PipelineEnv):
     def _paper_step(self, state, action, applied_action, pipeline, target, rng,
                     observation_rng, command_rng, push_linear, push_angular,
                     unconstrained_target, desired_target, quantized_unclipped,
-                    quantized_target, target_delta, limited_delta):
+                    quantized_target, target_delta, limited_delta, recovery_state=None):
         """TB's reference/observation/reward timing with WR2's physical controller."""
         dt = self.robot.control_period_s
         time_s = state.info["step_count"] * dt
@@ -1819,6 +1850,14 @@ class WR2WalkingEnv(PipelineEnv):
             raw_air_credit = terms["feet_air_time"]
             terms["feet_air_time"] = air_metrics["air_time_credit_s_per_step"]
         weighted = {name: getattr(self.config.rewards, name) * value for name, value in terms.items()}
+        if recovery_state is not None:
+            clock, force, recovering = recovery_state
+            # Allow a corrective step for one gait cycle after a push. Keep
+            # tracking, collision and energy terms active throughout.
+            weighted["leg_motor_pos"] *= jp.where(recovering, 0.5, 1.0)
+            weighted["recovery"] = self.config.rewards.recovery * jp.where(
+                recovering & ~terminal, terms["torso_quat"] * terms["lin_vel_xy"], 0.0
+            )
         reward = sum(weighted.values()) * dt
         frames, imu = self._observation(
             pipeline, state.info["last_applied_action"], command, phase, observation_rng,
@@ -1827,6 +1866,27 @@ class WR2WalkingEnv(PipelineEnv):
             reference_time_s=time_s, last_euler=state.info["last_euler"],
             push_linear=push_linear, push_angular=push_angular,
         )
+        if self.config.max_encoder_age_s and self.config.randomization.enabled:
+            previous = state.pipeline_state
+            ages = jax.random.uniform(
+                jax.random.fold_in(observation_rng, 72),
+                motor.shape,
+                maxval=self.config.max_encoder_age_s / dt,
+            )
+            frames["state"] = recovery.delayed_encoders(
+                frames["state"],
+                jp.concatenate(
+                    [
+                        previous.q[self._joint_qpos_indices],
+                        previous.qd[self._joint_qvel_indices]
+                        * self._joint_velocity_observation_scale,
+                    ]
+                ),
+                jp.concatenate(
+                    [motor, motor_velocity * self._joint_velocity_observation_scale]
+                ),
+                ages,
+            )
         observation = {
             name: self._stack_observation(
                 frames[name],
@@ -1893,6 +1953,9 @@ class WR2WalkingEnv(PipelineEnv):
         displacement = jp.linalg.norm(foot_positions[:, :2] - state.pipeline_state.x.pos[self._foot_link_indices, :2], axis=1)
         # Keep the metrics tree stable through reset and JAX scans.
         metrics = {name: jp.zeros_like(value) for name, value in state.metrics.items()}
+        if recovery_state is not None:
+            info["recovery"] = clock
+            metrics["recovery_force_n_per_step"] = jp.linalg.norm(force)
         metrics.update({f"paper_reward/{name}": value * dt for name, value in weighted.items()})
         metrics.update({
             "reward": reward, "reward_per_step": reward,

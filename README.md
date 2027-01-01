@@ -121,6 +121,8 @@ front / side / top / perspective. TB uses the local frozen Paper checkout;
 `--tb-root` selects its location. See the
 [commands, reference sources and overlay guide](docs/design/zmp_reference_viewer.md).
 
+The [recovery training run](docs/design/wr2_recovery_training.md) continues
+from the +186.68M checkpoint with a 2.34 kg nominal model and timed torso pushes.
 For the saved 655/364 stance, the [neutral phase experiment](docs/design/wr2_phase_at_rest.md)
 continues the [walking and stopping run from 160M](docs/design/wr2_pitch10_stop.md).
 See the

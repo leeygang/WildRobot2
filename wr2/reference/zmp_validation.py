@@ -14,7 +14,7 @@ from wr2.locomotion.configs import (
     load_training_config,
 )
 from wr2.reference.walk_zmp import WR2ZMPReference, ZMPReferenceSample
-from wr2.sim.robot import RobotDescription
+from wr2.sim.robot import RobotDescription, scale_model_mass
 
 
 @dataclass(frozen=True)
@@ -79,6 +79,7 @@ def validate_paper_training_reference(training_config, *, progress=None):
 
     robot = RobotDescription.load(include_local_calibration=False)
     model = mujoco.MjModel.from_xml_path(str(robot.directory / "scene_mjx.xml"))
+    scale_model_mass(model, training_config.environment.nominal_mass_kg)
     data = mujoco.MjData(model)
     key = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, "walk_home")
     reference = PaperWalkReference(

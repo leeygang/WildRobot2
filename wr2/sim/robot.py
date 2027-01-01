@@ -23,6 +23,17 @@ DESCRIPTION_ROOT = Path(__file__).resolve().parents[1] / "descriptions"
 EXTERNAL_JOINTS = frozenset({"neck_yaw", "head_pitch"})
 
 
+def scale_model_mass(model, mass_kg: float) -> None:
+    """Set the nominal simulation mass, preserving relative link masses and CoM."""
+    if mass_kg:
+        import mujoco
+
+        factor = mass_kg / model.body_mass.sum()
+        model.body_mass[:] *= factor
+        model.body_inertia[:] *= factor
+        mujoco.mj_setConst(model, mujoco.MjData(model))
+
+
 def _deep_update(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
     for key, value in update.items():
         if isinstance(value, dict) and isinstance(base.get(key), dict):

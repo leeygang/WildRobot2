@@ -579,7 +579,21 @@ def train(args: argparse.Namespace, training_config: TrainingConfig) -> None:
         f"desired_kl={training_config.ppo.desired_kl:.3f}"
     )
     print(f"  Randomized:   {training_config.environment.randomization.enabled}")
-    if paper_recipe:
+    if environment.config.recovery_force_n:
+        from wr2.locomotion.recovery import PULSE_TICKS
+
+        cfg = environment.config
+        print(
+            f"  Dynamics:     nominal mass {cfg.nominal_mass_kg:g} kg, "
+            f"torso CoM X offset {cfg.randomization.torso_com_x_offset_m} m, "
+            f"encoder age up to {1000 * cfg.max_encoder_age_s:g} ms"
+        )
+        print(
+            f"  Train pushes: up to {cfg.recovery_force_n:g} N for {PULSE_TICKS} ticks "
+            f"per {cfg.push_interval_steps}-tick window, ramp over "
+            f"{cfg.recovery_ramp_steps:,} steps per environment"
+        )
+    elif paper_recipe:
         print(
             "  Train pushes: "
             f"linear={training_config.environment.push_linear_velocity_m_s:.6f}m/s "
@@ -653,7 +667,7 @@ def train(args: argparse.Namespace, training_config: TrainingConfig) -> None:
     pending_checkpoints: dict[int, dict[str, object]] = {}
     paper_evaluators = None
     paper_policy_factory = None
-    best_paper_error = math.inf
+    best_paper_rank = (math.inf, math.inf)
     initial_paper_error = None
     initial_paper_body_error = None
 
@@ -681,12 +695,12 @@ def train(args: argparse.Namespace, training_config: TrainingConfig) -> None:
         )
 
     def receive_policy_params(step: int, _make_policy, params) -> None:
-        nonlocal paper_evaluators, paper_policy_factory, best_paper_error, initial_paper_error, initial_paper_body_error
+        nonlocal paper_evaluators, paper_policy_factory, best_paper_rank, initial_paper_error, initial_paper_body_error
         step = int(step)
         latest_params["step"] = step
         latest_params["value"] = params
         if paper_recipe:
-            from wr2.locomotion.paper_evaluation import PaperEvaluator, selection_summary
+            from wr2.locomotion.paper_evaluation import PaperEvaluator, checkpoint_rank, selection_summary
 
             if any(not np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(params)):
                 raise RuntimeError(f"Nonfinite PPO parameters at step {step}")
@@ -729,7 +743,13 @@ def train(args: argparse.Namespace, training_config: TrainingConfig) -> None:
                     f"mean heading error={summary['walking_heading_error_abs_rad']}rad",
                     flush=True,
                 )
-                if summary["nonfinite_count"]:
+                if "recovered_count" in summary:
+                    print(
+                        f"  Recovery: {summary['recovered_count']}/{summary['recovery_episodes']} "
+                        f"resumed walking after {summary['recovery_force_n']} N pulses, "
+                        f"{summary['control_success_count']} without pulses", flush=True,
+                    )
+                if summary["nonfinite_count"] or summary.get("recovery_nonfinite_count"):
                     model.save_params(output / f"nonfinite_{name}_params_{step}", params)
                     raise RuntimeError(f"{name} evaluation found nonfinite transitions; see its per-episode report")
                 if name != "paper":
@@ -748,8 +768,8 @@ def train(args: argparse.Namespace, training_config: TrainingConfig) -> None:
                     model.save_params(output / "initial_params", params)
                     initial_paper_error = summary["selection_error_m_s"]
                     initial_paper_body_error = summary["walking_xy_error_m_s"]
-                elif training_config.checkpoints.keep_best and summary["eligible"] and summary["selection_error_m_s"] < best_paper_error:
-                    best_paper_error = summary["selection_error_m_s"]
+                elif training_config.checkpoints.keep_best and summary["eligible"] and checkpoint_rank(summary) < best_paper_rank:
+                    best_paper_rank = checkpoint_rank(summary)
                     model.save_params(output / "best_params", params)
                     candidate = {
                         "step": step, "selection_metric": training_config.checkpoints.selection_metric,
@@ -1385,7 +1405,7 @@ def train(args: argparse.Namespace, training_config: TrainingConfig) -> None:
         if (output / "best_params").exists():
             selected_step = json.loads((output / "best_checkpoint.json").read_text())["step"]
             candidates.append(("best_params", selected_step, ""))
-        elif training_config.checkpoints.selection_metric == "paper_walk_stop":
+        elif training_config.checkpoints.selection_metric in {"paper_walk_stop", "paper_recovery"}:
             print("No walk/stop candidate selected. Evaluating final weights for diagnosis only.", flush=True)
             candidates.append(("params", int(latest_params["step"]), "final_"))
         for name, evaluator in paper_evaluators.items():
@@ -1398,10 +1418,19 @@ def train(args: argparse.Namespace, training_config: TrainingConfig) -> None:
             for checkpoint_name, step, prefix in candidates:
                 checkpoint_path = output / checkpoint_name
                 confirmation = confirmation_evaluator.evaluate(model.load_params(checkpoint_path))
+                summary = selection_summary(confirmation, training_config.checkpoints.selection_metric)
+                if "recovered_count" in summary:
+                    print(
+                        f"  Held-out {checkpoint_name} at {step:,} steps, "
+                        f"{summary['recovered_count']}/{summary['recovery_episodes']} recovered "
+                        f"after {summary['recovery_force_n']} N pulses, "
+                        f"{summary['control_success_count']} without pulses, "
+                        f"walk/stop eligible={summary['eligible']}", flush=True,
+                    )
                 (output / f"{name}_{prefix}confirmation_22102.json").write_text(
                     json.dumps({"step": step, "checkpoint": checkpoint_name,
                                 "checkpoint_sha256": hashlib.sha256(checkpoint_path.read_bytes()).hexdigest(),
-                                "summary": selection_summary(confirmation, training_config.checkpoints.selection_metric), **confirmation}, allow_nan=False) + "\n"
+                                "summary": summary, **confirmation}, allow_nan=False) + "\n"
                 )
 
 
@@ -1442,6 +1471,8 @@ def _apply_cli_overrides(
             raise ValueError("--solver-iterations must be positive")
         environment = replace(environment, solver_iterations=args.solver_iterations)
     if args.no_domain_randomization:
+        if training_config.checkpoints.selection_metric == "paper_recovery":
+            raise ValueError("Recovery training requires domain randomization")
         environment = replace(
             environment,
             randomization=replace(environment.randomization, enabled=False),
