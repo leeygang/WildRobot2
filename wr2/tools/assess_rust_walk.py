@@ -16,8 +16,15 @@ from wr2.tools.assess_rust_delivery import ROLES, check_samples, require
 from wr2.tools.compare_runtime import timing_ms
 from wr2.tools.walk_usb import usb_report
 
-MANIFEST = "4143e5c257d71d5eb2cead121e084be8be8232c415547a6efc4870ff378637d8"
-REFERENCE = "5e76b89e2f076ac753a0a582f779354b3e2962751c2d1ffd26e5939fcb894b97"
+# Older trials keep their original simulation. Only the current actor can arm.
+MANIFEST = "f05214019682ff265dddf669b355a86f5f7a98d6d6a3e7512a918f7b4a5d0eb7"
+REFERENCE = "c315865d0da4258667443ebe74c49b97f19fa0622b5ab4fdeffbc662edbba844"
+REVIEWED_REFERENCES = {
+    MANIFEST: REFERENCE,
+    "4143e5c257d71d5eb2cead121e084be8be8232c415547a6efc4870ff378637d8": (
+        "5e76b89e2f076ac753a0a582f779354b3e2962751c2d1ffd26e5939fcb894b97"
+    ),
+}
 ZERO_TICKS = 250
 PREP = ["zero"] * ZERO_TICKS + ["zero_hold"] * 50 + ["prepare"] * 150 + ["stand"] * 150
 STAGES = PREP + [stage for stage, _ in qualify_walk.schedule()]
@@ -610,13 +617,16 @@ def assess(root):
     bundle = PolicyBundle.load(root / "bundle")
     c = bundle.contract
     build = HardwareBuild.load(traces / "motors.yml", c)
+    manifest = file_sha256(root / "bundle/manifest.json")
     require(
-        file_sha256(root / "bundle/manifest.json")
-        == MANIFEST
-        == file_sha256(traces / "bundle-manifest.json"),
-        "Wrong +186.68M actor",
+        manifest in REVIEWED_REFERENCES
+        and manifest == file_sha256(traces / "bundle-manifest.json"),
+        "Unreviewed or mismatched walking actor",
     )
-    require(file_sha256(root / "sim.npz") == REFERENCE, "Wrong simulation reference")
+    require(
+        file_sha256(root / "sim.npz") == REVIEWED_REFERENCES[manifest],
+        "Wrong simulation reference for this walking actor",
+    )
     sim = np.load(root / "sim.npz")["trace"]
     events = [
         json.loads(line) for line in (traces / "walk.jsonl").read_text().splitlines()
@@ -645,7 +655,7 @@ def assess(root):
         voltage_warnings=[e for e in events if e["event"] == "voltage_warning"],
         progress=progress(events, ticks),
         ticks=len(ticks),
-        actor_manifest=MANIFEST,
+        actor_manifest=manifest,
         sim_reference="Nominal MJX, normal tempo, 20 ms command delay and 20 ms encoder lag",
     )
     if report["stop_time_s"] is not None and report["progress"]["walk_ticks"]:
@@ -713,7 +723,7 @@ def assess(root):
         and header["tempo_divisor"] == 1
         and header["action_delay_steps"] == 0
         and header["contract"] == c.layout_id
-        and capture["actor_manifest"] == MANIFEST,
+        and capture["actor_manifest"] == manifest,
         "Wrong trial or offline preview",
     )
     require(

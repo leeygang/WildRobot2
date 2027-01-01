@@ -42,7 +42,7 @@ toolchain, rebuild the package before retrying deployment.
 
 ## Build on the Linux PC from the Mac
 
-For the +186.68M walking candidate, run this from a clean, committed checkout.
+For the +120.01M recovery walking candidate, run this from a clean, committed checkout.
 The Mac uses Python, Git and SSH. Only the Linux PC compiles Rust and executes
 the test binaries. The Pi receives a prebuilt ARM64 package in a separate step.
 
@@ -55,7 +55,7 @@ The launcher connects to `leeygang@$LINUX_PUBLIC_IP` on
 To check your terminal's access, use
 `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -p "${LINUX_PUBLIC_PORT:-22}" "leeygang@$LINUX_PUBLIC_IP" uname -sm`.
 The target should report Linux x86_64. The Mac needs the reviewed bundle
-under `results/validation/wr2_pitch10_phase_200m_review/best_bundle` and
+under `results/validation/wr2_recovery_200m_review/clearance_bundle` and
 an authenticated Codex CLI for automatic repairs.
 
 The Linux PC needs the prerequisites from `bash setup.sh pc`, including
@@ -81,7 +81,7 @@ under `~/.cache/wr2-rust`.
   Failed candidates stay outside the working checkout.
 
 After a pass, the Mac verifies the returned ELF and SHA-256 and packages it
-with the pinned ARM64 ONNX Runtime. With motor power off, use
+with the pinned ARM64 ONNX Runtime. Use
 `bash scripts/qualify_rust_walk.sh --deploy-linux` to install it on the Pi.
 That command checks the revision and package hashes and never compiles
 or arms the robot. The ARM64 executable still needs validation on real
@@ -174,7 +174,7 @@ by the existing Python read-only analyzer.
 
 ## Powered operation
 
-For the reviewed +186.68M actor, use the [attended Rust walk](../docs/design/rust_supported_walk.md)
+For the reviewed +120.01M recovery actor, use the [attended Rust walk](../docs/design/rust_supported_walk.md)
 from the Mac. With servo power on, torque off and the harness fitted,
 run `bash scripts/qualify_rust_walk.sh --run`. Type `WALK` once to authorize
 zeroing, the saved standing pose and the walk. Fixture delivery is a

@@ -20,7 +20,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-const MANIFEST: &str = "4143e5c257d71d5eb2cead121e084be8be8232c415547a6efc4870ff378637d8";
+const MANIFEST: &str = "f05214019682ff265dddf669b355a86f5f7a98d6d6a3e7512a918f7b4a5d0eb7";
 pub const PREP: usize = 600;
 pub const WALK: usize = 240;
 pub const TOTAL: usize = PREP + WALK + 25 + 100;
@@ -585,7 +585,7 @@ pub fn run(
 ) -> Result<()> {
     ensure!(
         digest(&fs::read(bundle.join("manifest.json"))?) == MANIFEST && c.zero_phase_at_rest(),
-        "supported walk requires reviewed +186.68M bundle"
+        "supported walk requires reviewed +120.01M recovery bundle"
     );
     let h = Hardware::load(config, &c)?;
     ensure!(
@@ -603,6 +603,7 @@ pub fn run(
         println!(
             "Servo power ON. Support WR2 and hold still for IMU startup. Residual torque may release."
         );
+        println!("WR2 recovery v0.44.0, checkpoint 000120010752 (foot clearance).");
         println!("Zero → saved stance → 4.8 s walk at 4.98 cm/s → return to stance and release.");
         print!(
             "Confirm the harness can catch WR2 through release. Type WALK to start or Enter to cancel: "

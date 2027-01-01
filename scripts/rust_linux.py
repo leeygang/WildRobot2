@@ -18,8 +18,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "build/rust-linux"
-BUNDLE = ROOT / "results/validation/wr2_pitch10_phase_200m_review/best_bundle"
-MANIFEST = "4143e5c257d71d5eb2cead121e084be8be8232c415547a6efc4870ff378637d8"
+BUNDLE = ROOT / "results/validation/wr2_recovery_200m_review/clearance_bundle"
+MANIFEST = "f05214019682ff265dddf669b355a86f5f7a98d6d6a3e7512a918f7b4a5d0eb7"
 PI_GLIBC = (2, 41)  # wrdev.local. The Pi installer also checks the live host.
 SOURCES = [
     "runtime",
@@ -112,7 +112,7 @@ def add(archive, name, data, mode=0o644):
 
 def actor():
     manifest = (BUNDLE / "manifest.json").read_bytes()
-    require(sha(manifest) == MANIFEST, "Expected the reviewed +186.68M actor")
+    require(sha(manifest) == MANIFEST, "Expected the reviewed +120.01M recovery actor")
     files = {"manifest.json": manifest}
     for name, digest in json.loads(manifest)["sha256"].items():
         data = (BUNDLE / name).read_bytes()
@@ -289,13 +289,15 @@ def package(files, rev, wheel):
     with tarfile.open(path, "w:gz") as dst, zipfile.ZipFile(wheel) as z:
         add(dst, "REVISION", (rev + "\n").encode())
         add(dst, "runtime/target/release/wr2", binary, 0o755)
-        add(
-            dst,
-            "session/standing_pose.json",
-            git("show", f"{rev}:wr2/descriptions/wr2/standing_pose.json"),
-        )
+        pose = git("show", f"{rev}:wr2/descriptions/wr2/standing_pose.json")
+        add(dst, "session/standing_pose.json", pose)
+        checks = [
+            f"{sha(binary)}  runtime/target/release/wr2",
+            f"{sha(pose)}  session/standing_pose.json",
+        ]
         for name, data in files.items():
             add(dst, "bundle/" + name, data)
+            checks.append(f"{sha(data)}  bundle/{name}")
         for name in (
             "LICENSE",
             "ThirdPartyNotices.txt",
@@ -305,7 +307,7 @@ def package(files, rev, wheel):
         ):
             add(dst, "onnxruntime/" + name, z.read("onnxruntime/" + name))
         add(dst, "install-on-pi.sh", (ROOT / "scripts/install_rust_linux.sh").read_bytes())
-        add(dst, "binary.sha256", f"{sha(binary)}  runtime/target/release/wr2\n".encode())
+        add(dst, "binary.sha256", ("\n".join(checks) + "\n").encode())
     (OUT / "wr2-arm64.sha256").write_text(f"{sha(path.read_bytes())}  {path.name}\n")
     (OUT / "REVISION").write_text(rev + "\n")
     return path

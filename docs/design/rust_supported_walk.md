@@ -1,12 +1,16 @@
 # WR2 · Attended Rust walk and simulation comparison
 
-**Positive pitch is forward.** The +8.86° result is the mean upper-torso
+**Positive pitch is forward.** The +9.38° result is the mean upper-torso
 pitch over the randomized fixed-forward condition. The shoulder reference
 is lower in front. The torso-mounted ICM measures orientation. It cannot
 measure the center of mass, foot contact, or distance traveled.
 
-This is a supported experiment with the v0.43.0 actor at +186,683,392
-steps. Repeated simulated pushes caused 1,321 falls in 2,176 trials.
+This is a supported experiment with the v0.44.0 actor at +120,010,752
+steps. This [checkpoint](../../results/validation/wr2_recovery_200m_review/review.md)
+had the best simulated sole clearance of the four candidates tested.
+It recovered from 95 of 120 single backward pushes on seed 32102.
+Repeated simulated velocity disturbances caused 1,321 height failures
+in 2,176 trials on seed 12102.
 Use overhead fall arrest, a reachable physical power cutoff, and an
 operator at the robot. Do not run unsupported. If WR2 moves unexpectedly,
 loads the harness, loses communication, or release is uncertain, support the
@@ -274,8 +278,8 @@ join limit applies only to read-only workers from an incomplete startup scan.
 
 The individual commands remain available for troubleshooting.
 Use the checkout and local results from the reviewed run. The launcher pins
-`results/validation/wr2_pitch10_phase_200m_review/best_bundle` by manifest
-and uses `pitch_best_normal_1.npz` beside it. The Mac needs its WR2
+`results/validation/wr2_recovery_200m_review/clearance_bundle` by manifest
+and uses `clearance_normal_1.npz` beside it. The Mac needs its WR2
 `.venv` with NumPy, PyYAML and ONNX Runtime and key-based SSH to
 `leeygang@wrdev.local`. New builds also need SSH access to the Linux PC
 at `LINUX_PUBLIC_IP` and `LINUX_PUBLIC_PORT` (default 22).
@@ -291,7 +295,8 @@ The Linux PC runs Rust tests, an offline preview, replay and Python/Rust
 parity checks before cross-compiling. The expected supported replay
 matches 240 policy steps across 965 ticks. The Mac packages the result in
 `build/rust-linux`. The Pi verifies and installs it without opening any
-devices. The separate `--deploy` command still offers an explicit Pi build.
+devices. Servo power can stay on for this file-only installation.
+The separate `--deploy` command still offers an explicit Pi build.
 
 ### Optional delivery check on the fixture
 
@@ -511,8 +516,8 @@ Each `results/runtime/rust_walk/walk_*` directory retains the following.
   normal-tempo simulation at 20 ms command delay and 20 ms encoder lag.
   It also retains wall time. `summary.json` separates the initial pitch
   difference from the additional difference after motion starts.
-  The matched nominal simulation averaged +8.92° over walk ticks 20–239.
-  The +8.86° randomized result has a different averaging window.
+  The matched nominal simulation averaged +9.87° over walk ticks 20–239.
+  The +9.38° randomized result has a different averaging window.
 * `encoders.csv` compares each distinct reply with the most recent
   completed host write preceding that reply. `imu.csv` retains the
   transition through release. Torque-off confirmation times bound what

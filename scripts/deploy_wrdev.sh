@@ -10,8 +10,8 @@ actor=results/runtime/wr2_cad20261220_restored40m
 if [[ ${1:-} == --walk ]]; then
     shift
     cache=$root/build/wrdev-walk
-    actor=results/validation/wr2_pitch10_phase_200m_review/best_bundle
-    echo "4143e5c257d71d5eb2cead121e084be8be8232c415547a6efc4870ff378637d8  $actor/manifest.json" | shasum -a 256 -c -
+    actor=results/validation/wr2_recovery_200m_review/clearance_bundle
+    echo "f05214019682ff265dddf669b355a86f5f7a98d6d6a3e7512a918f7b4a5d0eb7  $actor/manifest.json" | shasum -a 256 -c -
 fi
 archive=$cache/wr2-arm64.tar.gz
 mkdir -p "$cache"

@@ -19,6 +19,24 @@ DELIVERY = "delivery_20260101_010101"
 WALK = "walk_20260101_010102"
 
 
+def test_walk_deployment_and_review_pin_the_same_candidate():
+    from scripts import rust_linux
+    from wr2.tools import assess_rust_walk
+
+    launcher = (ROOT / "scripts/qualify_rust_walk.sh").read_text()
+    deploy = (ROOT / "scripts/deploy_wrdev.sh").read_text()
+    runtime = (ROOT / "runtime/src/robot/supported.rs").read_text()
+    assert rust_linux.MANIFEST == assess_rust_walk.MANIFEST
+    assert assess_rust_walk.REVIEWED_REFERENCES[rust_linux.MANIFEST] in launcher
+    assert len(set(assess_rust_walk.REVIEWED_REFERENCES.values())) == len(
+        assess_rust_walk.REVIEWED_REFERENCES
+    )
+    for source in (launcher, deploy, runtime):
+        assert rust_linux.MANIFEST in source
+    for source in (launcher, deploy, (ROOT / "scripts/qualify_rust_delivery.sh").read_text()):
+        assert str(rust_linux.BUNDLE.relative_to(ROOT)) in source
+
+
 def write(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
@@ -30,14 +48,14 @@ def run(tmp_path):
     home = tmp_path / "pi"
     build = home / BUILD
     inputs = tmp_path / "wr2/descriptions/wr2"
-    actor = tmp_path / "results/validation/wr2_pitch10_phase_200m_review"
+    actor = tmp_path / "results/validation/wr2_recovery_200m_review"
     manifest = hashlib.sha256(b"actor").hexdigest()
     reference = hashlib.sha256(b"sim").hexdigest()
     binary = hashlib.sha256(b"binary").hexdigest()
     for name, val in {
         inputs / "standing_pose.json": "home",
-        actor / "best_bundle/manifest.json": "actor",
-        actor / "pitch_best_normal_1.npz": "sim",
+        actor / "clearance_bundle/manifest.json": "actor",
+        actor / "clearance_normal_1.npz": "sim",
         build / "session/standing_pose.json": "home",
         build / "bundle/manifest.json": "actor",
         build / "runtime/target/release/wr2": "binary",
@@ -129,10 +147,10 @@ scp() { :; }
     source = source.replace("host=leeygang@wrdev.local", stubs + "\nhost=dummy.invalid")
     assert stubs in source and "wrdev.local" not in source
     source = source.replace(
-        "4143e5c257d71d5eb2cead121e084be8be8232c415547a6efc4870ff378637d8", manifest
+        "f05214019682ff265dddf669b355a86f5f7a98d6d6a3e7512a918f7b4a5d0eb7", manifest
     )
     source = source.replace(
-        "5e76b89e2f076ac753a0a582f779354b3e2962751c2d1ffd26e5939fcb894b97", reference
+        "c315865d0da4258667443ebe74c49b97f19fa0622b5ab4fdeffbc662edbba844", reference
     )
     write(tmp_path / "scripts/qualify_rust_walk.sh", source)
     monitor = Path("scripts/walk_usb_snapshot.py")

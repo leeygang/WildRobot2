@@ -10,7 +10,7 @@ bundle=results/runtime/wr2_cad20261220_restored40m
 base=results/runtime/rust_delivery
 if [[ ${1:-} == --walk-bundle ]]; then
     log=build/wrdev-walk/deploy.log
-    bundle=results/validation/wr2_pitch10_phase_200m_review/best_bundle
+    bundle=results/validation/wr2_recovery_200m_review/clearance_bundle
     base=results/runtime/rust_walk
 elif [[ $# != 0 ]]; then
     echo "Usage: $0 [--walk-bundle]" >&2; exit 2

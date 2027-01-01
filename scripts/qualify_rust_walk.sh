@@ -15,10 +15,10 @@ esac
 host=leeygang@wrdev.local
 log=build/wrdev-walk/deploy.log
 base=results/runtime/rust_walk
-bundle=results/validation/wr2_pitch10_phase_200m_review/best_bundle
-manifest=4143e5c257d71d5eb2cead121e084be8be8232c415547a6efc4870ff378637d8
+bundle=results/validation/wr2_recovery_200m_review/clearance_bundle
+manifest=f05214019682ff265dddf669b355a86f5f7a98d6d6a3e7512a918f7b4a5d0eb7
 echo "$manifest  $bundle/manifest.json" | shasum -a 256 -c -
-echo "5e76b89e2f076ac753a0a582f779354b3e2962751c2d1ffd26e5939fcb894b97  $bundle/../pitch_best_normal_1.npz" | shasum -a 256 -c -
+echo "c315865d0da4258667443ebe74c49b97f19fa0622b5ab4fdeffbc662edbba844  $bundle/../clearance_normal_1.npz" | shasum -a 256 -c -
 .venv/bin/python -c 'import onnxruntime'
 opts=(-o StrictHostKeyChecking=yes -o ForwardAgent=no -o ClearAllForwardings=yes
       -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=6)
@@ -82,7 +82,7 @@ out=$base/$run
 mkdir -p "$base"
 mkdir "$out"
 cp -R "$bundle" "$out/bundle"
-cp "$bundle/../pitch_best_normal_1.npz" "$out/sim.npz"
+cp "$bundle/../clearance_normal_1.npz" "$out/sim.npz"
 echo "Local results: $out"
 remote=$(cat <<'PI'
 set -eu

@@ -115,6 +115,15 @@ def test_loop_retests_isolated_patch_and_packages_verified_elf(project, monkeypa
     with tarfile.open(pipeline.OUT / "wr2-arm64.tar.gz") as archive:
         assert archive.extractfile("REVISION").read().decode().strip() == pipeline.revision()
         assert archive.extractfile("runtime/target/release/wr2").read() == ELF
+        verified = set()
+        for line in archive.extractfile("binary.sha256").read().decode().splitlines():
+            digest, name = line.split("  ")
+            assert digest == pipeline.sha(archive.extractfile(name).read())
+            verified.add(name)
+        assert verified == {
+            "runtime/target/release/wr2", "session/standing_pose.json",
+            "bundle/manifest.json", "bundle/policy.onnx",
+        }
         assert "install-on-pi.sh" in archive.getnames()
         assert "session/motors.yml" not in archive.getnames()
 
