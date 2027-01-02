@@ -47,6 +47,9 @@ def snapshot(root, phase):
             socket=usb.name if usb.exists() and path.exists() else None,
             devnum=read(usb / "devnum"),
             serial=read(usb / "serial"),
+            power_control=read(usb / "power/control"),
+            autosuspend_delay_ms=read(usb / "power/autosuspend_delay_ms"),
+            runtime_suspended_ms=read(usb / "power/runtime_suspended_time"),
             runtime_status=read(usb / "power/runtime_status"),
         )
     # Keep the hardware snapshot even if reading the journal fails or times out.

@@ -128,6 +128,13 @@ ssh() {
     if [[ $1 == -T ]]; then
         [[ $FAIL != ssh ]] || return 255
         /bin/sh -c "${cmd//\/home\/leeygang/$HOME}"
+    elif [[ $cmd == *'qualify walk --read-only --tempo normal'* ]]; then
+        /bin/sh -n -c "$cmd" || return 2
+        [[ $cmd == *'--log "$run/ticks.jsonl"'* && $cmd != *'--armed'* &&
+           $cmd != *'supported-walk'* && $cmd != *'replay --bundle'* ]] || return 2
+        echo 'Pi results: read_only'
+        echo read_only >> stages
+        [[ $FAIL != read_only ]]
     else
         [[ $cmd == *"supported-walk --armed --bundle"* && $cmd != *"delivery"* ]] || return 2
         [[ $cmd == *'replay --bundle'* && $cmd == *'motors.yml'* ]] || return 2
@@ -141,7 +148,12 @@ ssh() {
         [[ $FAIL != walk ]]
     fi
 }
-scp() { :; }
+scp() {
+    if [[ ${!#} == */read_only_*/traces ]]; then
+        mkdir -p "${!#}"
+        echo '{"event":"start","read_only":true}' > "${!#}/ticks.jsonl"
+    fi
+}
 """
     source = (ROOT / "scripts/qualify_rust_walk.sh").read_text()
     source = source.replace("host=leeygang@wrdev.local", stubs + "\nhost=dummy.invalid")
@@ -239,6 +251,21 @@ def test_explicit_delivery_stays_separate(run):
 def test_standalone_walk_does_not_auto_deploy_or_move_fixture(run):
     code, stages, output = run(mode="--walk")
     assert (code, stages) == (0, ["walk"]), output
+
+
+@pytest.mark.parametrize("failure", ["", "read_only"])
+def test_read_only_always_collects_and_never_arms(tmp_path, run, failure):
+    code, stages, output = run(fail=failure, mode="--read-only")
+    assert stages == ["read_only"] and (code == 0) == (not failure), output
+    assert list((tmp_path / BASE).glob("read_only_*/traces/ticks.jsonl"))
+    assert not list((tmp_path / BASE).glob("walk_*"))
+    assert "No release confirmation" not in output and "WALK prompt" not in output
+
+
+def test_read_only_missing_build_cannot_trigger_deploy(tmp_path, run):
+    (tmp_path / "build/wrdev-walk/deploy.log").unlink()
+    code, stages, output = run(mode="--read-only")
+    assert code != 0 and not stages, output
 
 
 @pytest.mark.parametrize("fail", ["linux", "deploy", "ssh", "walk", "cancel"])

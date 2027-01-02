@@ -790,13 +790,33 @@ def assess(root):
     return report
 
 
+def assess_reads(root):
+    """Use the same timing checks as the Python trial on a stationary Rust run."""
+    from wr2.tools.qualify_runtime import summarize
+
+    traces = root / "traces"
+    bundle = PolicyBundle.load(root / "bundle")
+    require(
+        file_sha256(root / "bundle/manifest.json")
+        == file_sha256(traces / "bundle-manifest.json"),
+        "Diagnostic bundle differs from the one on the Pi",
+    )
+    build = HardwareBuild.load(traces / "motors.yml", bundle.contract)
+    return summarize(
+        traces / "ticks.jsonl", build, bundle.contract, walk=True,
+        walk_policy=qualify_walk.load_policy(bundle, tempo="normal"),
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--review", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--review", action="store_true")
+    mode.add_argument("--read-only", action="store_true")
     args = parser.parse_args()
     try:
-        result = assess(args.root)
+        result = assess_reads(args.root) if args.read_only else assess(args.root)
     except (OSError, KeyError, TypeError, ValueError, IndexError) as exc:
         result = dict(passed=False, execution_passed=False, errors=[str(exc)])
     try:

@@ -3,13 +3,14 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
+[[ $# == 1 ]] || { echo 'Select exactly one walking or diagnostic mode.' >&2; exit 2; }
 case ${1:-} in
     --prepare) exec bash scripts/deploy_wrdev.sh --walk --prepare ;;
     --deploy) exec bash scripts/deploy_wrdev.sh --walk ;;
     --deploy-linux) exec bash scripts/deploy_wrdev.sh --walk --from-linux ;;
     --delivery) exec bash scripts/qualify_rust_delivery.sh --walk-bundle ;;
-    --run | --walk) ;;
-    *) echo "Usage: $0 --run | --prepare | --deploy | --deploy-linux | --delivery | --walk" >&2; exit 2 ;;
+    --run | --walk | --read-only) ;;
+    *) echo "Usage: $0 --run | --prepare | --deploy | --deploy-linux | --delivery | --walk | --read-only" >&2; exit 2 ;;
 esac
 [[ -t 0 && -t 1 ]] || { echo 'Use an attended Mac terminal.' >&2; exit 1; }
 host=leeygang@wrdev.local
@@ -53,8 +54,13 @@ fi
 PI
 }
 
-echo 'Servo power ON, torque OFF. Support WR2 in the overhead harness with the cutoff in reach.'
-echo 'Stop other controllers. Keep the limbs and walkway clear. Wait for the WALK prompt in this terminal.'
+if [[ $1 == --read-only ]]; then
+    echo 'Stationary Rust diagnostic, 1500 ticks. No torque or movement commands.'
+    echo 'Support WR2, stop other controllers and keep the torso still. Servo power ON, torque OFF.'
+else
+    echo 'Servo power ON, torque OFF. Support WR2 in the overhead harness with the cutoff in reach.'
+    echo 'Stop other controllers. Keep the limbs and walkway clear. Wait for the WALK prompt in this terminal.'
+fi
 if [[ $1 == --run ]]; then
     echo '[1/4] Checking the Rust deployment.'
     git diff --quiet HEAD -- "${inputs[@]}" || { echo 'Commit runtime or model changes before deployment.' >&2; exit 1; }
@@ -74,10 +80,12 @@ if [[ $1 == --run ]]; then
         *) echo 'Unexpected Pi check result.' >&2; exit 1 ;;
     esac
 else
-    load_deployment || { echo 'Use --run to build and deploy the current runtime.' >&2; exit 1; }
-    echo "[1/4] Using installed build $revision."
+    load_deployment || { echo 'Matching installation required. Build and deploy separately.' >&2; exit 1; }
+    echo "Using installed build $revision."
 fi
-run=walk_$(date -u +%Y%m%d_%H%M%S)
+prefix=walk
+if [[ $1 == --read-only ]]; then prefix=read_only; fi
+run=${prefix}_$(date -u +%Y%m%d_%H%M%S)
 out=$base/$run
 mkdir -p "$base"
 mkdir "$out"
@@ -119,21 +127,35 @@ for dev in [b['port'] for b in config['boards'].values()] + ['/dev/spidev0.0']:
 PY
 export ORT_DYLIB_PATH="$PWD/onnxruntime/capi/libonnxruntime.so.1.23.2"
 bin=runtime/target/release/wr2
+PI
+if [[ $1 == --read-only ]]; then
+    cat <<'PI'
+timeout -k 3s 55s "$bin" qualify walk --read-only --tempo normal --bundle bundle --hardware-config "$run/motors.yml" --log "$run/ticks.jsonl"
+PI
+else
+    cat <<'PI'
 "$bin" supported-walk --armed --bundle bundle --hardware-config "$run/motors.yml" --log "$run/walk.jsonl"
 trap - EXIT
 usb_snapshot after
 "$bin" replay --bundle bundle --session "$run/walk.jsonl" > "$run/replay.txt"
 cat "$run/replay.txt"
 PI
+fi
 )
 status=0
 ssh -t "${opts[@]}" "$host" "build='$build' revision='$revision' run='$run' binary='$binary' manifest='$manifest' pose_sha='$pose_sha' py='$py'
 $remote" 2>&1 | tee "$out/run.log" || status=${PIPESTATUS[0]}
-if ! grep -Eq '^(All 19 servos verified torque OFF|No arming attempted\.)' "$out/run.log"; then
+if [[ $1 != --read-only ]] && ! grep -Eq '^(All 19 servos verified torque OFF|No arming attempted\.)' "$out/run.log"; then
     echo 'No release confirmation. If arming started, support WR2 and cut power now.' >&2
 fi
 grep -q '^Pi results: ' "$out/run.log" || exit 1
 scp -Cr "${opts[@]}" "$host:$build/$run" "$out/traces"
+if [[ $1 == --read-only ]]; then
+    echo "Read-only diagnostic collected in $out/traces"
+    [[ -s $out/traces/ticks.jsonl ]] || { echo 'No ticks collected. Check run.log.' >&2; exit 1; }
+    .venv/bin/python -m wr2.tools.assess_rust_walk "$out" --read-only
+    exit "$status"
+fi
 if grep -q '^No arming attempted\. Walk cancelled\.' "$out/run.log"; then
     echo 'Cancelled before opening robot devices.'
     exit 1

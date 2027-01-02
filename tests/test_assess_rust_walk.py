@@ -268,6 +268,23 @@ def test_failed_review_saves_automatically_without_notes(tmp_path, monkeypatch):
     assert "operator_notes" not in review
 
 
+def test_stationary_diagnostics_have_no_motion_review(tmp_path, monkeypatch):
+    result = dict(passed=True, ticks=1500, shutdown_complete=True)
+    monkeypatch.setattr(sys, "argv", ["assess_rust_walk", str(tmp_path), "--read-only"])
+    monkeypatch.setattr(walk, "assess_reads", lambda path: result)
+    monkeypatch.setattr(walk, "assess", lambda path: pytest.fail("unexpected walk"))
+    assert walk.main() == 0
+    assert walk.load(tmp_path / "summary.json") == result
+    assert not (tmp_path / "walk_review.json").exists()
+
+
+def test_read_only_rejects_mixed_trial_reports(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["assess_rust_walk", str(tmp_path), "--read-only", "--review"])
+    with pytest.raises(SystemExit) as exc:
+        walk.main()
+    assert exc.value.code == 2
+
+
 def test_pitch_sign_and_alignment_through_return():
     ticks = []
     for i, pitch in enumerate((8.86, -3, 4, 8)):

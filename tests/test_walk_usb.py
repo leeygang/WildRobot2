@@ -32,6 +32,20 @@ def test_capture_can_run_when_journal_inaccessible(tmp_path, monkeypatch):
     assert "journalctl" in snapshot["errors"][0]
 
 
+def test_usb_snapshot_records_power_policy_separately_from_delay(tmp_path, monkeypatch):
+    (tmp_path / "motors.yml").write_text("boards:\n  right_leg: {port: /missing/wr2}\n")
+    values = {"control": "on", "runtime_status": "active",
+              "autosuspend_delay_ms": "2000", "runtime_suspended_time": "0"}
+    monkeypatch.setattr(monitor, "read", lambda path: values.get(path.name))
+    monkeypatch.setattr(monitor.subprocess, "check_output", lambda *a, **k: "throttled=0x0")
+    monitor.snapshot(tmp_path, "before")
+    right = json.loads((tmp_path / "usb_before.json").read_text())["adapters"]["right_leg"]
+    assert right["power_control"] == "on"
+    assert right["autosuspend_delay_ms"] == "2000"
+    assert right["runtime_status"] == "active"
+    assert right["runtime_suspended_ms"] == "0"
+
+
 @pytest.mark.parametrize("clock_jump", [0, 60])
 def test_host_events_and_serial_faults_share_the_walk_clock(tmp_path, clock_jump):
     root = tmp_path / "traces"

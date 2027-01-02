@@ -96,11 +96,33 @@ kept separately in `usb.before_launch`.
 | `slow_success` | The transaction completed after at least one control period. Compare write time with total transmit and transaction times. |
 
 The Pi snapshots in `traces/usb_before.json` and `usb_after.json` read
-host state without opening servo ports. `usb_kernel.jsonl` retains up to
+host state without opening servo ports. Check `power_control` before
+interpreting the autosuspend delay. Linux disables runtime autosuspend
+for a device set to `on`. Reconnection resets the device counters, so
+compare suspended time only across snapshots with the same boot,
+adapter serial and device number. `usb_kernel.jsonl` retains up to
 200 matching journal entries. Rust keeps the latest 256 anomalies per
 bus in memory and reports overwritten counts in `capture.json`. A killed
 or permanently blocked process may leave only partial evidence. Use the
 host-only check below while it is still visible.
+
+### Test Rust polling without motion
+
+With WR2 supported and stationary, other controllers stopped, servo power
+on and torque off, use the installed Pi build from the Mac terminal.
+
+```bash
+bash scripts/qualify_rust_walk.sh --read-only
+```
+
+The Pi runs the Rust servo and IMU readers and normal-tempo policy for
+1,500 ticks (about 30 seconds). No movement or torque commands are sent.
+The launcher never deploys or starts a powered trial in this mode.
+`results/runtime/rust_walk/read_only_*/summary.json` reports timing,
+missed replies and USB events. Check the raw readings in
+`traces/ticks.jsonl` alongside the USB snapshots and kernel log.
+The installed read-only mode has no per-transfer serial trace. This
+test leaves motor current under load and the timing of target writes untested.
 
 ## Isolating a silent servo bus
 
