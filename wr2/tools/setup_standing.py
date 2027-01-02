@@ -13,6 +13,13 @@ def main():
         # The pinned Pi checkout runs the same interlocks, bus owners and cleanup.
         from wr2.tools import qualify_delivery
 
+        if "--usbmon" in sys.argv:
+            from wr2.tools.standing_usb import record
+
+            sys.argv.remove("--usbmon")
+            session = Path(sys.argv[sys.argv.index("--session") + 1])
+            with record(session):
+                return qualify_delivery.main(setup_stand=True)
         return qualify_delivery.main(setup_stand=True)
 
     parser = argparse.ArgumentParser(
@@ -27,6 +34,10 @@ def main():
         "--dry-run", action="store_true", help="Preview locally without SSH"
     )
     parser.add_argument("--diagnose-timing", action="store_true")
+    parser.add_argument(
+        "--usbmon", action="store_true",
+        help="Record right-leg USB transfer metadata on the Pi during standing setup",
+    )
     args = parser.parse_args()
     try:
         return qualify_runtime.run(
@@ -35,6 +46,7 @@ def main():
             setup_stand=True,
             dry_run=args.dry_run,
             diagnose_timing=args.diagnose_timing,
+            usbmon=args.usbmon,
         )
     except (
         RuntimeError,

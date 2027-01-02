@@ -124,6 +124,31 @@ missed replies and USB events. Check the raw readings in
 The installed read-only mode has no per-transfer serial trace. This
 test leaves motor current under load and the timing of target writes untested.
 
+### Trace the move to standing with both feet on the floor
+
+Use a full-weight overhead harness, a level nonslip floor and an accessible
+power cutoff. Support WR2 through release, stop other controllers and
+keep all joints clear. Start with servo power on and torque off.
+
+```bash
+.venv/bin/python -m wr2.tools.setup_standing --usbmon
+```
+
+This uses the [Python standing controller](runtime.md#tune-and-save-the-standing-pose)
+as an independent comparison. Its normal setup publishes the pinned
+session branch and runs read-only checks. The Pi uses sudo to load
+`usbmon` and read the bus trace from debugfs. The local filter on the Pi
+keeps only bulk transfer metadata for the configured right-leg USB device
+at its current address. The clock header supplies Pi monotonic and wall
+time anchors for comparison with the servo log.
+
+After recording starts, type `SETUP` to move through zero into the saved
+stance. At `READY`, type `q` and press Enter to release without changing
+the pose. No walking policy runs during motion. The trace ends on exit
+or after five minutes. Look for `right_leg.usbmon` and
+`standing_setup.json` together under `results/runtime/qualification/`.
+If torque release is uncertain, keep WR2 supported and cut servo power.
+
 ## Isolating a silent servo bus
 
 If the run stalls, support WR2 and cut motor power. From a second Mac

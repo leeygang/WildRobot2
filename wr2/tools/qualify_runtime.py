@@ -397,7 +397,10 @@ def run(
     tempo=None,
     measure_stand=False,
     setup_stand=False,
+    usbmon=False,
 ):
+    if usbmon and not setup_stand:
+        raise ValueError("USB tracing is only available for standing setup")
     if setup_stand:
         measure_stand = True
     setup_name = "setup_standing" if setup_stand else "measure_stand"
@@ -416,7 +419,8 @@ def run(
     powered = delivery or elbows or stand or supported
     bundle = PolicyBundle.load(bundle_path)
     root = launcher.ROOT
-    if git(root, "status", "--porcelain", "--", *SOURCES):
+    sources = SOURCES + (("wr2/tools/standing_usb.py",) if usbmon else ())
+    if git(root, "status", "--porcelain", "--", *sources):
         raise LoopError("Commit the runtime sources before deployment")
     sha = git(root, "rev-parse", "HEAD")
     remote = Remote(host=host)
@@ -478,7 +482,7 @@ def run(
         config=str(installed),
         command=command,
         bundle=bundle.manifest,
-        source_hashes={p: digest(root / p) for p in SOURCES},
+        source_hashes={p: digest(root / p) for p in sources},
     )
     if powered:
         manifest["delivery_command"] = [
@@ -494,6 +498,8 @@ def run(
             manifest["delivery_command"].append("--hold-42")
         if supported and diagnose_timing:
             manifest["delivery_command"].append("--diagnose-timing")
+        if usbmon:
+            manifest["delivery_command"].append("--usbmon")
         if measure_stand:
             manifest["delivery_command"].extend(
                 [
@@ -764,6 +770,13 @@ def run(
     status = subprocess.run(
         ["ssh", *remote.options, "-t", remote.target, command]
     ).returncode
+    if usbmon:
+        trace = local / "right_leg.usbmon"
+        try:
+            remote.copy(trace, str(output / trace.name), download=True)
+            print(f"USB trace saved to {trace}", flush=True)
+        except LoopError as exc:
+            print_warning(f"USB trace unavailable. {exc}")
     path = local / (
         pose_report
         if measure_stand

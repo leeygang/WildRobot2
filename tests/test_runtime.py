@@ -2414,6 +2414,9 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
             return "1"
 
         def copy(self, local, remote, download=False):
+            if download and local.name == "right_leg.usbmon":
+                assert request_motion == "setup_stand"
+                local.write_text("USB trace")
             if download and local.name in (
                 "delivery.json",
                 "elbows.json",
@@ -2520,6 +2523,8 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
         "wr2.tools.qualify_stand.assess", lambda *args, **kwargs: reviewed.append(args)
     )
     mode = {request_motion: True} if request_motion else {}
+    if request_motion == "setup_stand":
+        mode["usbmon"] = True
     if request_motion == "diagnostic":
         mode = dict(stand=True)
     if supported:
@@ -2562,7 +2567,9 @@ def test_mac_offers_delivery_only_after_explicit_request_and_read_only_pass(
             assert (
                 "wr2.tools.setup_standing" in calls[1][-1]
                 and "--stand-sha256 matching" in calls[1][-1]
+                and "--usbmon" in calls[1][-1]
             )
+            assert next(tmp_path.rglob("right_leg.usbmon")).read_text() == "USB trace"
             assert "--walk" not in calls[1][-1]
             assert (tmp_path / "wr2/descriptions/wr2/standing_pose.json").exists()
             return
